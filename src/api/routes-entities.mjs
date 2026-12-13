@@ -1,0 +1,402 @@
+import { listAvailablePrechecks } from "../autonomy/prechecks.mjs";
+import { REVIEWER } from "../core/review.mjs";
+import { checkOrgManagementPermission } from "../domain/types.mjs";
+import { isOwnerDirectRun, roleApiView } from "../domain/task-view.mjs";
+import { getRuntimeCatalog, validateRoleRuntimeConfig } from "../execution/runtime-catalog.mjs";
+import {
+  getCallerRoleId,
+  parseLimitOffset,
+  readJsonBody,
+  sendJson,
+  slimDecision,
+  slimEmployee,
+} from "./http-helpers.mjs";
+
+function checkRoleControlPermission(callerId, callerRole, targetRole) {
+  if (callerId === "owner" || callerId === "ceo") return true;
+  if (callerRole && Number(callerRole.tier ?? 3) === 2) {
+    return Number(targetRole.tier ?? 3) >= 3 && targetRole.reportsTo === callerRole.id;
+  }
+  return false;
+}
+
+export async function handleEntityRoutes({
+  req,
+  res,
+  url,
+  pathname,
+  db,
+  stateStore,
+  registry,
+  configStore,
+  orchestrator,
+  scheduler,
+  rejectIfDraining,
+}) {
+  // CEO Pending Decisions
+  if (req.method === "GET" && pathname === "/api/decisions") {
+    const status = (url.searchParams.get("status") || "").trim() || null;
+    const { limit, offset } = parseLimitOffset(url, { defaultLimit: 25, maxLimit: 200 });
+    const rows = stateStore.listDecisions({ status, limit: limit + 1, offset });
+    const hasMore = rows.length > limit;
+    const decisions = (hasMore ? rows.slice(0, limit) : rows).map(slimDecision);
+    sendJson(res, 200, { decisions, hasMore, limit, offset });
+    return true;
+  }
+  const decMatch = pathname.match(/^\/api\/decisions\/([a-z0-9-]+)$/);
+  if (decMatch && req.method === "GET") {
+    const decision = stateStore.getDecision(decMatch[1]);
+    if (!decision) {
+      sendJson(res, 404, { error: "Decision not found" });
+      return true;
+    }
+    sendJson(res, 200, { decision });
+    return true;
+  }
+  if (req.method === "POST" && pathname === "/api/decisions") {
+    if (rejectIfDraining()) return true;
+    const body = await readJsonBody(req);
+    if (!["owner", "ceo"].includes(getCallerRoleId(req, url, body))) {
+      sendJson(res, 403, { error: "仅老板或 CEO 可提交决策" });
+      return true;
+    }
+    if (!body.title) {
+      sendJson(res, 400, { error: "title is required" });
+      return true;
+    }
+    const dec = orchestrator.requestOwnerDecision(body);
+    sendJson(res, 200, { decision: dec });
+    return true;
+  }
+  const decResolve = pathname.match(/^\/api\/decisions\/([a-z0-9-]+)\/resolve$/);
+  if (decResolve && req.method === "POST") {
+    const body = await readJsonBody(req);
+    if (req._authRole || getCallerRoleId(req, url, body) !== "owner") {
+      sendJson(res, 403, { error: "仅老板可确认决策" });
+      return true;
+    }
+    const decision = await orchestrator.resolveOwnerDecision(decResolve[1], {
+      answer: body.answer || "",
+      status: body.status || "confirmed",
+      notifyCeo: body.notifyCeo !== false,
+      wait: body.wait === true,
+    });
+    if (body.wait === true || decision.alreadyResolved) sendJson(res, 200, { decision });
+    else sendJson(res, 202, { accepted: true });
+    return true;
+  }
+
+  // Roles CRUD & actions
+  if (req.method === "GET" && pathname === "/api/roles") {
+    const full = url.searchParams.get("full") === "1" || url.searchParams.get("full") === "true";
+    const snapshots = orchestrator.getEmployeeSnapshots();
+    sendJson(res, 200, {
+      roles: full ? snapshots : snapshots.map(slimEmployee),
+    });
+    return true;
+  }
+  if (req.method === "POST" && pathname === "/api/roles") {
+    if (rejectIfDraining()) return true;
+    const body = await readJsonBody(req);
+    const callerId = getCallerRoleId(req, url, body);
+    const { callerRole: _omitCaller, requestedBy: _omitReq, ...roleSpec } = body || {};
+    const callerRole = callerId === "owner" ? null : registry.get(callerId);
+    const prev = roleSpec.id ? registry.get(roleSpec.id) : null;
+    if (!prev && callerRole && Number(callerRole.tier) === 2) {
+      if (roleSpec.reportsTo === undefined || roleSpec.reportsTo === "") roleSpec.reportsTo = callerRole.id;
+      if (roleSpec.tier === undefined || roleSpec.tier === "") roleSpec.tier = 3;
+    }
+    const perm = checkOrgManagementPermission({
+      callerId,
+      callerRole,
+      action: prev ? "update" : "create",
+      targetId: roleSpec.id || "",
+      existingTarget: prev,
+      nextSpec: roleSpec,
+      companyConfig: configStore.loadConfig(),
+    });
+    if (!perm.ok) {
+      sendJson(res, perm.status || 403, { error: perm.error });
+      return true;
+    }
+    const catalog = getRuntimeCatalog(configStore.loadConfig(), configStore.loadLocalEnv(), { probeLiveCli: false });
+    const validation = validateRoleRuntimeConfig(roleSpec, catalog);
+    if (!validation.ok) {
+      sendJson(res, 400, { error: validation.errors.join("；"), errors: validation.errors });
+      return true;
+    }
+    let saved;
+    try {
+      saved = registry.saveRole(roleSpec);
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+      return true;
+    }
+    if (prev && (prev.runtime !== saved.runtime || prev.model !== saved.model || prev.provider !== saved.provider)) {
+      orchestrator.resetCircuitBreaker(saved.id);
+    }
+    sendJson(res, 200, { role: roleApiView(saved), employees: orchestrator.getEmployeeSnapshots() });
+    return true;
+  }
+
+  const runEventsMatch = pathname.match(/^\/api\/runs\/([a-z0-9-]+)\/events$/i);
+  if (runEventsMatch && req.method === "GET") {
+    if (getCallerRoleId(req, url) !== "owner") {
+      sendJson(res, 403, { error: "仅老板可以查看运行轨迹明细" });
+      return true;
+    }
+    const runId = runEventsMatch[1];
+    const run = db.getRun(runId);
+    if (!run) {
+      sendJson(res, 404, { error: "Run not found" });
+      return true;
+    }
+    sendJson(res, 200, { runId, events: db.listRunTraceEvents(runId, 120) });
+    return true;
+  }
+
+  const roleMatch = pathname.match(/^\/api\/roles\/([a-z0-9-]+)$/);
+  if (roleMatch && req.method === "GET") {
+    const id = roleMatch[1];
+    const role = registry.get(id);
+    if (!role) {
+      sendJson(res, 404, { error: "Role not found" });
+      return true;
+    }
+    const owner = getCallerRoleId(req, url) === "owner";
+    const state = orchestrator.getEmployeeState(id);
+    const runs = db.listRunsByRole(id, 20);
+    const events = db.listRoleRestoreEvents(id, state?.activeRunId, 100);
+    const runById = new Map(runs.map(run => [run.id, run]));
+    sendJson(res, 200, {
+      role: roleApiView(role),
+      ...(owner && { promptPreview: orchestrator.buildRolePromptPreview(role) }),
+      activeSession: db.getActiveSession(id),
+      sessionHistory: db.listSessionHistory(id, 10),
+      state,
+      runs: owner ? runs : runs.filter(run => !isOwnerDirectRun(run)),
+      events: owner ? events : events.filter(event =>
+        !JSON.parse(event.payload_json || "{}")?.ownerDirect &&
+        !isOwnerDirectRun(runById.get(event.run_id) ?? db.getRun(event.run_id))),
+      availablePrechecks: listAvailablePrechecks(),
+    });
+    return true;
+  }
+  if (roleMatch && req.method === "DELETE") {
+    if (rejectIfDraining()) return true;
+    const body = await readJsonBody(req).catch(() => ({}));
+    const callerId = getCallerRoleId(req, url, body);
+    const callerRole = callerId === "owner" ? null : registry.get(callerId);
+    const targetId = roleMatch[1];
+    const existing = registry.get(targetId);
+    const perm = checkOrgManagementPermission({
+      callerId,
+      callerRole,
+      action: "delete",
+      targetId,
+      existingTarget: existing,
+      companyConfig: configStore.loadConfig(),
+    });
+    if (!perm.ok) {
+      sendJson(res, perm.status || 403, { error: perm.error });
+      return true;
+    }
+    if (!existing) {
+      sendJson(res, 404, { error: "Role not found" });
+      return true;
+    }
+    const cleanup = await orchestrator.deleteRole(targetId, { requestedBy: callerId });
+    sendJson(res, 200, { ok: true, ...cleanup, employees: orchestrator.getEmployeeSnapshots() });
+    return true;
+  }
+
+  const roleSessionsMatch = pathname.match(/^\/api\/roles\/([a-z0-9-]+)\/sessions(?:\/([a-z0-9-]+))?$/i);
+  if (roleSessionsMatch) {
+    const [, id, sessionId] = roleSessionsMatch;
+    const role = registry.get(id);
+    if (!role) {
+      sendJson(res, 404, { error: "Role not found" });
+      return true;
+    }
+    if (req.method === "GET" && !sessionId) {
+      const includeArchived =
+        url.searchParams.get("includeArchived") === "1" || url.searchParams.get("includeArchived") === "true";
+      sendJson(res, 200, { roleId: id, sessions: orchestrator.getRoleSessions(id, { includeArchived }) });
+      return true;
+    }
+    if (req.method === "POST" && !sessionId) {
+      if (rejectIfDraining()) return true;
+      const body = await readJsonBody(req);
+      const callerId = getCallerRoleId(req, url, body);
+      const callerRole = callerId === "owner" ? null : registry.get(callerId);
+      if (callerId !== id && !checkRoleControlPermission(callerId, callerRole, role)) {
+        sendJson(res, 403, { error: `权限不足：${callerId} 无权为岗位 ${id} 新建话题会话` });
+        return true;
+      }
+      const session = orchestrator.createRoleTopicSession(id, {
+        title: body.title,
+        cwd: body.cwd || "",
+        resourceLocks: body.resourceLocks || body.locks || [],
+        createdBy: callerId,
+      });
+      sendJson(res, 200, { ok: true, session });
+      return true;
+    }
+    if (req.method === "PATCH" && sessionId) {
+      const body = await readJsonBody(req);
+      const callerId = getCallerRoleId(req, url, body);
+      const callerRole = callerId === "owner" ? null : registry.get(callerId);
+      if (callerId !== id && !checkRoleControlPermission(callerId, callerRole, role)) {
+        sendJson(res, 403, { error: `权限不足：${callerId} 无权修改岗位 ${id} 的会话` });
+        return true;
+      }
+      const session = orchestrator.updateRoleTopicSession(id, sessionId, {
+        title: body.title,
+        status: body.status,
+        cwd: body.cwd,
+        resourceLocks: body.resourceLocks,
+      });
+      sendJson(res, 200, { ok: true, session });
+      return true;
+    }
+  }
+
+  const directSessionPatch = pathname.match(/^\/api\/sessions\/([a-z0-9-]+)$/i);
+  if (directSessionPatch && req.method === "PATCH") {
+    const sessionId = directSessionPatch[1];
+    const existing = db.getRoleSession(sessionId);
+    if (!existing) {
+      sendJson(res, 404, { error: `Session not found: ${sessionId}` });
+      return true;
+    }
+    const role = registry.get(existing.role_id);
+    if (!role) {
+      sendJson(res, 404, { error: "Role not found" });
+      return true;
+    }
+    const body = await readJsonBody(req);
+    const callerId = getCallerRoleId(req, url, body);
+    const callerRole = callerId === "owner" ? null : registry.get(callerId);
+    if (callerId !== role.id && !checkRoleControlPermission(callerId, callerRole, role)) {
+      sendJson(res, 403, { error: `权限不足：${callerId} 无权修改岗位 ${role.id} 的会话` });
+      return true;
+    }
+    const session = orchestrator.updateRoleTopicSession(role.id, sessionId, {
+      title: body.title,
+      status: body.status,
+      cwd: body.cwd,
+      resourceLocks: body.resourceLocks,
+    });
+    sendJson(res, 200, { ok: true, session });
+    return true;
+  }
+
+  const roleActionMatch = pathname.match(
+    /^\/api\/roles\/([a-z0-9-]+)\/(trigger|pause|resume|reset-breaker|new-session|abort|steer)$/
+  );
+  if (roleActionMatch && req.method === "POST") {
+    const [, id, action] = roleActionMatch;
+    const role = registry.get(id);
+    if (!role && !(id === REVIEWER && action === "abort")) {
+      sendJson(res, 404, { error: "Role not found" });
+      return true;
+    }
+    if (action === "abort") {
+      const body = await readJsonBody(req);
+      const reviewAbort = orchestrator.isReviewAbort(id, body?.taskId);
+      const callerId = getCallerRoleId(req, url, body);
+      const callerRole = callerId === "owner" ? null : registry.get(callerId);
+      const privileged = callerId === "owner" || callerId === "ceo";
+      const allowed = reviewAbort ? privileged || Number(callerRole?.tier) === 2 : checkRoleControlPermission(callerId, callerRole, role);
+      if (!allowed) {
+        sendJson(res, 403, { error: `越权拦截：${callerId} 无权中止岗位 ${id} 的当前任务` });
+        return true;
+      }
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        throw Object.assign(new Error("中止请求必须为对象"), { status: 400 });
+      }
+      for (const key of ["taskId", "runId", "sessionId"]) {
+        if (key in body && body[key] !== undefined && (typeof body[key] !== "string" || !body[key].trim())) {
+          throw Object.assign(new Error(`${key} 必须为非空字符串`), { status: 400 });
+        }
+      }
+      const result = orchestrator.abortRoleRun(id, {
+        requestedBy: callerId, reason: body.reason || `由 ${callerId} 手动中止当前任务`, taskId: body.taskId, runId: body.runId, sessionId: body.sessionId ?? null,
+      });
+      if (reviewAbort && !privileged && !result.aborted && orchestrator.activeReviewControllers.size > 0) {
+        sendJson(res, 403, { error: "越权拦截：仅可中止自己发起的独立审阅" });
+        return true;
+      }
+      sendJson(res, 200, result);
+      return true;
+    }
+    if (action === "steer") {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const callerId = getCallerRoleId(req, url, body);
+      const callerRole = callerId === "owner" ? null : registry.get(callerId);
+      if (!checkRoleControlPermission(callerId, callerRole, role)) {
+        sendJson(res, 403, { error: `越权拦截：${callerId} 无权纠偏岗位 ${id}` });
+        return true;
+      }
+      const message = String(body.message || "").trim();
+      if (!message) {
+        sendJson(res, 400, { error: "纠偏指令 message 不能为空" });
+        return true;
+      }
+      sendJson(
+        res,
+        200,
+        orchestrator.steerRole(id, {
+          requestedBy: callerId,
+          message,
+          sessionId: body.sessionId || null,
+          callerSessionId: body.callerSessionId || null,
+          queue: body.queue === true || ["queue", "queue_coalesce"].includes(String(body.deliveryMode || "").trim().toLowerCase()),
+        })
+      );
+      return true;
+    }
+    if (action === "new-session" || action === "reset-breaker") {
+      const session = action === "new-session";
+      const body = session ? await readJsonBody(req) : await readJsonBody(req).catch(() => ({}));
+      const legacyCaller = session && body?.resetBy && !url.searchParams.get("callerRole");
+      const callerId = getCallerRoleId(req, url, legacyCaller ? { ...body, requestedBy: body.requestedBy || body.resetBy } : body);
+      const callerRole = registry.get(callerId);
+      const permittedTarget = callerId === "owner" || callerId === "ceo" || Number(role.tier ?? 3) === 3;
+      if (!permittedTarget || !checkRoleControlPermission(callerId, callerRole, role)) {
+        sendJson(res, 403, { error: `权限不足：${callerId} 无权重置岗位 ${id}` });
+        return true;
+      }
+      const result = session
+        ? orchestrator.resetEmployeeSession(id, { resetBy: callerId, reason: body?.reason || "手动开启新会话", sessionId: body?.sessionId || null })
+        : { ok: true, state: orchestrator.resetCircuitBreaker(id) };
+      sendJson(res, 200, result);
+      return true;
+    }
+    const body = await readJsonBody(req);
+    const callerId = getCallerRoleId(req, url, body);
+    if (!checkRoleControlPermission(callerId, registry.get(callerId), role)) {
+      sendJson(res, 403, { error: `权限不足：${callerId} 无权控制岗位 ${id}` });
+      return true;
+    }
+    if (action === "pause") {
+      registry.saveRole({ ...role, enabled: false });
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+    if (action === "resume") {
+      registry.saveRole({ ...role, enabled: true });
+      orchestrator.resetCircuitBreaker(id);
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+    if (action === "trigger") {
+      if (rejectIfDraining()) return true;
+      const resList = await scheduler.evaluateTriggers({ forceRoleId: id, ignoreCooldown: true });
+      sendJson(res, 200, { results: resList.map(({ promise, ...rest }) => rest) });
+      return true;
+    }
+  }
+
+  return false;
+}

@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Company · 正在连接本地公司控制面</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #111622;
+      --border: #253047;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #6366f1;
+      --green: #10b981;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      background: radial-gradient(circle at 50% 25%, #161d31 0%, var(--bg) 68%);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      user-select: none;
+    }
+    .dragbar {
+      height: 44px;
+      flex-shrink: 0;
+      -webkit-app-region: drag;
+      display: flex;
+      align-items: center;
+      padding: 0 18px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+      border-bottom: 1px solid rgba(37, 48, 71, 0.55);
+      background: rgba(17, 22, 34, 0.75);
+    }
+    .center {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .card {
+      width: 440px;
+      max-width: 92vw;
+      background: rgba(17, 22, 34, 0.9);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px 26px;
+      text-align: center;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+    .logo-wrap {
+      width: 68px;
+      height: 68px;
+      margin: 0 auto 18px;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .ring {
+      position: absolute;
+      inset: -6px;
+      border-radius: 22px;
+      border: 2px solid transparent;
+      border-top-color: var(--accent);
+      border-right-color: var(--green);
+      animation: spin 1.3s linear infinite;
+    }
+    .logo-wrap img {
+      width: 60px;
+      height: 60px;
+      border-radius: 14px;
+    }
+    h1 { font-size: 18px; font-weight: 600; margin-bottom: 8px; letter-spacing: 0.01em; }
+    .status {
+      font-size: 13px;
+      color: #c7d2fe;
+      margin-bottom: 12px;
+      min-height: 20px;
+    }
+    .sub {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.6;
+      margin-bottom: 18px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: rgba(99, 102, 241, 0.14);
+      border: 1px solid rgba(99, 102, 241, 0.35);
+      font-family: "Cascadia Code", Consolas, monospace;
+      font-size: 11px;
+      color: #a5b4fc;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--amber);
+      animation: pulse 1.1s infinite;
+    }
+    .dot.online { background: var(--green); }
+    .actions {
+      margin-top: 18px;
+      display: flex;
+      justify-content: center;
+      gap: 10px;
+    }
+    button {
+      font-family: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      padding: 7px 14px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: #171e2e;
+      color: var(--text);
+    }
+    button:hover { background: #1e273b; border-color: #3a4a6b; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .connection-form { display: grid; gap: 8px; margin: 20px auto 0; max-width: 320px; text-align: left; }
+    .connection-form label { font-size: 13px; color: var(--muted); }
+    .connection-form input { width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: 7px; background: #101523; color: var(--text); box-sizing: border-box; }
+    .connection-form button { margin-top: 6px; min-height: 36px; }
+    .form-error { color: #ffabab; margin: 0; font-size: 13px; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+  </style>
+</head>
+<body>
+  <div class="dragbar">Agent Company</div>
+  <div class="center">
+    <div class="card">
+      <div class="logo-wrap">
+        <div class="ring"></div>
+        <img src="./assets/app-icon.png" alt="Agent Company" />
+      </div>
+      <h1>Agent Company</h1>
+      <div class="status" id="statusText">正在连接 Agent Company 控制面...</div>
+      <div class="sub">
+        请输入正在运行的控制面地址。远程连接请使用 HTTPS。
+      </div>
+      <div class="pill">
+        <span class="dot" id="statusDot"></span>
+        <span id="endpointText">connecting...</span>
+      </div>
+      <form class="connection-form" id="connectionForm">
+        <label for="server">服务器地址</label>
+        <input id="server" type="url" placeholder="https://company.example.com" required />
+        <label for="token">访问口令（可选）</label>
+        <input id="token" type="password" autocomplete="current-password" />
+        <p class="form-error" id="formError" role="alert"></p>
+        <button class="primary" type="submit">连接</button>
+      </form>
+      <div class="actions">
+        <button class="primary" id="btnRetry">立即重连</button>
+        <button id="btnTray">隐藏到托盘</button>
+      </div>
+    </div>
+  </div>
+  <script>
+    const statusText = document.getElementById("statusText");
+    const endpointText = document.getElementById("endpointText");
+    const statusDot = document.getElementById("statusDot");
+
+    function applyStatus(st) {
+      if (!st) return;
+      statusText.textContent = st.connectionConfigured === false ? "连接 Agent Company" :
+        st.detail || ({ online: "已连接", auth_required: "需要访问口令", reconnecting: "正在重试连接" }[st.status] || "正在连接…");
+      document.getElementById("btnRetry").disabled = st.connectionConfigured === false;
+      endpointText.parentElement.hidden = st.connectionConfigured === false;
+      if (st.mode === "remote" && st.baseUrl) {
+        endpointText.textContent = `${st.baseUrl} · remote`;
+      } else if (st.port) {
+        endpointText.textContent = `127.0.0.1:${st.port} · ${st.ownership || "connecting"}`;
+      }
+      statusDot.classList.toggle("online", st.status === "online");
+    }
+
+    if (window.agentDesktop) {
+      window.agentDesktop.getStatus().then(applyStatus).catch(() => {});
+      window.agentDesktop.onServiceStatus(applyStatus);
+      const form = document.getElementById("connectionForm");
+      const server = document.getElementById("server");
+      const token = document.getElementById("token");
+      const formError = document.getElementById("formError");
+      const connect = form.querySelector("button");
+      window.agentDesktop.getConnectionConfig().then((config) => {
+        if (!server.value) server.value = config.remoteUrl || "";
+        server.readOnly = config.addressFromEnv;
+        token.disabled = config.tokenFromEnv;
+        if (config.addressFromEnv || config.tokenFromEnv) {
+          formError.textContent = config.addressFromEnv ? "服务器地址由启动环境设置。" : "访问口令由启动环境设置。";
+        }
+      });
+      form.onsubmit = async (event) => {
+        event.preventDefault();
+        formError.textContent = "";
+        connect.disabled = true;
+        try {
+          const result = await window.agentDesktop.saveConnectionConfig({
+            mode: "remote", remoteUrl: server.value, authToken: token.value, keepExistingToken: !token.value,
+          });
+          token.value = "";
+          applyStatus(result.status);
+        } catch (error) {
+          formError.textContent = error.message;
+        } finally {
+          connect.disabled = false;
+        }
+      };
+      document.getElementById("btnRetry").onclick = () => window.agentDesktop.restartService().catch((error) => {
+        formError.textContent = error.message;
+      });
+      document.getElementById("btnTray").onclick = () => window.agentDesktop.hideToTray();
+    }
+  </script>
+</body>
+</html>

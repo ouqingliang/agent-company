@@ -1,0 +1,87 @@
+name: Windows desktop
+
+on:
+  pull_request:
+    paths: ['desktop/**', 'src/config/company-config.mjs', 'scripts/verify-desktop.mjs', '.github/workflows/desktop-windows.yml']
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - run: npm ci
+      - run: npm ci --prefix desktop
+      - name: Build installer and portable executable
+        env:
+          WIN_CSC_LINK: ${{ github.event_name != 'pull_request' && secrets.WIN_CSC_LINK || '' }}
+          WIN_CSC_KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
+        run: |
+          if ([bool]$env:WIN_CSC_LINK -ne [bool]$env:WIN_CSC_KEY_PASSWORD) {
+            throw 'Set both Windows signing secrets or leave both empty.'
+          }
+          if ($env:WIN_CSC_LINK) {
+            npm --prefix desktop run build:windows -- --config.forceCodeSigning=true
+          } else {
+            Write-Output 'Signing secrets are absent. Building unsigned Windows packages.'
+            npm --prefix desktop run build:windows
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke test packaged desktop against a temporary mock company
+        run: |
+          $env:AGENT_COMPANY_DESKTOP_EXE = (Resolve-Path 'desktop/dist/win-unpacked/Agent Company.exe').Path
+          npm run verify:desktop
+      - name: Verify and stage Windows packages
+        env:
+          SIGNING_CONFIGURED: ${{ github.event_name != 'pull_request' && secrets.WIN_CSC_LINK != '' }}
+        run: |
+          $packages = @(
+            'desktop/dist/agent-company-windows-setup-x64.exe',
+            'desktop/dist/agent-company-windows-portable-x64.exe'
+          )
+          New-Item -ItemType Directory windows-artifacts | Out-Null
+          foreach ($package in $packages) {
+            if (!(Test-Path $package -PathType Leaf)) { throw "Missing $package" }
+            if ($env:SIGNING_CONFIGURED -eq 'true' -and (Get-AuthenticodeSignature $package).Status -ne 'Valid') {
+              throw "Authenticode verification failed for $package"
+            }
+            Copy-Item $package windows-artifacts/
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-company-windows-x64
+          path: windows-artifacts/*.exe
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent-company-windows-x64
+      - name: Attach packages to the tag's release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$RELEASE_TAG" >/dev/null 2>&1 ||
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes ||
+            gh release view "$RELEASE_TAG" >/dev/null
+          gh release upload "$RELEASE_TAG" ./*.exe --clobber

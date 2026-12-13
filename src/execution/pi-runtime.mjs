@@ -1,0 +1,21 @@
+export const isPiRuntime = runtime => ["pi", "pi-codex", "pi-gemini"].includes(runtime);
+
+export function piProvider({ provider, runtime }) {
+  if (provider === "gemini-cli-oauth") return "google-ai-ultra";
+  return provider || (runtime === "pi-gemini" ? "google-ai-ultra" : "openai-codex");
+}
+
+export function piDefaultModel(provider) {
+  if (provider === "google-ai-ultra") return "gemini-4-hydrogen";
+  if (provider === "google" || provider === "google-vertex") return "gemini-3.8-flash";
+  return "gpt-6.2-sol";
+}
+
+export function piModel(role, provider = piProvider(role)) {
+  const legacy = role.runtime === "pi-gemini" || role.provider === "gemini-cli-oauth";
+  if (legacy && provider === "google-ai-ultra" &&
+      ["gpt-6-luna", "gemini-3.8-flash", "gemini-3.1-pro-preview"].includes(role.model)) {
+    return piDefaultModel(provider);
+  }
+  return role.model || piDefaultModel(provider);
+}

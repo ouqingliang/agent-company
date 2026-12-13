@@ -1,0 +1,110 @@
+name: Android APK
+
+on:
+  pull_request:
+    paths: ['mobile/**', '.github/workflows/android-apk.yml']
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      signed: ${{ steps.apk.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Install Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platform-tools platforms;android-35 build-tools;34.0.0 build-tools;35.0.0'
+      - name: Test, lint, build and verify APK
+        id: apk
+        env:
+          ANDROID_KEYSTORE_B64: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_B64 || '' }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEY_ALIAS || '' }}
+          ANDROID_KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEY_PASSWORD || '' }}
+        run: |
+          umask 077
+          if [[ -n "${ANDROID_KEYSTORE_B64}${ANDROID_KEYSTORE_PASSWORD}${ANDROID_KEY_ALIAS}${ANDROID_KEY_PASSWORD}" ]]; then
+            : "${ANDROID_KEYSTORE_B64:?Missing ANDROID_KEYSTORE_B64}"
+            : "${ANDROID_KEYSTORE_PASSWORD:?Missing ANDROID_KEYSTORE_PASSWORD}"
+            : "${ANDROID_KEY_ALIAS:?Missing ANDROID_KEY_ALIAS}"
+            : "${ANDROID_KEY_PASSWORD:?Missing ANDROID_KEY_PASSWORD}"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+            trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+            unset ANDROID_KEYSTORE_B64
+            gradle -p mobile --no-daemon testReleaseUnitTest assembleRelease lintRelease
+            variant=release
+            filename=agent-company-android.apk
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::Signing secrets are absent. Building an installable debug APK for testing.'
+            gradle -p mobile --no-daemon testDebugUnitTest assembleDebug lintRelease
+            variant=debug
+            filename=agent-company-android-debug.apk
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+          dir="mobile/app/build/outputs/apk/$variant"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$dir/app-$variant.apk"
+          mkdir -p dist-android
+          apk="dist-android/$filename"
+          cp "$dir/app-$variant.apk" "$apk"
+          jq --arg filename "$filename" --arg commit "$GITHUB_SHA" --arg variant "$variant" \
+            --arg sha256 "$(sha256sum "$apk" | cut -d' ' -f1)" --argjson size "$(stat -c %s "$apk")" \
+            '.elements[0] | { $filename, $variant, versionName, versionCode, $size, $sha256, $commit, builtAt: (now | todateiso8601) }' \
+            "$dir/output-metadata.json" > "dist-android/${filename%.apk}.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-company-android-apk
+          path: dist-android/
+          if-no-files-found: error
+
+  publish:
+    if: (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || (github.ref == 'refs/heads/main' && needs.build.outputs.signed == 'true')
+    needs: build
+    concurrency:
+      group: android-publish-${{ github.ref }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent-company-android-apk
+      - name: Attach the verified APK and metadata to the tag's release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [[ "$REF_TYPE" == branch ]]; then
+            if gh release view android-latest >/dev/null 2>&1; then
+              gh api --method PATCH 'repos/{owner}/{repo}/git/refs/tags/android-latest' -f sha="$GITHUB_SHA" >/dev/null
+              gh release upload android-latest ./agent-company-android.apk ./agent-company-android.json --clobber
+            else
+              gh release create android-latest ./agent-company-android.apk ./agent-company-android.json \
+                --target "$GITHUB_SHA" --title 'Agent Company Android' --notes "Signed Android build from $GITHUB_SHA"
+            fi
+            exit 0
+          fi
+          gh release view "$RELEASE_TAG" >/dev/null 2>&1 ||
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes ||
+            gh release view "$RELEASE_TAG" >/dev/null
+          gh release upload "$RELEASE_TAG" ./*.apk ./*.json --clobber

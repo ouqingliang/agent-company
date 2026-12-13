@@ -1,0 +1,19 @@
+{
+  "name": "Agent Company 控制台",
+  "short_name": "Agent Company",
+  "description": "多智能体公司云端与桌面控制台",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b0e14",
+  "theme_color": "#0b0e14",
+  "icons": [
+    {
+      "src": "/app-icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

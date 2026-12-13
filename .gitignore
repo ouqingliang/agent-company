@@ -1,0 +1,24 @@
+# Runtime state & company data (isolated from RSI source code rollbacks!)
+node_modules/
+paths.json
+data/
+roles/
+/memory/
+inbox/
+.env.local
+.pi/
+*.log
+dist/
+release/
+*.lnk
+mobile/.gradle/
+mobile/.kotlin/
+mobile/build/
+mobile/app/build/
+mobile/local.properties
+dist-android/
+*.jks
+*.keystore
+*.apk
+company.local.json
+runtime/

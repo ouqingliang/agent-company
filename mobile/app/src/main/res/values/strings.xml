@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">Agent Company</string>
+    <string name="connection_empty">输入正在运行的控制面地址，连接后即可查看对话、任务与组织。</string>
+    <string name="connection_connecting">正在连接…</string>
+    <string name="connection_settings">连接与通知设置</string>
+    <string name="connection_help">远程服务器使用 HTTPS。如果服务器已启用访问口令，请一并填写。</string>
+    <string name="connection_address">服务器地址</string>
+    <string name="connection_token">访问口令（可选）</string>
+    <string name="address_https_required">请输入有效的 HTTPS 地址。本机和 Android 模拟器可用 HTTP。</string>
+    <string name="notifications_switch">后台通知</string>
+    <string name="notifications_test">测试通知</string>
+    <string name="retry">重试</string>
+</resources>

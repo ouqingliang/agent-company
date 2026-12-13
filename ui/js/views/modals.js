@@ -1,0 +1,623 @@
+import { store } from "../store.js";
+import { esc, renderMarkdown } from "../markdown.js";
+import { api } from "../api.js";
+import { isDesktopApp, showToast } from "../desktop-ux.js";
+import {
+  FALLBACK_RUNTIME_CATALOG,
+  applyModelChange,
+  applyRuntimeChange,
+  getModelOptions,
+  getRuntimeOptions,
+  applyProviderChange,
+  getPermissionModeOptions,
+  getRuntimeSpec,
+  getThinkingOptions,
+} from "../role-form-model.js";
+
+const $ = (id) => document.getElementById(id);
+const bindClick = (id, fn) => {
+  const el = $(id);
+  if (el) el.onclick = fn;
+};
+const optHtml = (items, getVal, getLabel, selectedVal) =>
+  items.map((x) => `<option value="${esc(getVal(x))}" ${getVal(x) === selectedVal ? "selected" : ""}>${esc(getLabel(x))}</option>`).join("");
+
+let onModalClose;
+
+function disposeModal() {
+  const cleanup = onModalClose;
+  onModalClose = undefined;
+  cleanup?.();
+}
+
+export function openModal(html, onClose) {
+  disposeModal();
+  onModalClose = onClose;
+  $("modalContent")?.classList?.remove("modal-reader");
+  if ($("modalContent")) $("modalContent").innerHTML = html;
+  $("modalBackdrop")?.classList?.add("open");
+}
+
+export function closeModal() {
+  disposeModal();
+  $("modalContent")?.classList?.remove("modal-reader");
+  $("modalBackdrop")?.classList?.remove("open");
+}
+
+export function openNewRoleModal({ onCreated }) {
+  const catalog = store.runtimeCatalog || FALLBACK_RUNTIME_CATALOG;
+  const firstRole = !store.employees.length;
+  const specialistEngine = { runtime: "codex", provider: "openai-codex", model: "gpt-6.2-astra", thinking: "max" };
+  const managerEngine = { runtime: "antigravity-cli", provider: "google", model: "gemini-4-neon-high", thinking: "high" };
+  const starterEngine = { runtime: "mock", provider: "mock", model: "mock-1", thinking: "low" };
+  let draft = { ...(firstRole ? starterEngine : specialistEngine), permissionMode: "full" };
+  let userEditedEngine = false;
+
+  openModal(`
+    <h3>${firstRole ? "创建 CEO" : "新增岗位"}</h3>
+    <div class="form-grid">
+      <div class="field"><label>岗位 ID (小写字母与连字符)</label><input id="nrId" placeholder="例如 eng-lead" ${firstRole ? 'value="ceo" readonly' : ""} /></div>
+      <div class="field"><label>岗位名称</label><input id="nrName" placeholder="例如工程负责人" ${firstRole ? 'value="CEO"' : ""} /></div>
+      <div class="field"><label>职称</label><input id="nrTitle" placeholder="例如研发与交付" /></div>
+      <div class="field"><label>汇报给</label><select id="nrReportsTo">${firstRole ? '<option value="owner">所有者</option>' : optHtml(store.employees, (e) => e.id, (e) => `${e.name} (${e.id})`)}</select></div>
+      <div class="field">
+        <label>职级</label>
+        <select id="nrTier">${firstRole ? '<option value="1">Tier 1 · CEO</option>' : `
+          <option value="2">Tier 2 · 部门负责人</option>
+          <option value="3" selected>Tier 3 · 执行专员</option>`}
+        </select>
+      </div>
+      <div class="field">
+        <label>执行引擎 (Runtime)</label>
+        <select id="nrRuntime">${optHtml(getRuntimeOptions(catalog, draft.runtime), (rt) => rt.id, (rt) => rt.label, draft.runtime)}</select>
+      </div>
+      <div class="field" id="nrProviderWrap">
+        <label id="nrProviderLabel">Provider</label>
+        <input id="nrProvider" list="nrProviderList" value="${esc(draft.provider)}" />
+        <datalist id="nrProviderList"></datalist>
+      </div>
+      <div class="field"><label>执行权限</label><select id="nrPermissionMode"></select></div>
+      <div class="field">
+        <label>模型 (选择预设或直接输入)</label>
+        <input id="nrModel" list="nrModelList" value="${esc(draft.model)}" placeholder="选择或输入模型 ID" />
+        <datalist id="nrModelList"></datalist>
+      </div>
+      <div class="field"><label>思考档位 (Thinking)</label><select id="nrThinking"></select></div>
+      <div class="field full"><label for="nrAgentsMd">岗位 AGENTS.md</label><textarea id="nrAgentsMd" rows="5" placeholder="岗位职责和工作规范。自动保存到 workspaces/&lt;id&gt;/AGENTS.md"></textarea></div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button id="btnCancelModal">取消</button>
+      <button class="primary" id="btnCreateConfirm">创建岗位</button>
+    </div>
+  `);
+
+  const [nrRuntime, nrProviderWrap, nrProvider, nrProviderList, nrModel, nrModelList, nrThinking, nrPermissionMode] =
+    ["nrRuntime", "nrProviderWrap", "nrProvider", "nrProviderList", "nrModel", "nrModelList", "nrThinking", "nrPermissionMode"].map($);
+
+  const syncThinkingOptions = (rt) => {
+    const tOpts = getThinkingOptions(catalog, rt.id, draft.model, draft.thinking);
+    nrThinking.innerHTML = optHtml(tOpts, (t) => t.value, (t) => t.label);
+    if (!tOpts.some((t) => t.value === draft.thinking)) draft.thinking = rt.defaultThinking || tOpts[0]?.value || "low";
+    nrThinking.value = draft.thinking;
+  };
+
+  function syncModels(rt) {
+    nrModelList.innerHTML = getModelOptions(catalog, rt.id, draft.model, draft.provider)
+      .map((m) => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`)
+      .join("");
+    nrModel.value = draft.model;
+    syncThinkingOptions(rt);
+  }
+
+  const syncModalControls = () => {
+    const rt = getRuntimeSpec(catalog, draft.runtime);
+    if (!rt) return;
+    nrRuntime.value = draft.runtime;
+    nrProviderWrap.style.display = rt.usesProvider ? "" : "none";
+    nrProviderList.innerHTML = (rt.providers || []).map((p) => `<option value="${esc(p)}"></option>`).join("");
+    nrProvider.value = rt.usesProvider ? draft.provider : rt.defaultProvider;
+    syncModels(rt);
+    const pOpts = getPermissionModeOptions(catalog, rt.id, draft.permissionMode);
+    nrPermissionMode.innerHTML = optHtml(pOpts, (m) => m.id, (m) => m.label);
+    if (!pOpts.some((m) => m.id === draft.permissionMode)) draft.permissionMode = rt.defaultPermissionMode || "full";
+    nrPermissionMode.value = draft.permissionMode;
+  };
+
+  const nrTier = $("nrTier");
+  nrTier.onchange = () => {
+    if (userEditedEngine) return;
+    Object.assign(draft, Number(nrTier.value) === 2 ? managerEngine : specialistEngine);
+    syncModalControls();
+  };
+  nrRuntime.onchange = () => {
+    userEditedEngine = true;
+    draft = applyRuntimeChange(draft, nrRuntime.value, catalog);
+    syncModalControls();
+  };
+  nrProvider.oninput = () => {
+    const provider = nrProvider.value.trim();
+    if (provider === draft.provider) return;
+    userEditedEngine = true;
+    draft = applyProviderChange(draft, provider, catalog);
+    const rt = getRuntimeSpec(catalog, draft.runtime);
+    if (rt) syncModels(rt);
+  };
+  const onModelEdited = () => {
+    userEditedEngine = true;
+    draft = applyModelChange(draft, nrModel.value, catalog);
+    const rt = getRuntimeSpec(catalog, draft.runtime);
+    if (rt) syncThinkingOptions(rt);
+  };
+  nrModel.oninput = nrModel.onchange = onModelEdited;
+  nrThinking.onchange = () => {
+    userEditedEngine = true;
+    draft.thinking = nrThinking.value;
+  };
+  nrPermissionMode.onchange = () => {
+    draft.permissionMode = nrPermissionMode.value;
+  };
+  syncModalControls();
+
+  bindClick("btnCancelModal", closeModal);
+  bindClick("btnCreateConfirm", async () => {
+    const rt = getRuntimeSpec(catalog, nrRuntime.value);
+    const payload = {
+      id: $("nrId").value.trim(),
+      name: $("nrName").value.trim(),
+      title: $("nrTitle").value.trim() || (firstRole ? "首席执行官" : "专员"),
+      tier: Number($("nrTier").value),
+      reportsTo: $("nrReportsTo").value,
+      runtime: nrRuntime.value,
+      provider: rt?.usesProvider ? nrProvider.value.trim() || rt.defaultProvider : rt?.defaultProvider || "openai-codex",
+      model: nrModel.value.trim() || rt?.defaultModel || draft.model,
+      thinking: nrThinking.value,
+      guardrails: { permissionMode: nrPermissionMode.value || "full" },
+      agentsMd: $("nrAgentsMd").value,
+    };
+    try {
+      await api("/api/roles", { method: "POST", body: JSON.stringify(payload) });
+      closeModal();
+      await onCreated(payload.id);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+}
+
+const OWNERSHIP_LABELS = {
+  remote: "远程瘦客户端（不启动本地 Watchdog）",
+  managed: "无黑框托管 Watchdog",
+};
+
+export async function renderDiagnostics(root, signal) {
+  root.innerHTML = '<p role="status">正在检测本地引擎与 Git 仓库…</p>';
+  const [diag, apkMeta] = await Promise.all([
+    api("/api/diagnostics", { signal }),
+    api("/api/mobile/apk/meta", { signal }).catch(() => null),
+  ]);
+  const repos = diag.repos || {};
+  const desktop = isDesktopApp();
+  const desktopStatus = desktop ? await window.agentDesktop.getStatus().catch(() => null) : null;
+  const connCfg = desktop && window.agentDesktop.getConnectionConfig
+    ? await window.agentDesktop.getConnectionConfig().catch(() => null)
+    : null;
+
+  const renderRepoRow = (key, label, r) => `
+    <div class="repo-row">
+      <div style="min-width:0;">
+        <strong>${esc(label)}</strong> <span class="tag">${esc(r?.head || "no-git")}</span>
+        ${r?.dirtyCount ? `<span class="badge unread">${r.dirtyCount} 未提交</span>` : `<span class="badge done">clean</span>`}
+        <div style="font-size:11px;color:var(--muted);font-family:var(--mono);margin-top:2px;">${esc(r?.dir || "")}</div>
+        <div style="font-size:11px;color:${r?.remote ? "#6ee7b7" : "#fcd34d"};margin-top:2px;">
+          GitHub: ${esc(r?.remote || "未绑定 remote（可用 gh repo create 绑定独立私有库）")}
+        </div>
+      </div>
+      <div style="display:flex;gap:6px;flex-shrink:0;">
+        ${desktop && desktopStatus?.ownership !== "remote" && r?.dir ? `<button class="sm repo-open" data-dir="${esc(r.dir)}">📂 目录</button>` : ""}
+        <button class="sm repo-sync" data-repo="${key}" data-push="false">Commit</button>
+        <button class="primary sm repo-sync" data-repo="${key}" data-push="true">Push</button>
+      </div>
+    </div>`;
+
+  const isRemote = connCfg?.mode === "remote";
+  const desktopCard = desktop
+    ? `<div class="card" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="card-title">
+          <span>🖥 Electron Windows 独立桌面 App 状态</span>
+          <span class="badge done">Electron ${esc(window.agentDesktop.versions?.electron || "")}</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);line-height:1.6;">
+          托管模式：<strong style="color:var(--text)">${OWNERSHIP_LABELS[desktopStatus?.ownership] || "已挂载现有后台服务"}</strong>
+          · 当前地址：<code style="font-family:var(--mono)">${esc(desktopStatus?.baseUrl || `http://127.0.0.1:${desktopStatus?.port || 4310}`)}</code>
+          · 托盘常驻：<strong>已开启（关窗退托盘不中断服务）</strong>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;">
+          <button class="sm" id="btnDesktopNotifyTest">🔔 测试 Windows 原生通知</button>
+          ${desktopStatus?.packaged ? "" : '<button class="sm" id="btnDesktopShortcuts">重建快捷方式</button>'}
+          <button class="sm" id="btnDesktopTray">🔽 隐藏到系统托盘</button>
+        </div>
+      </div>
+      <div class="card" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="card-title">
+          <span>🌐 连接模式（本地 / 远程服务器）</span>
+          ${connCfg?.envOverride
+            ? `<span class="badge queued">环境变量已接管</span>`
+            : `<span class="badge ${isRemote ? "running" : "done"}">${isRemote ? "远程模式" : "本地模式"}</span>`}
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label>运行模式</label>
+            <select id="desktopConnMode" ${connCfg?.addressFromEnv ? "disabled" : ""}>
+              ${connCfg?.packaged ? "" : `<option value="local" ${!isRemote ? "selected" : ""}>本地服务（端口 ${esc(String(desktopStatus?.port || 4310))}）</option>`}
+              <option value="remote" ${isRemote ? "selected" : ""}>连接服务器</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>访问 Token / 密码（远程或开启鉴权时填写）</label>
+            <input id="desktopConnToken" type="password" ${connCfg?.tokenFromEnv ? "disabled" : ""} placeholder="${
+              connCfg?.hasSavedAuthToken ? "已保存 Token（留空则保持不变）" : "对应 AGENT_COMPANY_AUTH_TOKEN"
+            }" />
+          </div>
+          <div class="field full" id="desktopRemoteUrlWrap" style="${isRemote ? "" : "display:none;"}">
+            <label>远程服务器 URL</label>
+            <input id="desktopConnRemoteUrl" ${connCfg?.addressFromEnv ? "readonly" : ""} value="${esc(connCfg?.remoteUrl || "")}" placeholder="例如 https://your-host.example.com 或 http://127.0.0.1:4310" />
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span style="font-size:11px;color:var(--muted);">配置文件：<code>${esc(connCfg?.configPath || "desktop-config.json")}</code></span>
+          <button class="primary sm" id="btnSaveDesktopConn">保存并重新连接</button>
+        </div>
+      </div>`
+    : "";
+
+  if (signal.aborted) return;
+  root.innerHTML = `
+    ${desktopCard}
+    <div class="card">
+      <div class="card-title">Android 客户端</div>
+      ${apkMeta?.available ? `<p>${[
+        apkMeta.versionName && "v" + apkMeta.versionName,
+        (apkMeta.size / 1048576).toFixed(1) + " MB",
+        apkMeta.sha256 && "SHA256 " + String(apkMeta.sha256).slice(0, 12),
+        apkMeta.commit && "提交 " + String(apkMeta.commit).slice(0, 8),
+      ].filter(Boolean).map(esc).join(" · ")}</p>
+      <p>后台及锁屏可接收拍板、汇报与紧急通知。</p>
+      <a class="button primary sm" href="/api/mobile/apk" download="agent-company-android.apk">⬇️ 一键下载 Android APK</a>`
+        : `<p>${apkMeta ? "此服务器尚未提供 APK。可到项目的 GitHub Releases 下载。" : "暂时无法读取安装包信息。"}</p>`}
+      ${window.agentMobile ? `<button class="sm" id="btnMobileSettings">⚙️ 连接与通知设置</button>
+        <button class="sm" id="btnMobileTest">🔔 测试手机弹窗通知</button>` : ""}
+    </div>
+    <div class="card" style="display:flex;flex-direction:column;gap:8px;">
+      <div class="card-title"><span>平台代码与公司数据</span></div>
+      ${renderRepoRow("code", "① 平台代码仓 (code · OS 源码)", repos.code)}
+      ${renderRepoRow("company", "② 公司本体仓 (company · 组织 + 记忆，忽略 runtime DB)", repos.company)}
+    </div>
+    <div class="card">
+      <div class="card-title"><h4>挂载路径</h4></div>
+      ${diag.mounts?.length ? diag.mounts.map(mount => `<div class="repo-row">
+        <strong>${esc(mount.alias)}</strong><code>${esc(mount.path || "—")}</code>
+        <span class="badge ${mount.status === "available" ? "done" : "queued"}">${esc(mount.reason || "可用")}</span>
+      </div>`).join("") : '<p class="muted">未配置挂载路径</p>'}
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Runtime & Pi OAuth 诊断</span></div>
+      <pre style="background:#0b0e14;padding:10px;border-radius:6px;overflow:auto;font-family:var(--mono);font-size:11px;">${esc(
+        JSON.stringify(diag.runtimes, null, 2)
+      )}</pre>
+    </div>
+  `;
+
+  bindClick("btnMobileSettings", () => window.agentMobile.openSettings());
+  bindClick("btnMobileTest", () => window.agentMobile.testNotification());
+  root.querySelectorAll(".repo-open").forEach((b) => { b.onclick = () => window.agentDesktop.openPath(b.dataset.dir); });
+  bindClick("btnDesktopNotifyTest", async () => {
+    await window.agentDesktop.notifyTest();
+    showToast("已触发 Windows 原生通知测试", "success");
+  });
+  bindClick("btnDesktopShortcuts", async () => {
+    const res = await window.agentDesktop.installShortcuts();
+    showToast(res.ok ? "已更新桌面与开始菜单快捷方式" : "快捷方式写入失败", res.ok ? "success" : "error");
+  });
+  bindClick("btnDesktopTray", () => {
+    closeModal();
+    window.agentDesktop.hideToTray();
+  });
+
+  const modeSel = $("desktopConnMode");
+  const urlWrap = $("desktopRemoteUrlWrap");
+  if (modeSel && urlWrap) {
+    modeSel.onchange = () => { urlWrap.style.display = modeSel.value === "remote" ? "" : "none"; };
+  }
+  const saveConnBtn = $("btnSaveDesktopConn");
+  if (saveConnBtn && window.agentDesktop?.saveConnectionConfig) {
+    saveConnBtn.onclick = async () => {
+      const mode = modeSel?.value || "local";
+      const remoteUrl = $("desktopConnRemoteUrl")?.value?.trim() || "";
+      const authToken = $("desktopConnToken")?.value || "";
+      try {
+        saveConnBtn.disabled = true;
+        saveConnBtn.textContent = "正在重连...";
+        await window.agentDesktop.saveConnectionConfig({ mode, remoteUrl, authToken, keepExistingToken: true });
+        closeModal();
+        showToast(mode === "remote" ? `已切换至远程服务 ${remoteUrl}` : "已切换回本地托管模式", "success", 3200);
+      } catch (err) {
+        saveConnBtn.disabled = false;
+        saveConnBtn.textContent = "保存并重新连接";
+        showToast(err.message || "保存远程连接配置失败", "error");
+      }
+    };
+  }
+
+  root.querySelectorAll(".repo-sync").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        const res = await api(`/api/repos/${btn.dataset.repo}/sync`, {
+          method: "POST",
+          body: JSON.stringify({ push: btn.dataset.push === "true", requestedBy: "owner" }),
+        });
+        showToast(
+          `仓库 ${res.repo} (${res.head})：${res.committed ? "已提交" : "无新变更"}${
+            res.pushed ? "，已推送到 GitHub！" : res.pushNote ? `；${res.pushNote}` : ""
+          }`,
+          "success",
+          4200
+        );
+        if (!signal.aborted) await renderDiagnostics(root, signal);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+  });
+}
+
+function isAbsoluteDocPath(p) {
+  const s = String(p || "").trim();
+  return s.startsWith("/") || /^file:\/\//i.test(s) || /^[A-Za-z]:[\\/]/.test(s);
+}
+
+function joinRelativeDocPath(baseDir, relPath) {
+  const cleanRel = String(relPath || "").trim();
+  if (!baseDir || isAbsoluteDocPath(cleanRel)) return cleanRel;
+  const sep = baseDir.includes("\\") ? "\\" : "/";
+  const parts = baseDir.replace(/[\\/]+$/, "").split(/[\\/]/);
+  for (const seg of cleanRel.split(/[\\/]+/)) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 1) parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return parts.join(sep) || cleanRel;
+}
+
+function dirnameOfPath(p) {
+  const s = String(p || "").replace(/[\\/]+$/, "");
+  const idx = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  return idx > 0 ? s.slice(0, idx) : "";
+}
+
+function formatByteSize(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n < 1024) return `${Math.max(0, Math.round(n))} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export async function openMarkdownReaderModal(filePath, { baseDir = "", history = [] } = {}) {
+  const targetPath = joinRelativeDocPath(baseDir, filePath);
+  const shortName = String(targetPath || filePath || "").split(/[\\/]/).pop() || "文件预览";
+  const renderShell = (headerExtra, bodyHtml, { resolvedPath = targetPath, showCopyContent = false } = {}) => {
+    disposeModal();
+    const contentEl = $("modalContent");
+    if (contentEl) {
+      contentEl.classList?.add("modal-reader");
+      contentEl.innerHTML = `
+        <div class="md-reader-header">
+          <div class="md-reader-meta">
+            <div class="md-reader-title">📄 ${esc(shortName)}${headerExtra ? ` <span class="tag">${esc(headerExtra)}</span>` : ""}</div>
+            <div class="md-reader-path" title="${esc(resolvedPath)}">${esc(resolvedPath)}</div>
+          </div>
+          <div class="md-reader-actions">
+            ${history.length > 0 ? `<button class="sm" id="btnMdReaderBack">← 返回</button>` : ""}
+            <button class="success sm" id="btnMdCopyContent" style="${showCopyContent ? "" : "display:none;"}">📋 复制全文</button>
+            <button class="sm" id="btnMdCopyPath">📋 复制路径</button>
+            <button class="sm" id="btnMdToggleRaw" style="display:none;">📝 源码</button>
+            <button class="primary sm" id="btnMdReaderClose">✕ 关闭</button>
+          </div>
+        </div>
+        ${bodyHtml}
+      `;
+    }
+    $("modalBackdrop")?.classList?.add("open");
+    bindClick("btnMdReaderClose", closeModal);
+    bindClick("btnMdReaderBack", () => {
+      const prev = history[history.length - 1];
+      if (prev) openMarkdownReaderModal(prev, { history: history.slice(0, -1) });
+    });
+    bindClick("btnMdCopyPath", async () => {
+      try {
+        await navigator.clipboard?.writeText(resolvedPath);
+        showToast("已复制文件路径", "success", 2000);
+      } catch {
+        showToast(`路径：${resolvedPath}`, "info", 3200);
+      }
+    });
+  };
+
+  renderShell("", `<div style="color:var(--muted);padding:12px 0;">正在安全读取文件内容...</div>`);
+
+  try {
+    const data = await api(`/api/files/read?path=${encodeURIComponent(targetPath)}`);
+    const resolvedPath = data.path || targetPath;
+    const resolvedDir = dirnameOfPath(resolvedPath);
+    const sizeLabel = `${formatByteSize(data.size)}${data.truncated ? " · 已截断至 512 KB" : ""}`;
+    const isBinary = Boolean(data.binary || data.format === "binary");
+    const isMarkdown = !isBinary && (data.format === "markdown" || (!data.format && /\.(?:md|markdown)$/i.test(resolvedPath)));
+    const truncBanner = data.truncated
+      ? `<div class="md-reader-banner">⚠️ 文件超过 512 KB 上限，已截断展示前 512 KB 内容（完整文件共 ${esc(
+          formatByteSize(data.size)
+        )}）。</div>`
+      : "";
+
+    if (isBinary) {
+      const extLabel = data.ext || "二进制";
+      renderShell(
+        `${extLabel} · ${formatByteSize(data.size)}`,
+        `<div class="md-reader-binary card" id="mdReaderBinary">
+          <div class="card-title"><span>📦 二进制文件不支持纯文本预览</span><span class="tag">${esc(extLabel)}</span></div>
+          <p>文件名：<strong>${esc(data.name || shortName)}</strong> · 大小：<strong>${esc(formatByteSize(data.size))}</strong></p>
+          <p class="muted">检测到二进制特征，为避免乱码已跳过纯文本渲染。可点击上方「复制路径」使用本地工具查看。</p>
+        </div>`,
+        { resolvedPath }
+      );
+      return;
+    }
+
+    const contentText = data.content || "";
+    const bodyHtml = isMarkdown
+      ? `${truncBanner}
+        <div class="md-reader-body msg-body" id="mdReaderBody" data-doc-path="${esc(resolvedPath)}" data-doc-dir="${esc(
+          resolvedDir
+        )}">${renderMarkdown(contentText, { baseDir: resolvedDir })}</div>
+        <pre class="md-reader-raw" id="mdReaderRaw" style="display:none;">${esc(contentText)}</pre>`
+      : `${truncBanner}
+        <pre class="md-reader-raw" id="mdReaderRaw">${esc(contentText)}</pre>`;
+
+    renderShell(
+      data.ext ? `${data.ext} · ${sizeLabel}` : sizeLabel,
+      bodyHtml,
+      { resolvedPath, showCopyContent: true }
+    );
+
+    bindClick("btnMdCopyContent", async () => {
+      try {
+        await navigator.clipboard?.writeText(contentText);
+        showToast(`已复制全文（${contentText.length} 字符）`, "success", 2000);
+      } catch {
+        showToast("剪贴板不可用，请手动选中复制", "warn", 2600);
+      }
+    });
+
+    if (isMarkdown) {
+      const bodyEl = $("mdReaderBody");
+      const rawEl = $("mdReaderRaw");
+      const toggleBtn = $("btnMdToggleRaw");
+      if (bodyEl) bodyEl._mdHistory = [...history];
+      if (toggleBtn && bodyEl && rawEl) {
+        toggleBtn.style.display = "";
+        let showingRaw = false;
+        toggleBtn.onclick = () => {
+          showingRaw = !showingRaw;
+          bodyEl.style.display = showingRaw ? "none" : "";
+          rawEl.style.display = showingRaw ? "" : "none";
+          toggleBtn.textContent = showingRaw ? "📖 排版" : "📝 源码";
+        };
+      }
+    }
+  } catch (err) {
+    renderShell(
+      "读取失败",
+      `<div class="md-reader-error">❌ 无法打开文件：${esc(err?.message || "未知错误")}</div>`
+    );
+  }
+}
+
+export function openNewCeoTopicModal({ onCreate } = {}) {
+  openModal(`
+    <h3>💬 新建 CEO 话题会话</h3>
+    <div class="form-grid">
+      <div class="field full">
+        <label for="newTopicTitle">话题标题（必填）</label>
+        <input id="newTopicTitle" placeholder="如：架构重构 / 缺陷排查 / 版本发布" autofocus />
+      </div>
+      <div class="field full">
+        <label for="newTopicCwd">工作目录（可选，留空沿用公司默认目录）</label>
+        <input id="newTopicCwd" placeholder="如：/path/to/workspace" />
+      </div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button id="btnCancelNewTopic">取消</button>
+      <button class="primary" id="btnConfirmNewTopic">创建并进入话题</button>
+    </div>
+  `);
+  const titleEl = $("newTopicTitle");
+  const cwdEl = $("newTopicCwd");
+  const submit = async () => {
+    const title = titleEl?.value?.trim() || "";
+    const cwd = cwdEl?.value?.trim() || "";
+    if (!title) {
+      showToast("请先输入话题标题", "warn");
+      titleEl?.focus?.();
+      return;
+    }
+    const btn = $("btnConfirmNewTopic");
+    if (btn) btn.disabled = true;
+    try {
+      await onCreate?.({ title, cwd });
+      closeModal();
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      showToast(err?.message || "创建话题失败", "error");
+    }
+  };
+  bindClick("btnCancelNewTopic", closeModal);
+  bindClick("btnConfirmNewTopic", submit);
+  if (titleEl) {
+    titleEl.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submit();
+      }
+    };
+    setTimeout(() => titleEl.focus?.(), 20);
+  }
+}
+
+export function closeImageLightbox() {
+  $("imgLightbox")?.classList?.remove("open");
+}
+
+export function openImageLightbox(src, caption = "") {
+  if (!src || typeof document === "undefined") return;
+  let lb = $("imgLightbox");
+  if (!lb) {
+    lb = document.createElement("div");
+    lb.id = "imgLightbox";
+    lb.className = "img-lightbox";
+    document.body?.appendChild?.(lb);
+  }
+  lb.innerHTML = `
+    <div class="img-lightbox-bar">
+      <span class="img-lightbox-caption">${esc(caption || "图片预览")}</span>
+      <div style="display:flex;gap:6px;flex-shrink:0;">
+        <button class="sm" id="btnLightboxZoom">🔍 100% 原始尺寸</button>
+        <button class="primary sm" id="btnLightboxClose">✕ 关闭</button>
+      </div>
+    </div>
+    <div class="img-lightbox-stage" id="imgLightboxStage">
+      <img class="img-lightbox-img" id="imgLightboxImg" src="${esc(src)}" alt="${esc(caption)}" />
+    </div>
+  `;
+  lb.classList?.add("open");
+
+  const imgEl = $("imgLightboxImg");
+  const zoomBtn = $("btnLightboxZoom");
+  const toggleZoom = () => {
+    if (!imgEl) return;
+    const zoomed = imgEl.classList?.toggle("zoomed");
+    if (zoomBtn) zoomBtn.textContent = zoomed ? "🪟 适应窗口" : "🔍 100% 原始尺寸";
+  };
+  if (imgEl) imgEl.onclick = (e) => { e?.stopPropagation?.(); toggleZoom(); };
+  if (zoomBtn) zoomBtn.onclick = (e) => { e?.stopPropagation?.(); toggleZoom(); };
+  bindClick("btnLightboxClose", closeImageLightbox);
+  const stage = $("imgLightboxStage");
+  if (stage) {
+    stage.onclick = (e) => {
+      if (e.target === stage) closeImageLightbox();
+    };
+  }
+  lb.onclick = (e) => {
+    if (e.target === lb) closeImageLightbox();
+  };
+}

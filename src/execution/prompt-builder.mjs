@@ -1,0 +1,220 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { mergeLegacyRoleDocs } from "../org/role-registry.mjs";
+import { sharedAgentsPath } from "../core/file-guard.mjs";
+import { loadPromptSkillsIndex } from "./skills-loader.mjs";
+import { getAuthorityForRole } from "../domain/types.mjs";
+
+const clip = (value, limit) => {
+  const text = String(value ?? "").trim().replace(/\s+/g, " ");
+  return text.length > limit ? text.slice(0, limit - 1) + "…" : text;
+};
+const thinIndex = (text, limit) => text.length <= limit ? text : text.slice(0, Math.max(0, text.lastIndexOf("\n", limit)) || limit);
+
+const NATIVE_AGENTS_RUNTIMES = new Set(["codex", "antigravity-cli"]);
+const roleDocs = (role) => role?.agentsMd ?? mergeLegacyRoleDocs(role?.charter, role?.sop);
+
+export function isCwdCoveredByRoleAgents(role, cwd) {
+  if (!NATIVE_AGENTS_RUNTIMES.has(role?.runtime) || role.agentsSource === "legacy" || !role.agentsPath || !cwd) return false;
+  try {
+    if (!fs.lstatSync(role.agentsPath).isFile()) return false;
+    const workspace = fs.realpathSync(path.dirname(role.agentsPath));
+    const start = fs.realpathSync(cwd);
+    const relative = path.relative(workspace, start);
+    if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep)) return false;
+    if (fs.existsSync(path.join(workspace, "AGENTS.override.md"))) return false;
+    if (start === workspace) return true;
+    // Native discovery is bounded by the nearest Git root, including worktrees with a .git file.
+    for (let dir = start; ; dir = path.dirname(dir)) {
+      if (fs.existsSync(path.join(dir, ".git"))) {
+        const fromWorkspace = path.relative(dir, workspace);
+        return !path.isAbsolute(fromWorkspace) && fromWorkspace !== ".." && !fromWorkspace.startsWith(".." + path.sep);
+      }
+      if (path.dirname(dir) === dir) return false;
+    }
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+    throw error;
+  }
+}
+
+const DEFAULT_OWNER_TITLE = "老板";
+export const audienceRule = (ownerFacing, ownerTitle = DEFAULT_OWNER_TITLE) => ownerFacing
+  ? `本轮直接回复${ownerTitle}，可自然称「您」或「${ownerTitle}」，无需每条问候。`
+  : "本轮为内部工作。直接说事，必要时称岗位，不沿用先前对话的称呼。";
+
+const DEFAULT_WRITING_RULE = "面向人读的文档由实际业务负责岗依原件撰写，用完整短句讲清因果、差异与结论；源码路径、实现细节与原始记录留原件或附录，发前按需用 co doc-lint 校验，勿为写稿唤醒无关部门。";
+const DEFAULT_AUTONOMY = "🟢 绿灯自主闭环到底（严禁发 co decide 或在汇报里问「要不要继续/请拍板」）：明确 Bug 修复、更新特性分支、本地测试验证、常规巡检与常规平台修复。🟡 仅重大架构方向取舍、重大流程与核心交互变更、或合入主干/生产发布前走 co decide。🔴 严禁擅动未授权生产服务或对外正式发布。";
+const DELEGATION = "禁用 CLI 内置 invoke_subagent / define_subagent / swarm；只派给直属下属。绿灯单目标一次闭环授权，只给目标、边界与验收，不拆段或代写施工步骤。遇异常先 co mem search 查历史根因再派单，严禁失忆重查；后台长跑用 co schedule --when-file --notify 就绪回推。并行派 2 名及以上下属统一用 co batch（1 次汇总回调），严禁连发零散 co delegate --async。异步重活派完立即释放回合，不死等超过 5 分钟。派单默认不限时，严禁设硬超时中途砍停；用 co schedule 盯进度，偏题或卡死时止损。";
+const ASK_RULE = "有来自同一上级的在途非批次派单时，沿原单推进，勿再用 co ask；确遇阻塞需立即裁决才用 --reason blocked。";
+const T2_DELEGATION = "禁止让 1 个 T2 只管 1 个通用 T3 做传话，仅在职能拆分或硬核并行时派给直属 T3。";
+const CEO_DELEGATION = "决策者直接交办时，凡读长码、改代码逻辑或跑验证一律派单并在 2 分钟内结束回合回复分工，不把决策者晾在单回合闷头干活；仅已核清的几行确定性小改或轻量收尾可直接就地闭环，确需亲自核查超 1~2 分钟先发 co report --progress 短回执再继续。";
+const STEER_RULE = '纠偏用 co steer <岗位> "<指令>"，默认立即打断并保会话续跑，仅在需要等本轮跑完时加 --queue。';
+
+const textOrEmpty = (v) => (typeof v === "string" ? v.trim() : "");
+
+function readOptionalPolicyFile(companyDir, relPath = "prompts/policy.md") {
+  if (!companyDir) return "";
+  const file = path.resolve(companyDir, relPath);
+  const relative = path.relative(companyDir, file);
+  if (path.isAbsolute(relative) || relative.split(path.sep)[0] === "..") return "";
+  try {
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return "";
+    return fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function loadCompanyPromptPolicy({ companyConfig = null, paths = null } = {}) {
+  const cfg = companyConfig?.promptPolicy && typeof companyConfig.promptPolicy === "object"
+    ? companyConfig.promptPolicy
+    : {};
+  const ownerTitle = textOrEmpty(cfg.ownerTitle) || DEFAULT_OWNER_TITLE;
+  const writingRule = textOrEmpty(cfg.writingRule) || DEFAULT_WRITING_RULE;
+  const autonomyRule = textOrEmpty(cfg.autonomyRule) || DEFAULT_AUTONOMY;
+  const filePolicy = readOptionalPolicyFile(paths?.companyDir, textOrEmpty(cfg.policyFile) || "prompts/policy.md");
+  const extraAll = textOrEmpty(cfg.all);
+  const extraManager = textOrEmpty(cfg.manager);
+  const extraCeo = textOrEmpty(cfg.ceo);
+  return { ownerTitle, writingRule, autonomyRule, filePolicy, extraAll, extraManager, extraCeo };
+}
+
+export function computeContextHash(memoryIndexText = "", skillsIndexText = "", { role, rules, directReports = [], companyConfig = null, paths = null,
+    policy = companyConfig || paths ? loadCompanyPromptPolicy({ companyConfig, paths }) : null } = {}) {
+  return createHash("sha256").update(JSON.stringify([memoryIndexText, skillsIndexText,
+    roleDocs(role), role?.domainRefs, role?.guardrails, rules, roster(directReports), policy])).digest("hex").slice(0, 12);
+}
+
+const decisionRule = "co decide 由 CEO 提交，其他岗位沿原单报上级。";
+const isManager = (role) => role.id === "ceo" || Number(role.tier) === 2;
+const canDelegate = (role, reports) => role.id === "ceo" || (Number(role.tier) === 2 && reports.some((r) => Number(r.tier) === 3));
+const delegationRules = (role) => DELEGATION + (role.id === "ceo" ? CEO_DELEGATION : T2_DELEGATION);
+const roster = (reports) => reports.map((r) =>
+  `- ${r.id}（${r.name}，Tier ${r.tier}，${r.enabled === false ? "暂停" : "在岗"}${r.temporary ? "，临时" : ""}） ${r.title || ""}`.trimEnd()
+).join("\n");
+const orgView = (reports) => reports.length && `## 实时组织视图（动态注入）\n${roster(reports)}`;
+const rootRule = (paths) => paths?.companyDir ? `禁止在共享根创建或改写 \`${sharedAgentsPath(paths)}\`。临时交接留在任务目录。` : "";
+
+// Remove the greeting before taking the first non-empty line. A later
+// title change must not reinterpret a saved summary as a new greeting.
+export function sessionSummary(text, ownerTitle = DEFAULT_OWNER_TITLE) {
+  let body = String(text || "").trim();
+  // Only ignore leading Markdown decoration. Punctuation inside a name is significant.
+  const line = body.startsWith(ownerTitle) ? body : body.replace(/^(?:#{1,6}\s+|[*`]+)+/, "");
+  if (line.startsWith(ownerTitle)) {
+    const rest = line.slice(ownerTitle.length).replace(/^[*`]+/, "");
+    if (/^[，,：:]/.test(rest)) body = rest.slice(1);
+  }
+  return body.replace(/[*`#]/g, "").trim().split(/\r?\n/, 1)[0].trim().slice(0, 80);
+}
+
+export function formatSiblingSessionsSection(otherSessions = [], maxSlots = 4) {
+  const list = (Array.isArray(otherSessions) ? otherSessions : []).slice(0, 5);
+  if (!list.length) return "";
+  const cap = Math.max(list.length, Number(maxSlots) || 4);
+  const lines = list.map((s) => {
+    // Previous installations only used the default owner title.
+    let summary = s.lastSummary || "";
+    if (!s.summaryNormalized) {
+      summary = summary === "老板直连已完成" ? "直连会话已完成" : summary.replace(/^老板[，,：:]\s*/, "");
+    }
+    const parts = [
+      s.id,
+      clip(s.title || "未命名话题", 24),
+      s.status || "idle",
+      s.cwd ? `目录:${clip(s.cwd, 32)}` : "",
+      s.locks?.length ? `锁:${s.locks.join(",")}` : "",
+      summary ? `最新:${clip(summary, 40)}` : "",
+    ].filter(Boolean);
+    return `- ${parts.join(" | ")}`;
+  });
+  return [
+    `[本人其他活跃会话 (${list.length}/${cap})]`,
+    ...lines,
+    "（仅作态势感知，勿臆测其他会话细节；确需交叉核对请查对应任务目录或 co mem search）",
+  ].join("\n");
+}
+
+export function buildResumeRoleAnchor({
+  role, directReports = [], cwd = "", contextDelta = null, paths, companyConfig = null, otherSessions = [],
+  ownerFacing = false, policy = loadCompanyPromptPolicy({ companyConfig, paths }),
+}) {
+  const manager = isManager(role);
+  const delegator = canDelegate(role, directReports);
+  const docs = roleDocs(role);
+  const refs = role.domainRefs?.map(({ label, path: p }) => `${label}(${p})`).join(" | ");
+  const siblingSection = formatSiblingSessionsSection(otherSessions, Math.max(role?.maxConcurrency || 1, 4));
+  return [
+    `[当前身份: ${role.id} (${role.name}, T${role.tier}) | 当前目录: ${cwd}]`,
+    audienceRule(ownerFacing, policy.ownerTitle), rootRule(paths),
+    manager && policy.writingRule, manager && policy.autonomyRule, manager && decisionRule,
+    policy.filePolicy && `## 公司补充规范\n${policy.filePolicy}`,
+    policy.extraAll,
+    manager && policy.extraManager,
+    role.id === "ceo" && policy.extraCeo,
+    paths && role.id !== "ceo" && ASK_RULE,
+    orgView(directReports),
+    delegator && delegationRules(role),
+    delegator && STEER_RULE,
+    refs && `[部门核心参考: ${refs}]`,
+    siblingSection,
+    contextDelta && [
+      `[上下文变更提示] 岗位规则或知识指纹由 ${contextDelta.prevHash} 变为 ${contextDelta.nextHash}（仅变化当轮提示一次）。`,
+      docs.trim() && `当前岗位说明 (AGENTS.md)：\n${docs}`,
+      `以上述当前规则为准。按需查阅 ${contextDelta.indexPath || "memory/INDEX.md"} 或用 \`co mem search "<关键词>"\` 检索。`,
+    ].filter(Boolean).join("\n"),
+  ].filter(Boolean).join("\n");
+}
+
+export function buildRoleSystemPrompt({
+  role, companyConfig = {}, pendingDecisions = [],
+  memoryIndexText = "", skillsIndexText, directReports = [], paths, cwd, unreadInboxCount = 0, otherSessions = [],
+  ownerFacing = false, policy = loadCompanyPromptPolicy({ companyConfig, paths }),
+}) {
+  const ceo = role.id === "ceo", manager = isManager(role), delegator = canDelegate(role, directReports);
+  const auth = getAuthorityForRole(role);
+  const docs = roleDocs(role);
+  const commands = [
+    "co org/task 查状态，co ask --async 协作，co mem search/log 查记忆，co doc-lint 验收人读稿。",
+    !ceo && ASK_RULE,
+    delegator && `co delegate/batch 附 --ref-file、--verify；co review 独审；co abort --task 止损；co session new 重开下属会话。
+${STEER_RULE}`,
+    manager && "co schedule 自定时回检，co inbox 核销，co role reset 后用 co org 核验。",
+    auth.canManageOrg && `co role hire/update/delete 管编制${ceo ? "" : `（tier: 3、reportsTo: "${role.id}"）`}。`,
+    ceo && `仅真正黄灯大改才用 co decide；co report 只给${policy.ownerTitle}说大白话主干结论与动作（底层细节留原件链接，硬上限 4000 字/90 行）。`,
+    auth.canGitPush && "co sync 可做双仓同步，co self-upgrade 按权限门禁。",
+    "参数查 co <命令> --help。",
+  ].filter(Boolean).join("\n");
+  return [
+    `你是 ${companyConfig?.name || "Agent Company"} 的员工：${role.name}（\`${role.id}\`，Tier ${role.tier}，${role.title || "专员"}）。`,
+    `汇报对象：${role.reportsTo === "owner" ? policy.ownerTitle : `\`${role.reportsTo}\``}。`,
+    audienceRule(ownerFacing, policy.ownerTitle), policy.writingRule, rootRule(paths),
+    paths?.codeDir && paths?.companyDir && `代码仓 \`${paths.codeDir}\` 与公司本体 \`${paths.companyDir}\` 分离。回滚不得改动公司记忆。`,
+    "## 职级授权边界",
+    `${auth.label}。Git push ${auth.canGitPush ? "允许" : "交上级"}，远程基础设施 ${auth.canOperateRemoteInfra ? "按授权执行" : "交上级"}。组织编制：${ceo ? "CEO 全局自治，事后报备" : auth.canManageOrg ? "仅限自主增删改直属 Tier 3 岗位" : "无授权"}。`,
+    docs.trim() && `## 岗位说明 (AGENTS.md)\n${isCwdCoveredByRoleAgents(role, cwd)
+      ? `当前工作目录原生加载 \`${role.agentsPath}\`，以该文件为准。` : docs}`,
+    policy.filePolicy && `## 公司补充规范\n${policy.filePolicy}`,
+    policy.extraAll,
+    manager && policy.extraManager,
+    ceo && policy.extraCeo,
+    role.domainRefs?.length && `## 本部门核心参考锚点（动手前核原件）\n${role.domainRefs.map(({ label, path: p }) => `- **${label}**: \`${p}\``).join("\n")}`,
+    role.guardrails?.forbiddenActions?.length && `## 额外禁止事项\n${role.guardrails.forbiddenActions.map((x) => `- ${x}`).join("\n")}`,
+    manager && `## 三色自主权边界\n${policy.autonomyRule}\n${decisionRule}`,
+    delegator && [
+      "## 管理者强制 Review 与调度止损规范", delegationRules(role),
+      "强制 Review 门槛：抽检真实 diff、原始日志或回执，严禁只看摘要直接放行。竞速用 first_hit，流式用 each_done，异步不阻塞。",
+    ].join("\n"),
+    "## 公司协作命令 co", commands,
+    thinIndex(skillsIndexText ?? loadPromptSkillsIndex(paths?.companyDir), 750),
+    '项目原件见公司 projects/，知识地图见 memory/INDEX.md（co mem search "<关键词>" 检索）。',
+    memoryIndexText && `## Agent 内部知识地图（只读指针）\n${thinIndex(memoryIndexText, 1400)}`,
+    `本次启动目录：\`${cwd || companyConfig?.defaultCwd || process.cwd()}\`。`,
+    orgView(directReports),
+    ceo && pendingDecisions.length && `当前待${policy.ownerTitle}确认事项 (${pendingDecisions.length})：${clip(pendingDecisions.map((d) => `${d.id} ${d.title}`).join(" | "), 240)}`,
+    ceo && unreadInboxCount > 0 && `CEO 收件箱有 ${unreadInboxCount} 条未读。`,
+    formatSiblingSessionsSection(otherSessions, Math.max(role?.maxConcurrency || 1, 4)),
+  ].filter(Boolean).join("\n");
+}

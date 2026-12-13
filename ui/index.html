@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0e14" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Agent Company · 本地智能体公司控制台</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" href="/app-icon.png" />
+  <link rel="apple-touch-icon" href="/app-icon.png" />
+  <link rel="stylesheet" href="/styles/app.css" />
+</head>
+<body class="mobile-pane-main">
+  <header class="topbar" id="topbar"></header>
+  <div class="reconnect-bar" id="reconnectBar"></div>
+
+  <div class="workspace">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <span class="section-label">组织架构 · 全部员工</span>
+        <button id="btnNewRole" class="primary sm">+ 新增岗位</button>
+      </div>
+      <div class="roster" id="roster"></div>
+    </aside>
+
+    <div class="resizer" id="resizerLeft" title="拖动调整左侧栏宽度"></div>
+
+    <main class="main">
+      <div class="main-header">
+        <h2 id="mainTitle">加载中...</h2>
+        <div class="header-actions" id="mainActions"></div>
+      </div>
+      <section class="main-body" id="mainBody"></section>
+    </main>
+
+  </div>
+
+  <div class="modal-backdrop" id="modalBackdrop">
+    <div class="modal" id="modalContent"></div>
+  </div>
+
+  <div class="modal-backdrop confirm-backdrop" id="confirmBackdrop">
+    <div class="modal confirm-box" id="confirmBox"></div>
+  </div>
+
+  <div class="toast-stack" id="toastStack"></div>
+
+  <nav class="mobile-nav" id="mobileNav" aria-label="移动端导航">
+    <button class="mobile-nav-btn active" data-mobile-tab="main" aria-current="page">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H10l-5 4v-4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/><path d="M8 11h8"/></svg><span>对话</span>
+    </button>
+    <button class="mobile-nav-btn" data-mobile-tab="sidebar">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m1-14a3 3 0 0 1 0 6m5 8v-2a4 4 0 0 0-3-4"/></svg><span>员工</span>
+    </button>
+    <button class="mobile-nav-btn" data-mobile-tab="org">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2c1 6 4 9 10 10-6 1-9 4-10 10-1-6-4-9-10-10 6-1 9-4 10-10z"/></svg><span>星图</span>
+    </button>
+    <button class="mobile-nav-btn" data-mobile-tab="meetings">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-5 9 5H3zm0 11h18M6 9v8m6-8v8m6-8v8"/></svg><span>会议</span>
+    </button>
+  </nav>
+
+  <div class="auth-overlay hidden" id="authOverlay">
+    <form class="auth-card" id="authForm">
+      <div class="auth-brand">
+        <img src="/app-icon.png" alt="" class="brand-logo" onerror="this.style.display='none'" />
+        <div>
+          <h3>Agent Company 安全登录</h3>
+          <p>请输入访问口令或 API Token 以连接控制台</p>
+        </div>
+      </div>
+      <div class="field">
+        <label for="authTokenInput">访问口令 / Token</label>
+        <input id="authTokenInput" type="password" autocomplete="current-password" placeholder="对应 AGENT_COMPANY_AUTH_TOKEN" required />
+      </div>
+      <div class="auth-error hidden" id="authError"></div>
+      <button type="submit" class="primary" id="btnAuthSubmit">登录控制台</button>
+    </form>
+  </div>
+
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>

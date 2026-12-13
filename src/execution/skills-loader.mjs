@@ -1,0 +1,301 @@
+import fs from "node:fs";
+import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { companyFiles } from "../shared/company-files.mjs";
+
+const TRIGGER_KEYS = new Set(["triggers", "keywords", "tags"]);
+const ASCII_KEYWORD_RE = /^[a-z0-9._ -]+$/i;
+const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/;
+
+function* skillLines(file) {
+  const fd = fs.openSync(file, "r");
+  const buf = Buffer.alloc(2048);
+  const decoder = new StringDecoder("utf8");
+  let rest = "";
+  try {
+    for (let n; (n = fs.readSync(fd, buf)) > 0;) {
+      const lines = (rest + decoder.write(buf.subarray(0, n))).split("\n");
+      rest = lines.pop();
+      yield* lines;
+    }
+    yield rest + decoder.end();
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function unquote(value) {
+  const s = String(value ?? "").trim();
+  const match = s.match(/^(["'])(.*)\1$/);
+  return (match ? match[2] : s).replace(/\s+/g, " ").trim();
+}
+
+function pushTriggers(out, seen, rawItems) {
+  for (const item of rawItems) {
+    const clean = unquote(item);
+    if (clean.length < 2) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+}
+
+function parseTriggerInline(value, out, seen) {
+  const trimmed = String(value ?? "").trim();
+  if (!trimmed) return;
+  const inner = trimmed.startsWith("[") && trimmed.endsWith("]")
+    ? trimmed.slice(1, -1)
+    : trimmed;
+  pushTriggers(out, seen, inner.split(/[,，、;；|]/));
+}
+
+function extractFallbackTriggers(triggerText) {
+  const cleaned = String(triggerText || "")
+    .replace(/用完即放.*$/g, "")
+    .replace(/(?:前|时)?(?:按需)?加载.*$/g, "")
+    .trim();
+  if (!cleaned) return [];
+  const out = [];
+  const seen = new Set();
+  for (const clause of cleaned.split(/[、，,/|；;或及与]/)) {
+    const item = unquote(clause);
+    if (item.length >= 2 && item.length <= 16) {
+      const key = item.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
+export function readSkillMetadata(file) {
+  const defaultName = path.basename(path.dirname(file));
+  const fields = { name: defaultName, description: "", trigger: "", triggers: [] };
+  const seenTriggers = new Set();
+  let header = false;
+  let inListKey = null;
+
+  for (const raw of skillLines(file)) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (!header) {
+      if (trimmed !== "---") {
+        return {
+          ...fields,
+          description: trimmed.replace(/^#+\s*/, "").replace(/\s+/g, " ").trim(),
+        };
+      }
+      header = true;
+      continue;
+    }
+    if (trimmed === "---") return fields;
+
+    const listMatch = inListKey ? raw.match(/^[ \t]+-\s*(.+)$/) : null;
+    if (listMatch) {
+      parseTriggerInline(listMatch[1], fields.triggers, seenTriggers);
+      continue;
+    }
+
+    const kvMatch = raw.trimEnd().match(/^([a-zA-Z0-9_-]+):[ \t]*(.*)$/);
+    if (!kvMatch) {
+      inListKey = null;
+      continue;
+    }
+    const key = kvMatch[1].toLowerCase();
+    const val = kvMatch[2].trim();
+    if (TRIGGER_KEYS.has(key)) {
+      if (!val) {
+        inListKey = key;
+      } else {
+        inListKey = null;
+        parseTriggerInline(val, fields.triggers, seenTriggers);
+      }
+      continue;
+    }
+    inListKey = null;
+    if (key === "name" || key === "description" || key === "trigger") {
+      const cleanVal = unquote(val);
+      if (cleanVal) fields[key] = cleanVal;
+    }
+  }
+  return { name: defaultName, description: "", trigger: "", triggers: [] };
+}
+
+export function loadSkillCatalog(companyDir) {
+  if (!companyDir) return [];
+  const files = companyFiles(path.resolve(companyDir, "skills"), "*/SKILL.md")
+    .map((file) => path.dirname(file))
+    .sort();
+  const catalog = [];
+  for (const dir of files) {
+    const file = path.join(dir, "SKILL.md");
+    try {
+      const meta = readSkillMetadata(file);
+      catalog.push({ ...meta, file });
+    } catch (err) {
+      if (["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(err.code)) continue;
+      throw err;
+    }
+  }
+  return catalog;
+}
+
+function clipText(text, maxLen) {
+  const s = String(text || "");
+  if (maxLen < 1) return "";
+  return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+}
+
+export function loadProgressiveSkillsIndex(
+  companyDir,
+  { maxChars = 2400, maxSkills = 60, maxEntryChars = 110, compact = false } = {}
+) {
+  if (!companyDir || maxChars < 1) return "";
+  const catalog = loadSkillCatalog(companyDir);
+  if (!catalog.length) return "";
+  let text = "## 可用技能索引（按需挂载，不注正文）";
+  if (compact) text += `\n目录 \`${path.resolve(companyDir, "skills")}\`，按下列目录名读取对应 SKILL.md。`;
+  const omitted = (count) => (count ? `\n… 已省略 ${count} 项技能` : "");
+  let shown = 0;
+  const limit = Math.floor(maxSkills);
+
+  for (const skill of catalog) {
+    if (shown >= limit) break;
+    const dir = path.basename(path.dirname(skill.file));
+    const label = compact
+      ? `\n- \`${skill.name}\`${dir === skill.name ? "" : ` (\`${dir}\`)`}: `
+      : `\n- \`${skill.name}\` (\`${skill.file}\`): `;
+    const room = maxChars - text.length - label.length - omitted(catalog.length - shown - 1).length;
+    if (room < 1) break;
+    const entryBudget = Math.min(room, maxEntryChars);
+    let summary = skill.description;
+    if (skill.triggers.length > 0) {
+      const trigTag = ` [触发: ${skill.triggers.slice(0, 4).join("/")}]`;
+      const descBudget = entryBudget - trigTag.length;
+      if (descBudget >= 8) {
+        summary = `${clipText(skill.description, descBudget)}${trigTag}`;
+      }
+    }
+    text += label + clipText(summary, entryBudget);
+    shown++;
+  }
+  const footer = omitted(catalog.length - shown);
+  if (!shown && text.length + footer.length > maxChars) return footer.trim().slice(0, maxChars);
+  return text + footer;
+}
+
+export function loadPromptSkillsIndex(companyDir) {
+  return loadProgressiveSkillsIndex(companyDir, { maxChars: 750, maxEntryChars: 36, compact: true });
+}
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesKeyword(haystackLower, kw) {
+  const k = String(kw || "").trim().toLowerCase();
+  if (k.length < 2) return false;
+  if (ASCII_KEYWORD_RE.test(k)) {
+    const re = new RegExp(`(?<![a-z0-9_])${escapeRegex(k)}(?![a-z0-9_])`, "i");
+    return re.test(haystackLower);
+  }
+  return haystackLower.includes(k);
+}
+
+export function matchSkillsForText(companyDir, text = "", { actionTags = [], maxSkills = 3 } = {}) {
+  const tags = Array.isArray(actionTags) ? actionTags : [actionTags];
+  const haystack = [text, ...tags].map((s) => String(s ?? "").trim()).filter(Boolean).join("\n");
+  if (!haystack || maxSkills < 1) return [];
+  const haystackLower = haystack.toLowerCase();
+
+  const matches = [];
+  for (const skill of loadSkillCatalog(companyDir)) {
+    let score = 0;
+    const matchedTriggers = [];
+    const seenMatched = new Set();
+    if (matchesKeyword(haystackLower, skill.name)) {
+      score += 10;
+      seenMatched.add(skill.name.toLowerCase());
+      matchedTriggers.push(skill.name);
+    }
+    const candidates = skill.triggers.length > 0 ? skill.triggers : extractFallbackTriggers(skill.trigger);
+    for (const kw of candidates) {
+      const clean = String(kw || "").trim();
+      const key = clean.toLowerCase();
+      if (!clean || seenMatched.has(key)) continue;
+      if (matchesKeyword(haystackLower, clean)) {
+        seenMatched.add(key);
+        matchedTriggers.push(clean);
+        score += 3 + Math.min(clean.length, 6) * 0.1;
+      }
+    }
+    if (score > 0) {
+      matches.push({ ...skill, matchedTriggers, score });
+    }
+  }
+
+  matches.sort((a, b) => (b.score - a.score) || a.name.localeCompare(b.name));
+  return matches.slice(0, Math.floor(maxSkills));
+}
+
+export function loadOnDemandSkillContext(
+  companyDir,
+  {
+    text = "",
+    actionTags = [],
+    maxSkills = 3,
+    maxCharsPerSkill = 1100,
+    maxTotalChars = 2800,
+  } = {}
+) {
+  const matched = matchSkillsForText(companyDir, text, { actionTags, maxSkills });
+  if (!matched.length || maxTotalChars < 1) {
+    return { matched: [], promptSection: "" };
+  }
+
+  const header = "## 本次任务按需挂载技能（仅本轮生效，任务结束即释放，不带入无关任务）";
+  const mounted = [];
+  const sections = [];
+  let usedChars = header.length;
+
+  for (const skill of matched) {
+    let raw;
+    try {
+      raw = fs.readFileSync(skill.file, "utf8");
+    } catch (err) {
+      if (["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(err.code)) continue;
+      throw err;
+    }
+    const body = raw
+      .replace(FRONTMATTER_RE, "")
+      .replace(/\r\n?/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    const cardHeader = `### \`${skill.name}\` (\`${skill.file}\`) | 命中: ${skill.matchedTriggers.join("、")}`;
+    const remainingTotal = maxTotalChars - usedChars - 2 - cardHeader.length - 1;
+    if (remainingTotal < 40) break;
+
+    const bodyLimit = Math.min(maxCharsPerSkill, remainingTotal);
+    const clipNote = "\n…（完整规范见上述 SKILL.md）";
+    let clippedBody = body;
+    if (body.length > bodyLimit) {
+      const sliceLen = Math.max(0, bodyLimit - clipNote.length);
+      clippedBody = `${body.slice(0, sliceLen).trimEnd()}${clipNote}`;
+    }
+    const card = clippedBody ? `${cardHeader}\n${clippedBody}` : cardHeader;
+    mounted.push(skill);
+    sections.push(card);
+    usedChars += 2 + card.length;
+  }
+
+  if (!sections.length) {
+    return { matched: [], promptSection: "" };
+  }
+  return {
+    matched: mounted,
+    promptSection: `${header}\n\n${sections.join("\n\n")}`,
+  };
+}

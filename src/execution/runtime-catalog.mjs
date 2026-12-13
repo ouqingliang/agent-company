@@ -1,0 +1,369 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export const ALL_THINKING_LEVELS = Object.freeze(["off", "low", "medium", "high", "xhigh", "max", "ultra"]);
+
+export const THINKING_LABELS = Object.freeze({
+  off: "off (关闭/默认)",
+  low: "low (省流)",
+  medium: "medium (均衡)",
+  high: "high (深度)",
+  xhigh: "xhigh (超高推理)",
+  max: "max (极限推理)",
+  ultra: "ultra (顶配深度)",
+});
+
+const AGY_THINKING = ["off", "low", "medium", "high", "xhigh", "max"];
+const PI_THINKING = ["off", "low", "medium", "high", "xhigh"];
+const GEMINI_THINKING = ["off", "low", "medium", "high"];
+
+const PERMISSION_MODE_META = Object.freeze({
+  full: { id: "full", label: "full · 完整读写与命令执行", enforcement: "enforced" },
+  "workspace-write": { id: "workspace-write", label: "workspace-write · 仅工作区写入沙箱", enforcement: "enforced" },
+  "read-only": { id: "read-only", label: "read-only · 只读模式（禁止修改与执行写操作）", enforcement: "enforced" },
+  custom: { id: "custom", label: "custom · 按 allowedTools 白名单限制工具", enforcement: "enforced" },
+});
+
+const modesFromIds = (ids) => ids.map((id) => PERMISSION_MODE_META[id] || { id, label: id, enforcement: "enforced" });
+const PI_MODES = modesFromIds(["full", "read-only", "custom"]);
+
+const FALLBACK_CODEX_MODELS = [
+  { id: "gpt-6.2-astra", label: "GPT-6.2-Astra", defaultThinking: "high", supportedThinking: ["low", "medium", "high", "xhigh", "max", "ultra"] },
+  { id: "gpt-6.2-sol", label: "GPT-6.2-Sol", defaultThinking: "medium", supportedThinking: ["low", "medium", "high", "xhigh", "max", "ultra"] },
+  { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", defaultThinking: "low", supportedThinking: ["low", "medium", "high", "xhigh", "max", "ultra"] },
+  { id: "gpt-6-luna", label: "GPT-6-Luna", defaultThinking: "low", supportedThinking: ["low", "medium", "high", "xhigh", "max"] },
+];
+
+const getAgyFixedThinking = (modelId) => {
+  const m = String(modelId || "").trim();
+  return /^gemini-pro-orchestrator/i.test(m)
+    ? null
+    : m.match(/-(low|medium|high|xhigh|max)$/i)?.[1]?.toLowerCase() || null;
+};
+
+const inferAgyDefaultThinking = (modelId) =>
+  /orchestrator/i.test(String(modelId || "")) ? "off" : getAgyFixedThinking(modelId) || "high";
+
+const inferAgySupportedThinking = (modelId) => {
+  if (/^gemini-pro-orchestrator/i.test(String(modelId || "").trim())) return ["off"];
+  const fixed = getAgyFixedThinking(modelId);
+  return fixed ? ["off", fixed] : AGY_THINKING;
+};
+
+const FALLBACK_AGY_MODELS = [
+  ["gemini-pro-orchestrator-neon", "Orchestrator (Neon)"],
+  ["gemini-pro-orchestrator", "Orchestrator (Carbon)"],
+  ["gemini-pro-orchestrator-argon", "Orchestrator (Argon)"],
+  ["gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"],
+  ["gemini-4-neon-high", "Gemini 4 Neon (High)"],
+  ["gemini-4-neon-medium", "Gemini 4 Neon (Medium)"],
+  ["gemini-4-neon-low", "Gemini 4 Neon (Low)"],
+  ["gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"],
+  ["gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"],
+  ["gemini-4-carbon-high", "Gemini 4 Carbon (High)"],
+  ["gemini-4-argon-high", "Gemini 4 Argon (High)"],
+  ["gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"],
+  ["gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"],
+  ["gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)"],
+  ["claude-opus-5-5-high", "Claude Opus 5.5 (High)"],
+  ["claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"],
+  ["gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"],
+].map(([id, label]) => ({
+  id,
+  label,
+  defaultThinking: inferAgyDefaultThinking(id),
+  supportedThinking: inferAgySupportedThinking(id),
+}));
+
+const AGY_CACHE_TTL_MS = 5 * 60 * 1000;
+let agyModelsCache = { ts: 0, bin: null, models: null };
+let agyRefreshInFlight = null;
+
+export function resetRuntimeCatalogCache() {
+  agyModelsCache = { ts: 0, bin: null, models: null };
+  agyRefreshInFlight = null;
+}
+
+function readJsonSafe(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
+  } catch {
+    return null;
+  }
+}
+
+function resolveCodexHome(env = process.env) {
+  return env?.CODEX_HOME || path.join(env?.USERPROFILE || os.homedir(), ".codex");
+}
+
+function resolvePiAgentDir(env = process.env) {
+  return env?.PI_CODING_AGENT_DIR || path.join(env?.USERPROFILE || os.homedir(), ".pi", "agent");
+}
+
+function resolveAgyBin(companyConfig = {}, env = process.env) {
+  if (companyConfig?.runtimeDefaults?.antigravityBin) return companyConfig.runtimeDefaults.antigravityBin;
+  const localAppData = env?.LOCALAPPDATA || process.env.LOCALAPPDATA;
+  const winBin = localAppData && path.join(localAppData, "agy", "bin", "agy.exe");
+  return winBin && fs.existsSync(winBin) ? winBin : "agy";
+}
+
+function loadCodexModels(env = process.env) {
+  const raw = readJsonSafe(path.join(resolveCodexHome(env), "models_cache.json"));
+  const models = (Array.isArray(raw?.models) ? raw.models : [])
+    .filter((m) => m && typeof m.slug === "string" && m.slug.trim() && m.visibility !== "hide")
+    .map((m) => {
+      const levels = Array.isArray(m.supported_reasoning_levels)
+        ? m.supported_reasoning_levels.map((x) => String(x?.effort || "").trim()).filter((x) => ALL_THINKING_LEVELS.includes(x))
+        : [];
+      const supportedThinking = levels.length ? [...new Set(levels)] : ["low", "medium", "high", "xhigh", "max"];
+      return {
+        id: m.slug.trim(),
+        label: m.display_name || m.slug.trim(),
+        defaultThinking: supportedThinking.includes(m.default_reasoning_level) ? m.default_reasoning_level : supportedThinking[0],
+        supportedThinking,
+      };
+    });
+  return models.length ? models : FALLBACK_CODEX_MODELS;
+}
+
+export function parseAgyModelsOutput(stdout = "") {
+  const models = [];
+  const seen = new Set();
+  for (const rawLine of String(stdout || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^(?:fetching\b|error:)/i.test(line)) continue;
+    const parts = line.split(/\t+|\s{2,}/).map((s) => s.trim()).filter(Boolean);
+    const id = parts[0];
+    if (!id || !/^[a-z0-9._-]+$/i.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    models.push({
+      id,
+      label: parts[1] || id,
+      defaultThinking: inferAgyDefaultThinking(id),
+      supportedThinking: inferAgySupportedThinking(id),
+    });
+  }
+  return models;
+}
+
+export function refreshAntigravityModelsAsync(companyConfig = {}, env = process.env) {
+  const bin = resolveAgyBin(companyConfig, env);
+  if (agyModelsCache.models && agyModelsCache.bin === bin && Date.now() - agyModelsCache.ts < AGY_CACHE_TTL_MS) {
+    return Promise.resolve({ source: "agy-cli-cache", models: agyModelsCache.models });
+  }
+  if (agyRefreshInFlight) return agyRefreshInFlight;
+  agyRefreshInFlight = new Promise((resolve) => {
+    execFile(bin, ["models"], { encoding: "utf8", env: { ...process.env, ...(env || {}) }, windowsHide: true, timeout: 3500 }, (err, stdout) => {
+      agyRefreshInFlight = null;
+      const parsed = !err && stdout ? parseAgyModelsOutput(stdout) : [];
+      if (parsed.length > 0) {
+        agyModelsCache = { ts: Date.now(), bin, models: parsed };
+        return resolve({ source: "agy-cli", models: parsed });
+      }
+      resolve({ source: agyModelsCache.models ? "agy-cli-stale-cache" : "fallback", models: agyModelsCache.models || FALLBACK_AGY_MODELS });
+    });
+  });
+  return agyRefreshInFlight;
+}
+
+function loadAntigravityModels(companyConfig = {}, env = process.env, { backgroundRefresh = false } = {}) {
+  const bin = resolveAgyBin(companyConfig, env);
+  if (agyModelsCache.models && agyModelsCache.bin === bin && Date.now() - agyModelsCache.ts < AGY_CACHE_TTL_MS) {
+    return agyModelsCache.models;
+  }
+  if (backgroundRefresh) refreshAntigravityModelsAsync(companyConfig, env);
+  return agyModelsCache.models || FALLBACK_AGY_MODELS;
+}
+
+function loadPiCatalog(codexModels, env) {
+  const withProvider = (provider, models) => models.map(model => ({
+    ...model, provider, supportedThinking: PI_THINKING,
+  }));
+  const withIds = (provider, ids) => withProvider(provider, ids.map(id => ({ id, label: id, defaultThinking: "low" })));
+  const ultra = withIds("google-ai-ultra", ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"]);
+  const codex = withProvider("openai-codex", codexModels);
+  const apiModels = withIds("google", ["gemini-3.8-flash", "gemini-4-neon", "gemini-4-hydrogen"]);
+  const builtins = [...codex, ...ultra, ...withIds("openai", ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"]),
+    ...apiModels, ...withProvider("google-vertex", apiModels)];
+  const key = model => JSON.stringify([model.provider, model.id]);
+  const models = new Map(builtins.map(model => [key(model), model]));
+  const providers = new Set(["openai-codex", "google-ai-ultra", "openai", "google", "google-vertex", "anthropic"]);
+  const raw = readJsonSafe(path.join(resolvePiAgentDir(env), "models.json"));
+  for (const [provider, spec] of Object.entries(raw?.providers || {})) {
+    providers.add(provider);
+    for (const m of Array.isArray(spec?.models) ? spec.models : []) {
+      if (!m?.id) continue;
+      const model = { id: String(m.id), label: m.name || m.id, provider, defaultThinking: "off", supportedThinking: PI_THINKING };
+      models.set(key(model), model);
+    }
+  }
+  return { providers: [...providers], models: [...models.values()] };
+}
+
+export function getRuntimeCatalog(companyConfig = {}, env = process.env, { probeLiveCli = false, backgroundRefresh = false } = {}) {
+  const codexModels = loadCodexModels(env);
+  const agyModels = loadAntigravityModels(companyConfig, env, { backgroundRefresh: backgroundRefresh || probeLiveCli });
+  const piLoaded = loadPiCatalog(codexModels, env);
+  const codexThinkingUnion = [...new Set(["off", ...codexModels.flatMap((m) => m.supportedThinking || [])])];
+
+  const runtimes = {
+    codex: {
+      id: "codex",
+      primary: true,
+      label: "codex (本地 Codex CLI)",
+      usesProvider: false,
+      defaultProvider: "openai-codex",
+      providers: ["openai-codex"],
+      defaultModel: codexModels[0]?.id || "gpt-6.2-astra",
+      defaultThinking: "medium",
+      models: codexModels,
+      supportedThinking: codexThinkingUnion,
+      defaultPermissionMode: "full",
+      permissionModes: modesFromIds(["full", "workspace-write", "read-only"]),
+    },
+    "antigravity-cli": {
+      id: "antigravity-cli",
+      primary: true,
+      label: "antigravity-cli (Google Antigravity CLI)",
+      usesProvider: false,
+      defaultProvider: "google",
+      providers: ["google"],
+      defaultModel: "gemini-4-neon-high",
+      defaultThinking: "high",
+      models: agyModels,
+      supportedThinking: AGY_THINKING,
+      defaultPermissionMode: "full",
+      permissionModes: modesFromIds(["full", "read-only"]),
+    },
+    pi: {
+      id: "pi",
+      primary: true,
+      label: "pi (Pi RPC · 通用/自定义 Provider)",
+      usesProvider: true,
+      defaultProvider: "openai-codex",
+      providers: piLoaded.providers,
+      defaultModel: "gpt-6.2-sol",
+      defaultThinking: "off",
+      models: piLoaded.models,
+      supportedThinking: PI_THINKING,
+      defaultPermissionMode: "full",
+      permissionModes: PI_MODES,
+    },
+    "pi-gemini": {
+      id: "pi-gemini",
+      label: "pi-gemini (历史别名 · Google AI Ultra)",
+      usesProvider: true,
+      defaultProvider: "google-ai-ultra",
+      providers: ["google-ai-ultra", "google", "google-vertex"],
+      defaultModel: "gemini-4-hydrogen",
+      defaultThinking: "low",
+      models: piLoaded.models.filter(m => ["google-ai-ultra", "google", "google-vertex"].includes(m.provider)),
+      supportedThinking: PI_THINKING,
+      defaultPermissionMode: "full",
+      permissionModes: PI_MODES,
+    },
+    "pi-codex": {
+      id: "pi-codex",
+      label: "pi-codex (历史别名 · Codex OAuth)",
+      usesProvider: true,
+      defaultProvider: "openai-codex",
+      providers: ["openai-codex"],
+      defaultModel: "gpt-6.2-sol",
+      defaultThinking: "low",
+      models: piLoaded.models.filter(m => m.provider === "openai-codex"),
+      supportedThinking: PI_THINKING,
+      defaultPermissionMode: "full",
+      permissionModes: PI_MODES,
+    },
+    "gemini-cli": {
+      id: "gemini-cli",
+      label: "gemini-cli (官方 Gemini CLI OAuth)",
+      usesProvider: false,
+      defaultProvider: "google",
+      providers: ["google"],
+      defaultModel: "gemini-3.1-pro",
+      defaultThinking: "off",
+      models: [
+        { id: "gemini-3.1-pro", label: "Gemini 3.1 Pro", defaultThinking: "off", supportedThinking: GEMINI_THINKING },
+        { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", defaultThinking: "off", supportedThinking: GEMINI_THINKING },
+      ],
+      supportedThinking: GEMINI_THINKING,
+      defaultPermissionMode: "full",
+      permissionModes: modesFromIds(["full", "read-only"]),
+    },
+    mock: {
+      id: "mock",
+      label: "mock (离线测试模拟)",
+      usesProvider: false,
+      defaultProvider: "mock",
+      providers: ["mock"],
+      defaultModel: "mock-1",
+      defaultThinking: "low",
+      models: [
+        { id: "mock-1", label: "Mock Default", defaultThinking: "low", supportedThinking: [...ALL_THINKING_LEVELS] },
+        { id: "mock-fast", label: "Mock Fast", defaultThinking: "low", supportedThinking: [...ALL_THINKING_LEVELS] },
+      ],
+      supportedThinking: [...ALL_THINKING_LEVELS],
+      defaultPermissionMode: "full",
+      permissionModes: modesFromIds(["full", "workspace-write", "read-only", "custom"]),
+    },
+  };
+
+  const presets = [
+    { label: "Antigravity · Orchestrator (Neon)", runtime: "antigravity-cli", provider: "google", model: "gemini-pro-orchestrator-neon", thinking: "off" },
+    { label: "Antigravity · Neon XHigh", runtime: "antigravity-cli", provider: "google", model: "gemini-4-neon-xhigh", thinking: "xhigh" },
+    { label: "Antigravity · Neon High", runtime: "antigravity-cli", provider: "google", model: "gemini-4-neon-high", thinking: "high" },
+    { label: "Codex · GPT-6.2 Astra (XHigh)", runtime: "codex", provider: "openai-codex", model: "gpt-6.2-astra", thinking: "xhigh" },
+    { label: "Codex · GPT-6.2 Sol (High)", runtime: "codex", provider: "openai-codex", model: "gpt-6.2-sol", thinking: "high" },
+    { label: "Codex · GPT-6 Luna 省流", runtime: "codex", provider: "openai-codex", model: "gpt-6-luna", thinking: "low" },
+    { label: "Pi · Gemini 4 Hydrogen", runtime: "pi", provider: "google-ai-ultra", model: "gemini-4-hydrogen", thinking: "low" },
+  ];
+
+  return {
+    generatedAt: new Date().toISOString(),
+    thinkingLevels: [...ALL_THINKING_LEVELS],
+    thinkingLabels: THINKING_LABELS,
+    runtimes,
+    presets,
+  };
+}
+
+export function validateRoleRuntimeConfig(spec, catalog) {
+  const errors = [];
+  const runtimeId = String(spec?.runtime || "codex").trim();
+  const rt = catalog?.runtimes?.[runtimeId];
+  if (!rt) {
+    return {
+      ok: false,
+      errors: [`不支持的执行引擎 runtime="${runtimeId}"（合法值：${Object.keys(catalog?.runtimes || {}).join(", ")}）`],
+    };
+  }
+  const permMode = String(spec?.guardrails?.permissionMode || rt.defaultPermissionMode || "full").trim();
+  const allowedModes = (rt.permissionModes || []).map((m) => m.id);
+  if (!allowedModes.includes(permMode)) {
+    errors.push(`引擎 "${runtimeId}" 不支持 permissionMode="${permMode}"（仅支持：${allowedModes.join(", ")}）`);
+  }
+  const thinking =
+    spec?.thinking !== undefined && spec?.thinking !== null && String(spec.thinking).trim() !== ""
+      ? String(spec.thinking).trim()
+      : rt.defaultThinking;
+  const allowedThinking = rt.supportedThinking || ALL_THINKING_LEVELS;
+  if (thinking && !allowedThinking.includes(thinking)) {
+    errors.push(`引擎 "${runtimeId}" 不支持推理档位 thinking="${thinking}"（仅支持：${allowedThinking.join(", ")}）`);
+  }
+  const modelId = typeof spec?.model === "string" ? spec.model.trim() : "";
+  const fixedAgyThinking = runtimeId === "antigravity-cli" ? getAgyFixedThinking(modelId) : null;
+  if (fixedAgyThinking && thinking && thinking !== "off" && thinking !== fixedAgyThinking) {
+    errors.push(`引擎 "antigravity-cli" 模型 "${modelId}" 仅支持匹配档位 thinking="${fixedAgyThinking}" 或 "off"（收到 "${thinking}"）`);
+  }
+  if (spec?.model !== undefined && (typeof spec.model !== "string" || !spec.model.trim())) {
+    errors.push(typeof spec.model !== "string" ? "model 必须为字符串" : "model 不能为空字符串");
+  }
+  if (spec?.triggers !== undefined && !Array.isArray(spec.triggers)) {
+    errors.push("triggers 必须为数组");
+  }
+  return { ok: errors.length === 0, errors };
+}

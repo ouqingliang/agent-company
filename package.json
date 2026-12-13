@@ -1,0 +1,43 @@
+{
+  "name": "agent-company",
+  "version": "5.0.0",
+  "type": "module",
+  "description": "A local-first control plane for teams of AI agents",
+  "main": "src/watchdog.mjs",
+  "scripts": {
+    "start": "node src/watchdog.mjs",
+    "start:raw": "node src/server.mjs",
+    "init": "node scripts/seed-roles.mjs",
+    "seed": "node scripts/seed-roles.mjs",
+    "desktop": "electron desktop/main.cjs",
+    "desktop:install": "electron desktop/main.cjs --install-shortcuts",
+    "desktop:icons": "node desktop/assets/generate-icons.mjs",
+    "test": "node scripts/test.mjs",
+    "eval": "node scripts/run-eval.mjs",
+    "verify": "node scripts/verify-app.mjs",
+    "verify:desktop": "node scripts/verify-desktop.mjs",
+    "test:relocate": "node --test tests/relocate.test.mjs"
+  },
+  "keywords": [
+    "ai-agents",
+    "multi-agent",
+    "orchestrator",
+    "local-first",
+    "sqlite",
+    "cli"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "^1.9.0",
+    "@openai/codex": "^0.171.0"
+  },
+  "devDependencies": {
+    "electron": "^45.4.1"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "co": "bin/co.mjs"
+  }
+}

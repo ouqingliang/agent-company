@@ -1,0 +1,41 @@
+{
+  "name": "agent-company-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Windows client for the Agent Company control plane",
+  "author": "Agent Company contributors",
+  "license": "MIT",
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "build:windows": "electron-builder --win --x64 --publish never",
+    "verify:package": "electron-builder --dir --publish never"
+  },
+  "devDependencies": {
+    "electron-builder": "26.18.1"
+  },
+  "build": {
+    "appId": "com.agentcompany.desktop",
+    "productName": "Agent Company",
+    "electronVersion": "45.4.1",
+    "npmRebuild": false,
+    "files": [
+      "package.json",
+      { "from": ".", "to": "desktop", "filter": ["*.cjs", "loading.html", "assets/*.png", "assets/*.ico"] },
+      { "from": "../src/config", "to": "src/config", "filter": ["company-config.mjs"] },
+      { "from": "..", "to": ".", "filter": ["LICENSE"] }
+    ],
+    "win": {
+      "icon": "assets/app-icon.ico",
+      "target": ["nsis", "portable"]
+    },
+    "nsis": {
+      "artifactName": "agent-company-windows-setup-${arch}.exe",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true
+    },
+    "portable": {
+      "artifactName": "agent-company-windows-portable-${arch}.exe"
+    }
+  }
+}

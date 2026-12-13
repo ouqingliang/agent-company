@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm test
+      - run: npm run verify
+      - name: Smoke cold-start init (--mock)
+        run: |
+          TMP_HQ="$(mktemp -d)"
+          npm run init -- --company-dir "$TMP_HQ" --mock
+          test -f "$TMP_HQ/company.json"
+          test -f "$TMP_HQ/workspaces/ceo/AGENTS.md"
+          rm -rf "$TMP_HQ"
