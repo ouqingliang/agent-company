@@ -148,7 +148,7 @@ test("cold, resumed and injected turns follow the reply audience across tiers", 
 });
 
 test("two queued corrections coalesce once and an idle steer callback stays in the supervisor's topic", async t => {
-  const { orch, events, topic } = await setup(t);
+  const { orch, db, events, topic } = await setup(t);
   const a = topic("ceo"), l = topic("lead"), d = topic("dev");
   const parent = await orch.delegateTask({fromRole:"ceo",callerSessionId:a,toRole:"lead",targetSessionId:l,description:"核查"});
   await orch.delegateTask({fromRole:"lead",callerSessionId:l,toRole:"dev",targetSessionId:d,
@@ -157,12 +157,81 @@ test("two queued corrections coalesce once and an idle steer callback stays in t
   assert.ok(correct("核对时间",true).queued);
   assert.ok(correct("附上对照",true).queued);
   await orch.waitForDrain();
+  const callbacks = () => db.listRunsByRole("lead").filter(r => r.trigger_type === "async_delegate_callback");
+  assert.deepEqual(callbacks().map(r => r.session_id), [l]);
+  assert.match(db.listRunsByRole("dev").find(r => r.trigger_type === "steer").prompt_preview, /核对时间[\s\S]*附上对照/);
   correct("补记结果",false);
   await orch.waitForDrain();
+  assert.deepEqual(callbacks().map(r => r.session_id), [l, l]);
   const ceo = events.filter(m => m.channel === "ceo");
   assert.ok(ceo.every(m => m.session_id === a));
   assert.deepEqual(ceo.map(m => m.action),
-    ["delegate","reply","delegate_async","steer_queue","steer_queue","reply","steer_reply","steer","callback"]);
+    ["delegate","reply","delegate_async","steer_queue","steer_queue","reply","callback","steer","callback"]);
+});
+
+const failSteer = "核对失败项".padEnd(64) + "__SIMULATE_ERROR__";
+
+test("queued steer failure reaches the requesting topic once, busy or idle", async t => {
+  const { orch, db, topic } = await setup(t);
+  const d = topic("dev");
+  for (const busy of [true, false]) {
+    const callerSessionId = topic("lead");
+    const host = busy && orch.executeRoleRun({ roleId:"dev", sessionId:d, prompt:"__SIMULATE_SLOW_MS:80__" });
+    const result = orch.steerRole("dev", { requestedBy:"lead", callerSessionId, sessionId:d, queue:true,
+      message:failSteer });
+    assert.equal(result.queued, busy);
+    await host;
+    await orch.waitForDrain();
+    const replies = db.listRunsByRole("lead").filter(r => r.trigger_type === "async_delegate_callback" && r.session_id === callerSessionId);
+    assert.deepEqual(replies.map(r => r.status), ["completed"]);
+    assert.match(replies[0].prompt_preview, /纠偏失败[\s\S]*Simulated worker failure/);
+  }
+});
+
+test("a CEO steer reuses the failure receipt and wakes only its originating topic", async t => {
+  const { orch, db, topic } = await setup(t);
+  const callerSessionId = topic("ceo"), sessionId = topic("lead");
+  const job = await orch.delegateTask({fromRole:"ceo", callerSessionId, toRole:"lead", targetSessionId:sessionId,
+    title:"原单", description:"先核验 __SIMULATE_SLOW_MS:100__", async:true, wakeCaller:true});
+  assert.ok(orch.steerRole("lead",{requestedBy:"ceo", callerSessionId, sessionId, queue:true, message:failSteer}).queued);
+  await orch.waitForDrain();
+  const runs = db.listRunsByRole("ceo");
+  assert.deepEqual(runs.map(r => [r.trigger_type, r.session_id, r.status]),
+    Array(2).fill(["async_delegate_callback", callerSessionId, "completed"]));
+  assert.equal(runs.filter(r => db.getTask(r.task_id).parent_id === job.taskId).length, 1);
+  const failed = db.listRunsByRole("lead").find(r => r.trigger_type === "steer");
+  const inbox = db.listCeoInbox();
+  assert.deepEqual(inbox.map(i => i.status), ["processed", "processed"]);
+  const receipt = inbox.find(i => i.title.startsWith("[纠偏失败]"));
+  assert.ok(receipt.summary.includes(failed.id));
+  assert.match(receipt.summary, /Simulated worker failure/);
+  assert.ok(runs.some(r => r.prompt_preview.includes(receipt.summary)));
+});
+
+test("steer deduplication retains circuit alerts and escalation to a different recipient", async t => {
+  const { orch, db, topic } = await setup(t);
+  const callerSessionId = topic("ceo");
+  orch.registry.saveRole({...orch.registry.get("lead"), circuitBreaker:{maxConsecutiveErrors:1}});
+  orch.steerRole("lead", {requestedBy:"ceo", callerSessionId, message:failSteer});
+  await orch.waitForDrain();
+  assert.equal(orch.getEmployeeState("lead").status, "tripped");
+  assert.ok(db.listMessages("ceo").some(m => m.kind === "alert" && m.content.includes("熔断")));
+  assert.ok(db.listCeoInbox().some(i => i.priority === "urgent" && i.title.includes("熔断")));
+  assert.equal(db.listRunsByRole("ceo").filter(r => r.trigger_type === "ceo_urgent_triage").length, 1);
+  // The disabled manager cannot self-heal. An escalation must still reach the CEO.
+  orch.steerRole("dev", {requestedBy:"lead", message:failSteer});
+  await orch.waitForDrain();
+  assert.ok(db.listCeoInbox().some(i => i.from_role === "dev" && i.priority === "urgent"));
+  assert.equal(db.listRunsByRole("ceo").filter(r => r.trigger_type === "ceo_urgent_triage").length, 2);
+
+  // During triage cooldown the routine callback must not acknowledge an unseen trip.
+  orch.registry.saveRole({...orch.registry.get("peer"), circuitBreaker:{maxConsecutiveErrors:2}});
+  await assert.rejects(orch.executeRoleRun({roleId:"peer", prompt:failSteer}), /Simulated worker failure/);
+  await orch.waitForDrain();
+  orch.steerRole("peer", {requestedBy:"ceo", callerSessionId, message:failSteer});
+  await orch.waitForDrain();
+  const alert = db.listCeoInbox().find(i => i.from_role === "peer" && i.title.includes("熔断"));
+  assert.equal(alert.status, "unread");
 });
 
 test("old corrections separate cold takeovers, merged queues and quotations, and use the original callback topic", async t => {

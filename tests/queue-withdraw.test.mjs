@@ -36,6 +36,22 @@ async function setup(t) {
   return {o, db, cli, cancel, delegate, reviews, finish, release};
 }
 
+test("a passively queued immediate steer keeps its reply when the original has not started", async t => {
+  const {o,db,delegate,reviews,finish} = await setup(t);
+  const callerSessionId = o.createRoleTopicSession("ceo", {title:"排队期间纠偏"}).id;
+  const job = await delegate("待启动原单", {callerSessionId});
+  assert.equal(db.listRunsByTask(job.taskId).length, 0);
+  const sent = o.steerRole("lead", {requestedBy:"ceo", callerSessionId, sessionId:job.targetSessionId, message:"独立补核"});
+  assert.ok(sent.queued && !sent.interrupted);
+  await finish();
+  assert.equal(db.getTask(job.taskId).status, "done");
+  assert.deepEqual(db.listRunsByRole("lead").filter(r => r.trigger_type === "steer")
+    .map(r => [r.session_id, r.task_id, r.status]), [[job.targetSessionId, null, "completed"]]);
+  assert.equal(reviews().filter(r => r.parent_id === job.taskId).length, 1);
+  assert.deepEqual(db.listRunsByRole("ceo").map(r => [r.session_id, r.status]), Array(2).fill([callerSessionId, "completed"]));
+  assert.deepEqual(db.listCeoInbox().filter(i => i.title.startsWith("[纠偏完成]")).map(i => i.status), ["processed"]);
+});
+
 test("queued CLI --task withdraws only one assignment, no run, verify or self callback", async t => {
   const {o,db,cli,cancel,delegate,reviews,finish} = await setup(t);
   const old = await delegate("过时的回检", {verifyCmd:"exit 1"});

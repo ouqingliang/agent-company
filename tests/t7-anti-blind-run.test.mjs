@@ -478,10 +478,13 @@ test("T7-4. POST /api/roles/:id/steer & co steer enforce permission matrix and s
     assert.ok(initialSess?.active_session_id);
     const preservedId = initialSess.active_session_id;
 
-    // 2) Queued steer (interrupt: false) while busy preserves session
-    await app.orchestrator.delegateTask({
+    // 2) An explicit queued steer shares the worker session, not the original task's return address.
+    const topic = title => app.orchestrator.createRoleTopicSession("ops-lead", { title }).id;
+    const original = topic("派单"), correction = topic("纠偏");
+    const job = await app.orchestrator.delegateTask({
       fromRole: "ops-lead",
       toRole: "doc-auditor",
+      callerSessionId: original, targetSessionId: initialSess.id, wakeCaller: true,
       title: "Busy Before Queued Steer",
       description: "Slow __SIMULATE_SLOW_MS:550__",
       async: true,
@@ -492,11 +495,17 @@ test("T7-4. POST /api/roles/:id/steer & co steer enforce permission matrix and s
     );
     const queuedOut = await execFileAsync(
       "node",
-      [cliPath, "steer", "doc-auditor", "先核对新指标", "--queue"],
-      { env: { ...process.env, AGENT_COMPANY_AUTH_TOKEN: client.token, AGENT_COMPANY_URL: baseUrl, AGENT_COMPANY_CALLER_ROLE: "ops-lead" } }
+      [cliPath, "steer", "doc-auditor", "先核对新指标", "--queue", "--session", initialSess.id],
+      { env: { ...process.env, AGENT_COMPANY_AUTH_TOKEN: client.token, AGENT_COMPANY_URL: baseUrl,
+        AGENT_COMPANY_CALLER_ROLE: "ops-lead", AGENT_COMPANY_SESSION_ID: correction } }
     );
     assert.match(queuedOut.stdout, /已排队顺延保会话纠偏/);
     await waitFor(() => app.orchestrator.getActiveWork().count === 0, { label: "queued steer drained" });
+    const callbacks = app.db.listRunsByRole("ops-lead").filter(r => r.trigger_type === "async_delegate_callback");
+    assert.equal(callbacks.length, 2);
+    assert.ok(callbacks.every(r => r.status === "completed"));
+    assert.equal(app.db.getTask(callbacks.find(r => r.session_id === original).task_id).parent_id, job.taskId);
+    assert.match(callbacks.find(r => r.session_id === correction).prompt_preview, /\[纠偏完成\] 先核对新指标/);
     assert.equal(app.db.getActiveSession("doc-auditor")?.active_session_id, preservedId);
     assert.equal(app.db.listSessionHistory("doc-auditor", 10).length, 0);
 

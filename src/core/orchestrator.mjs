@@ -1105,25 +1105,30 @@ export class CompanyOrchestrator extends EventEmitter {
       return { ok: true, roleId, sessionId: platformSessionId, requestedBy, deliveryMode: "interrupt",
         interrupted: true, queued: false, softInjected: false, supersededCount, preservedSessionId };
     }
-    const busy = [...this.activeExecutions.values()].some(e => e.roleId === roleId && e.sessionId === platformSessionId);
-    const relaySteerResult = busy ? null : { current: correction };
-    const notify = (status, summary, cancelledBy) => {
+    // Continuations returned above. Every standalone steer keeps its reply destination, even when queued.
+    const relaySteerResult = { current: correction };
+    const notify = (status, summary, error) => {
       if (this.disposed) return;
-      const { requestedBy: recipient, callerSessionId, title: subject } = relaySteerResult?.current || correction;
-      if (!relaySteerResult || recipient === "owner" || recipient === cancelledBy) {
+      const { requestedBy: recipient, callerSessionId, title: subject } = relaySteerResult.current;
+      if (recipient === "owner" || recipient === error?.cancelledBy) {
         recordActivity(this, { action: status === TASK_STATUS.DONE ? "steer_reply" : "failed",
           sender: roleId, recipient, fromSession: platformSessionId, toSession: callerSessionId, content: summary });
         return;
       }
       if (recipient === roleId || !this.registry.get(recipient)) return;
       const title = `[纠偏${status === TASK_STATUS.DONE ? "完成" : "失败"}] ${subject}`;
-      let inbox;
-      if (recipient === "ceo") {
+      let inbox = recipient === "ceo" && error?.ceoInboxItemId ? this.db.getCeoInboxItem(error.ceoInboxItemId) : null;
+      if (recipient === "ceo" && !inbox) {
         inbox = this.db.addCeoInboxItem({ fromRole: roleId, title, summary, priority: "routine" });
         this.broadcast("ceo_inbox_updated", inbox);
       }
+      // Only triage may acknowledge an urgent alert. Keep drain open until the routine receipt is processed.
+      const inboxItemId = inbox?.priority === "routine" ? inbox.id : null;
+      const delivery = inboxItemId && this._registerActiveExecution({ roleId: recipient, triggerType: "async_delegate_callback" });
       wakeDelegationCaller(this, { callerRoleId: recipient, notifySessionId: callerSessionId,
-        toRole: roleId, task: { id: null, title, target_session_id: platformSessionId }, status, summary, inboxItemId: inbox?.id })
+        toRole: roleId, task: { id: null, title, target_session_id: platformSessionId },
+        status, summary: inbox?.summary ?? summary, inboxItemId })
+        .finally(() => this._finishActiveExecution(delivery))
         .catch(err => console.error(`[Steer callback ${roleId} error]`, err.message));
     };
     const interrupted = !queue && this.abortRoleRun(roleId, {
@@ -1790,7 +1795,7 @@ export class CompanyOrchestrator extends EventEmitter {
       try {
         out = await this._runRoleTurn(turn);
       } catch (error) {
-        opts.onSteerResult?.(TASK_STATUS.FAILED, error.message, error.cancelledBy);
+        opts.onSteerResult?.(TASK_STATUS.FAILED, error.message, error);
         throw error;
       }
       if (!out.steerContinuation) {
@@ -2335,6 +2340,7 @@ export class CompanyOrchestrator extends EventEmitter {
       if (roleId !== "ceo" && !directOwner && !err.providerQuota) {
         handleRoleFailureEscalation(this, {
           role,
+          steer: relaySteerResult?.current,
           err,
           fail,
           runId,

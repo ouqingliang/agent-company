@@ -22,6 +22,7 @@ export function handleRoleFailureEscalation(
     triggerType,
     escalationDepth = 0,
     suppressCeoWake = false,
+    steer = null,
   }
 ) {
   const escalationNotes = [];
@@ -81,8 +82,8 @@ export function handleRoleFailureEscalation(
     cursor = orch.registry.get(cursor)?.reportsTo || "ceo";
   }
 
-  // Any role reporting directly to CEO (e.g. T2 leads) wakes CEO on its very first failure
-  // unless CEO already has a Barrier/wakeCaller callback handling that exact task.
+  // An ordinary failure of the CEO's own standalone steer returns through its topic callback.
+  const ceoSteer = role.reportsTo === "ceo" && steer?.requestedBy === "ceo" && !fail.tripped;
   escalateFailureToCeo(orch, {
     role,
     err,
@@ -92,7 +93,8 @@ export function handleRoleFailureEscalation(
     triggerType,
     escalationDepth,
     escalationNotes,
-    wakeCeo: !suppressCeoWake,
+    wakeCeo: !suppressCeoWake && !ceoSteer,
+    steerTitle: ceoSteer ? steer.title : null,
   });
 }
 
@@ -209,6 +211,7 @@ export function escalateFailureToCeo(
     escalationDepth = 0,
     escalationNotes = [],
     wakeCeo = false,
+    steerTitle = null,
   }
 ) {
   if (orch.disposed) return;
@@ -220,6 +223,7 @@ export function escalateFailureToCeo(
     priority: isUrgent ? INBOX_PRIORITY.URGENT : INBOX_PRIORITY.ROUTINE,
     title: fail.tripped
       ? `岗位 ${role.name} 触发非 Token 熔断`
+      : steerTitle ? `[纠偏失败] ${steerTitle}`
       : triggerType === "subordinate_self_heal"
       ? `⛔ 直属上级 ${role.name} 自愈异常升级`
       : `⚠️ 岗位 ${role.name} 执行异常 (${fail.consecutiveErrors}/${fail.maxConsecutiveErrors})`,
