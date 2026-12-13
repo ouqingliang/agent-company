@@ -294,7 +294,7 @@ export function buildDelegationPrompt({
 }) {
   const request = prompt ?? `来自 \`${fromRole}\` 的任务：\n标题：${title}\n${barrierId ? `所属并行批次：\`${barrierId}\`\n` : ""}详情：${description}\n${
     cwd ? `指定目录：${cwd}\n` : ""
-  }\n请直接执行并返回简洁、有事实/diff 依据的汇报。`;
+  }\n请按分工对结果负责，用事实或 diff 简明汇报。`;
   const resolvedSkillContext =
     skillContext !== undefined
       ? skillContext

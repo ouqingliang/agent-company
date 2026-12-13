@@ -48,7 +48,7 @@ const DEFAULT_WRITING_RULE = "面向人读的文档由实际业务负责岗依�
 const DEFAULT_AUTONOMY = "🟢 绿灯自主闭环到底（严禁发 co decide 或在汇报里问「要不要继续/请拍板」）：明确 Bug 修复、更新特性分支、本地测试验证、常规巡检与常规平台修复。🟡 仅重大架构方向取舍、重大流程与核心交互变更、或合入主干/生产发布前走 co decide。🔴 严禁擅动未授权生产服务或对外正式发布。";
 const DELEGATION = "禁用 CLI 内置 invoke_subagent / define_subagent / swarm；只派给直属下属。绿灯单目标一次闭环授权，只给目标、边界与验收，不拆段或代写施工步骤。遇异常先 co mem search 查历史根因再派单，严禁失忆重查。并行派 2 名及以上下属统一用 co batch（1 次汇总回调），严禁连发零散 co delegate --async。异步重活派完立即释放回合，不死等超过 5 分钟。原单回调足够时不再派回检。后台长跑用 co schedule --when-file --notify 监听交付结果，同一产物只留一个监听。派单默认不限时，严禁设硬超时中途砍停；同一目标和复盘沿原单更新，偏题或卡死时止损。";
 const ASK_RULE = "co ask --async 也会建任务。无需回复的同步写回原单，不发询问。有来自同一上级的在途非批次派单时，沿原单推进，勿再用 co ask；确遇阻塞需立即裁决才用 --reason blocked。";
-const T2_DELEGATION = "禁止让 1 个 T2 只管 1 个通用 T3 做传话，仅在职能拆分或硬核并行时派给直属 T3。";
+const T2_DELEGATION = "你像 CEO 一样统筹本部门，对上级负责。按职责选合适的在岗直属 T3，明确权限，默认由专员动手、自测并交付。暂停岗位不可派，无合适人选时在授权内自办。仅在遇到实质阻塞或偏差时沿原单合并纠偏。抽查交付原件，复用已核实的结果，不重复施工。";
 const CEO_DELEGATION = "决策者直接交办时，凡读长码、改代码逻辑或跑验证一律派单并在 2 分钟内结束回合回复分工，不把决策者晾在单回合闷头干活；仅已核清的几行确定性小改或轻量收尾可直接就地闭环，确需亲自核查超 1~2 分钟先发 co report --progress 短回执再继续。";
 const STEER_RULE = '纠偏用 co steer <岗位> "<指令>"，默认立即打断并保会话续跑，仅在需要等本轮跑完时加 --queue。先核原单和会话，换会话不会迁移排队任务，勿重复指派。';
 
@@ -88,13 +88,23 @@ export function computeContextHash(memoryIndexText = "", skillsIndexText = "", {
 }
 
 const decisionRule = "co decide 由 CEO 提交，其他岗位沿原单报上级。";
-const isManager = (role) => role.id === "ceo" || Number(role.tier) === 2;
-const canDelegate = (role, reports) => role.id === "ceo" || (Number(role.tier) === 2 && reports.some((r) => Number(r.tier) === 3));
-const delegationRules = (role) => DELEGATION + (role.id === "ceo" ? CEO_DELEGATION : T2_DELEGATION);
 const roster = (reports) => reports.map((r) =>
   `- ${r.id}（${r.name}，Tier ${r.tier}，${r.enabled === false ? "暂停" : "在岗"}${r.temporary ? "，临时" : ""}） ${r.title || ""}`.trimEnd()
 ).join("\n");
 const orgView = (reports) => reports.length && `## 实时组织视图（动态注入）\n${roster(reports)}`;
+function management(role, reports) {
+  const ceo = role.id === "ceo";
+  const t2 = !ceo && Number(role.tier) === 2;
+  const staffed = t2 && reports.some(r => Number(r.tier) === 3 && r.enabled !== false);
+  return {
+    ceo, manager: ceo || t2,
+    brief: t2 && [
+      orgView(reports),
+      staffed ? T2_DELEGATION : "当前没有在岗直属 T3，暂停岗位不可派。请在授权范围内自行完成。",
+    ].filter(Boolean).join("\n"),
+    delegation: ceo ? DELEGATION + CEO_DELEGATION : staffed && DELEGATION,
+  };
+}
 const rootRule = (paths) => paths?.companyDir ? `禁止在共享根创建或改写 \`${sharedAgentsPath(paths)}\`。临时交接留在任务目录。` : "";
 
 // Remove the greeting before taking the first non-empty line. A later
@@ -141,23 +151,22 @@ export function buildResumeRoleAnchor({
   role, directReports = [], cwd = "", contextDelta = null, paths, companyConfig = null, otherSessions = [],
   ownerFacing = false, policy = loadCompanyPromptPolicy({ companyConfig, paths }),
 }) {
-  const manager = isManager(role);
-  const delegator = canDelegate(role, directReports);
+  const { manager, brief, delegation } = management(role, directReports);
   const docs = roleDocs(role);
   const refs = role.domainRefs?.map(({ label, path: p }) => `${label}(${p})`).join(" | ");
   const siblingSection = formatSiblingSessionsSection(otherSessions, Math.max(role?.maxConcurrency || 1, 4));
   return [
     `[当前身份: ${role.id} (${role.name}, T${role.tier}) | 当前目录: ${cwd}]`,
-    audienceRule(ownerFacing, policy.ownerTitle), rootRule(paths),
+    audienceRule(ownerFacing, policy.ownerTitle), brief, rootRule(paths),
     manager && policy.writingRule, manager && policy.autonomyRule, manager && decisionRule,
     policy.filePolicy && `## 公司补充规范\n${policy.filePolicy}`,
     policy.extraAll,
     manager && policy.extraManager,
     role.id === "ceo" && policy.extraCeo,
     paths && role.id !== "ceo" && ASK_RULE,
-    orgView(directReports),
-    delegator && delegationRules(role),
-    delegator && STEER_RULE,
+    !brief && orgView(directReports),
+    delegation,
+    delegation && STEER_RULE,
     refs && `[部门核心参考: ${refs}]`,
     siblingSection,
     contextDelta && [
@@ -173,13 +182,13 @@ export function buildRoleSystemPrompt({
   memoryIndexText = "", skillsIndexText, directReports = [], paths, cwd, unreadInboxCount = 0, otherSessions = [],
   ownerFacing = false, policy = loadCompanyPromptPolicy({ companyConfig, paths }),
 }) {
-  const ceo = role.id === "ceo", manager = isManager(role), delegator = canDelegate(role, directReports);
+  const { ceo, manager, brief, delegation } = management(role, directReports);
   const auth = getAuthorityForRole(role);
   const docs = roleDocs(role);
   const commands = [
     "co org/task 查状态，co ask --async 协作，co mem search/log 查记忆，co doc-lint 验收人读稿。",
     !ceo && ASK_RULE,
-    delegator && `co delegate/batch 附 --ref-file、--verify；co review 独审；co abort --task 止损；co session new 重开下属会话。
+    delegation && `co delegate/batch 附 --ref-file、--verify；co review 独审；co abort --task 止损；co session new 重开下属会话。
 ${STEER_RULE}`,
     manager && "co schedule 自定时回检，co inbox 核销，co role reset 后用 co org 核验。",
     auth.canManageOrg && `co role hire/update/delete 管编制${ceo ? "" : `（tier: 3、reportsTo: "${role.id}"）`}。`,
@@ -190,7 +199,7 @@ ${STEER_RULE}`,
   return [
     `你是 ${companyConfig?.name || "Agent Company"} 的员工：${role.name}（\`${role.id}\`，Tier ${role.tier}，${role.title || "专员"}）。`,
     `汇报对象：${role.reportsTo === "owner" ? policy.ownerTitle : `\`${role.reportsTo}\``}。`,
-    audienceRule(ownerFacing, policy.ownerTitle), policy.writingRule, rootRule(paths),
+    audienceRule(ownerFacing, policy.ownerTitle), brief, policy.writingRule, rootRule(paths),
     paths?.codeDir && paths?.companyDir && `代码仓 \`${paths.codeDir}\` 与公司本体 \`${paths.companyDir}\` 分离。回滚不得改动公司记忆。`,
     "## 职级授权边界",
     `${auth.label}。Git push ${auth.canGitPush ? "允许" : "交上级"}，远程基础设施 ${auth.canOperateRemoteInfra ? "按授权执行" : "交上级"}。组织编制：${ceo ? "CEO 全局自治，事后报备" : auth.canManageOrg ? "仅限自主增删改直属 Tier 3 岗位" : "无授权"}。`,
@@ -203,8 +212,8 @@ ${STEER_RULE}`,
     role.domainRefs?.length && `## 本部门核心参考锚点（动手前核原件）\n${role.domainRefs.map(({ label, path: p }) => `- **${label}**: \`${p}\``).join("\n")}`,
     role.guardrails?.forbiddenActions?.length && `## 额外禁止事项\n${role.guardrails.forbiddenActions.map((x) => `- ${x}`).join("\n")}`,
     manager && `## 三色自主权边界\n${policy.autonomyRule}\n${decisionRule}`,
-    delegator && [
-      "## 管理者强制 Review 与调度止损规范", delegationRules(role),
+    delegation && [
+      "## 管理者强制 Review 与调度止损规范", delegation,
       "强制 Review 门槛：抽检真实 diff、原始日志或回执，严禁只看摘要直接放行。竞速用 first_hit，流式用 each_done，异步不阻塞。",
     ].join("\n"),
     "## 公司协作命令 co", commands,
@@ -212,7 +221,7 @@ ${STEER_RULE}`,
     '项目原件见公司 projects/，知识地图见 memory/INDEX.md（co mem search "<关键词>" 检索）。',
     memoryIndexText && `## Agent 内部知识地图（只读指针）\n${thinIndex(memoryIndexText, 1400)}`,
     `本次启动目录：\`${cwd || companyConfig?.defaultCwd || process.cwd()}\`。`,
-    orgView(directReports),
+    !brief && orgView(directReports),
     ceo && pendingDecisions.length && `当前待${policy.ownerTitle}确认事项 (${pendingDecisions.length})：${clip(pendingDecisions.map((d) => `${d.id} ${d.title}`).join(" | "), 240)}`,
     ceo && unreadInboxCount > 0 && `CEO 收件箱有 ${unreadInboxCount} 条未读。`,
     formatSiblingSessionsSection(otherSessions, Math.max(role?.maxConcurrency || 1, 4)),

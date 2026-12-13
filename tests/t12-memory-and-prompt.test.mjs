@@ -180,22 +180,47 @@ test("T12c. buildResumeRoleAnchor refreshes live directReports and bans built-in
   assert.match(buildResumeRoleAnchor({ ...leaf, paths:{} }), /在途非批次派单.*co ask.*--reason blocked/);
 });
 
-test("the next launch and resumed fingerprint follow hires, title changes and pauses", t => {
-  const { app } = company(t, { startApp: true });
-  const save = spec => app.registry.saveRole({ runtime: "mock", ...spec });
-  const manager = save({ id: "lead", tier: 2, reportsTo: "ceo" });
-  const render = () => app.orchestrator.buildRolePromptPreview(manager).defaultDirPrompt;
-  const hash = () => computeContextHash("", "", { role: manager, directReports: app.registry.getDirectReports("lead") });
+test("T2 launch and Codex resume follow live duties, pauses, hires and removal", async t => {
+  const fixture = company(t, { startApp: true });
+  installCodexCapture(fixture);
+  const { app } = fixture;
+  const manager = app.registry.saveRole({ id: "lead", tier: 2, reportsTo: "ceo", runtime: "codex" });
+  const save = spec => app.registry.saveRole({ tier: 3, reportsTo: "lead", runtime: "mock", ...spec });
+  const render = async (first = false) => {
+    const cold = app.orchestrator.buildRolePromptPreview(manager).defaultDirPrompt;
+    await app.orchestrator.executeRoleRun({ roleId: "lead", prompt: "继续" });
+    const received = fs.readFileSync(path.join(manager.defaultDir, "received"), "utf8");
+    assert.ok(received.startsWith(first ? cold : "[当前身份: lead"));
+    return [cold, received];
+  };
+  const hash = () => app.db.getActiveSession("lead").context_hash;
+  for (const text of await render(true)) assert.doesNotMatch(text, /实时组织视图/);
   const before = hash();
-  assert.doesNotMatch(render(), /实时组织视图/);
-  const dev = save({ id: "dev", name: "开发", tier: 3, title: "运行回归", reportsTo: "lead", temporary: true });
-  assert.match(render(), /dev（开发，Tier 3，在岗，临时） 运行回归/);
+  const dev = save({ id: "dev", name: "开发", title: "运行回归", temporary: true });
+  for (const text of await render()) {
+    assert.match(text, /dev（开发，Tier 3，在岗，临时） 运行回归/);
+    assert.equal(text.match(/运行回归/g).length, 1);
+    assert.match(text, /统筹.*在岗直属 T3/);
+    assert.ok(text.indexOf("运行回归") < text.indexOf("实际业务负责岗依原件撰写"));
+  }
   const hired = hash();
   assert.notEqual(hired, before);
   save({ ...dev, enabled: false, title: "检验回执" });
-  assert.match(render(), /Tier 3，暂停，临时） 检验回执/);
-  assert.doesNotMatch(render(), /运行回归/);
+  for (const text of await render()) {
+    assert.match(text, /Tier 3，暂停，临时） 检验回执/);
+    assert.match(text, /授权范围内自行完成/);
+    assert.doesNotMatch(text, /运行回归|co delegate|co steer|co session new/);
+  }
   assert.notEqual(hash(), hired);
+  save({ id: "qa", title: "核对日志" });
+  for (const text of await render()) assert.match(text, /核对日志[\s\S]*暂停岗位不可派[\s\S]*co steer/);
+  app.registry.deleteRole("qa");
+  app.registry.deleteRole("dev");
+  for (const text of await render()) {
+    assert.match(text, /授权范围内自行完成/);
+    assert.doesNotMatch(text, /实时组织视图|核对日志|检验回执|co delegate/);
+  }
+  assert.equal(hash(), before);
 });
 
 function installCodexCapture({ dir, write, app }) {
@@ -433,12 +458,19 @@ test("T12-5. T2 co delegate defaults to async+wake (--sync still sync), T2-with-
       assert.match(text, /实际业务负责岗依原件撰写.*讲清因果、差异与结论.*co doc-lint.*勿为写稿唤醒无关部门/);
       assert.doesNotMatch(text, /严禁让 Codex 写给人看的文档或回复|T2 Neon 亲自写/);
     }
-    for (const phrase of ["禁止让 1 个 T2 只管 1 个通用 T3 做传话", "职能拆分或硬核并行", "co schedule", "invoke_subagent"]) {
+    for (const phrase of ["co schedule", "invoke_subagent", "原单回调足够时不再派回检", "偏题或卡死时止损", "勿重复指派"]) {
       assert.ok(withT3.includes(phrase), phrase);
     }
-    assert.doesNotMatch(withT3, /<300s|>=600s/);
-    for (const text of [prompt(role, []), prompt(role, [{ id: "lead", tier: 2 }]), prompt(reports[0], [])]) {
-      assert.doesNotMatch(text, /董事长|让 Codex 写给人看的|通用 T3 做传话|<300s/);
+    assert.match(withT3, /统筹.*对上级负责.*在岗直属 T3.*权限.*默认由专员动手.*交付/);
+    assert.match(withT3, /仅在.*实质阻塞或偏差.*原单.*合并纠偏/);
+    assert.match(withT3, /抽查.*原件.*不重复施工/);
+    assert.doesNotMatch(withT3, /通用 T3 做传话|职能拆分或硬核并行|<300s|>=600s/);
+    for (const text of [prompt(role, []), prompt(role, [{ id: "lead", tier: 2 }])]) {
+      assert.match(text, /暂停岗位不可派.*授权范围内自行完成/);
+      assert.doesNotMatch(text, /co delegate|co steer|通用 T3 做传话|董事长|让 Codex 写给人看的|<300s/);
+    }
+    for (const text of [...ceoPrompts, prompt(reports[0], [])]) {
+      assert.doesNotMatch(text, /在岗直属 T3|合并纠偏|授权范围内自行完成|董事长|让 Codex 写给人看的|通用 T3 做传话|<300s/);
     }
   }
   const ceoSystem = buildRoleSystemPrompt({ ...args, role: ceo, directReports: [role] });

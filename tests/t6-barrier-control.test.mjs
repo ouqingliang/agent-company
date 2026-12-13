@@ -149,8 +149,9 @@ test("T6-1. first_hit race triggers immediately on first success, aborts slow si
   }
 });
 
-test("T6-2. each_done mode streams incremental barrier_progress + caller wake per arrival, then final aggregation", async () => {
+test("T6-2. each_done mode streams incremental barrier_progress + caller wake per arrival, then final aggregation", async t => {
   const { base, app } = makeTempCompany();
+  const spy = t.mock.method(app.orchestrator, "executeRoleRun");
   const events = [];
   app.orchestrator.on("sse", (ev) => events.push(ev));
 
@@ -181,6 +182,12 @@ test("T6-2. each_done mode streams incremental barrier_progress + caller wake pe
     const finalRuns = ceoRuns.filter((r) => r.trigger_type === "barrier_callback");
     assert.equal(streamRuns.length, 1, "Caller should receive 1 incremental wake while sibling is in flight");
     assert.equal(finalRuns.length, 1, "Caller should receive 1 final aggregation wake once all settle");
+    const prompt = type => spy.mock.calls.find(c => c.arguments[0].triggerType === type).arguments[0].prompt;
+    const stream = prompt("barrier_each_done");
+    assert.match(stream, /沿原单只补缺口.*确实依赖.*才交接.*不重复通知/);
+    assert.doesNotMatch(stream, /打回重做|立即.*转发|co delegate|co ask/);
+    assert.match(stream, /co abort <roleId> --task <taskId>.*止损/);
+    assert.match(prompt("barrier_callback"), /系统会把汇总结论自动推送给老板，请直接输出精炼汇报/);
   } finally {
     app.close();
     fs.rmSync(base, { recursive: true, force: true });

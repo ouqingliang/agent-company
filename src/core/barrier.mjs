@@ -402,10 +402,8 @@ export async function wakeBarrierEachDone(orch, { barrier, settledTaskId, struct
 ### 同批次全部子任务当前状态
 ${siblingLines}
 
-请立刻核验该交付物，你可：
-1. 若不合格直接打回重做或调整上游指示；
-2. 立即把阶段情报转发给依赖方（\`co delegate\` / \`co ask\`）；
-3. 若本项结果已足够定案或其余在途任务已属无用功，立刻执行 \`co abort <roleId> --task <taskId> --reason "..."\` 中途止损。`;
+抽查交付原件，保留已通过的验收，沿原单只补缺口。只有其他任务确实依赖本结果时才交接，不重复通知。
+若本项结果已足够定案或其余在途任务已属无用功，立刻执行 \`co abort <roleId> --task <taskId> --reason "..."\` 中途止损。`;
 
     const res = await orch.executeRoleRun({
       roleId: callerRoleId,

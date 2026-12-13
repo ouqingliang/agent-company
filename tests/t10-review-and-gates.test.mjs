@@ -143,6 +143,10 @@ test("T10-2. Reference snapshots reach sync, async and batched workers; invalid 
   await app.orchestrator.waitForDrain();
   const prompts = spy.mock.calls.map((c) => c.arguments[0]).filter((o) => o.triggerType === "delegation");
   assert.equal(prompts.length, 4);
+  for (const { prompt } of prompts) {
+    assert.match(prompt, /按分工对结果负责.*事实.*diff/);
+    assert.doesNotMatch(prompt, /请直接执行/);
+  }
   assert.equal(prompts[0].taskId, single.taskId);
   assert.equal(prompts[0].prompt.split(path.join(dir, "base.md")).length, 2);
   assert.match(prompts[0].prompt, /原始参考锚点[\s\S]*原分支约束甲/);
@@ -153,9 +157,12 @@ test("T10-2. Reference snapshots reach sync, async and batched workers; invalid 
   const childTask = app.db.createTask({
     id: "t10-async", title: "已构造提示词", description: "核验", createdBy: "lead", assignedTo: "worker",
   });
-  app.orchestrator._startAsyncDelegation({ ...job, childTask, prompt: "保留定制派单正文", refFiles: ["base.md"], depth: 0 });
+  const custom = "请直接执行，保留定制派单正文";
+  app.orchestrator._startAsyncDelegation({ ...job, childTask, prompt: custom, refFiles: ["base.md"], depth: 0 });
   await app.orchestrator.waitForDrain();
-  assert.match(spy.mock.calls.at(-1).arguments[0].prompt, /^保留定制派单正文[\s\S]*原分支约束甲/);
+  const received = spy.mock.calls.at(-1).arguments[0].prompt;
+  assert.equal(received.split("\n\n")[0], custom);
+  assert.match(received, /原分支约束甲/);
 
   const big = ["A", "B", "C", "D"];
   for (const name of big) fs.writeFileSync(path.join(dir, name), name.repeat(16 * 1024));
