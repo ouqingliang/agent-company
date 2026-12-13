@@ -217,7 +217,7 @@ ${meetingUsage}
   co batch --file <tasks.json> | --json '<json>' [--title "<批次标题>"] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--ref-file <默认原件，可重复>] [--mode all_or_any_fail|all_settled|each_done|first_hit] [--soft-timeout <d>] [--verify "<cmd>"]
   co barrier list | <barrierId> | create "<标题>" [--count <N>] [--mode ...] | seal <barrierId>
   co steer <roleId> "<纠偏指令>" [--session <id>] [--queue]  立即打断并保会话纠偏（加 --queue 则等本轮跑完再执行）
-  co abort <roleId> [--task <taskId>] [--run <runId>] [--session <id>] [--reason "..."]  中止匹配的在途任务，省略选择器中止该岗位全部在途任务
+  co abort <roleId> [--task <taskId>] [--run <runId>] [--session <id>] [--reason "..."]  --task 可撤回排队任务，省略选择器仅中止当前运行
   co abort ephemeral-reviewer [--task <taskId>] [--reason "..."]  中止指定审阅或调用者有权中止的全部审阅
   co inbox [list|read <id>|ack <id,...|routine>] [--status ...]  查看或核销 CEO 收件箱
   co inbox notices                                             查看当前岗位的定向系统提醒
@@ -662,7 +662,7 @@ try {
       taskId: flags.task, runId: flags.run, ...(flags.session !== undefined ? { sessionId: flags.session } : {}),
     });
     console.log(
-      out.aborted
+      out.queued ? `已撤回 ${out.roleId} 排队任务 ${out.taskId} (by ${out.requestedBy}): ${out.reason}` : out.aborted
         ? `已中止 ${out.roleId} 当前运行任务${out.abortedCount > 1 ? `（${out.abortedCount} 项）` : ""} (by ${out.requestedBy}): ${out.reason}`
         : `未中止 ${out.roleId}: ${out.reason || "当前无在途任务"}`
     );

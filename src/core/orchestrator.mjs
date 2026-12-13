@@ -554,47 +554,37 @@ export class CompanyOrchestrator extends EventEmitter {
 
       // L3b: Merge pending items sharing the same non-empty coalesceKey into a single combined turn
       const cleanCoalesce = String(coalesceKey || "").trim();
-      if (cleanCoalesce && typeof makeFn === "function" && prompt !== null && prompt !== undefined) {
-        const existing = q.pending.find((item) => item.coalesceKey === cleanCoalesce);
+      const waiter = {
+        resolve, reject, taskId, makeFn, prompt, priority, baseLabel, originSessionId,
+        requiredLocks: [...new Set((Array.isArray(requiredLocks) ? requiredLocks : []).filter(Boolean))],
+        inheritCwdLock: Boolean(inheritCwdLock),
+      };
+      if (cleanCoalesce && typeof makeFn === "function" && prompt != null) {
+        const existing = q.pending.find(item => item.coalesceKey === cleanCoalesce && item.waiters[0].makeFn);
         if (existing) {
-          existing.prompts.push(String(prompt));
-          if (taskId) existing.taskIds.push(taskId);
-          if (originSessionId && !existing.originSessionId) existing.originSessionId = originSessionId;
-          existing.priority = Math.max(existing.priority, priority);
-          existing.label = this._normalizeQueueLabel(`${existing.baseLabel} (合并 ${existing.prompts.length} 条)`);
-          existing.waiters.push({ resolve, reject });
-          const mergedPrompt = existing.prompts.join("\n\n---\n\n");
-          const chosenMakeFn = existing.makeFn || makeFn;
-          existing.fn = (isStateless, lockHolder) => chosenMakeFn(mergedPrompt, isStateless, lockHolder);
-          q.pending.sort((a, b) => b.priority - a.priority);
+          existing.waiters.push(waiter);
+          this._refreshMergedItem(q, existing);
           this._pumpRoleQueue(roleId);
           return;
         }
       }
 
-      const initialPrompts = prompt !== null && prompt !== undefined ? [String(prompt)] : [];
-      const entryFn =
-        typeof makeFn === "function" && initialPrompts.length > 0
-          ? (isStateless, lockHolder) => makeFn(initialPrompts[0], isStateless, lockHolder)
-          : fn;
       const item = {
-        fn: entryFn,
+        fn: typeof makeFn === "function" && prompt != null ? (stateless, holder) => makeFn(String(prompt), stateless, holder) : fn,
         stateless,
         roleSessionId: targetSessionId,
         originSessionId: originSessionId || null,
-        requiredLocks: [...new Set((Array.isArray(requiredLocks) ? requiredLocks : []).filter(Boolean))],
-        inheritCwdLock: Boolean(inheritCwdLock),
+        requiredLocks: waiter.requiredLocks,
+        inheritCwdLock: waiter.inheritCwdLock,
         waitReason: "",
-        makeFn: typeof makeFn === "function" ? makeFn : null,
         priority,
         label: baseLabel,
         baseLabel,
         triggerType,
         barrierId: barrierId || null,
         coalesceKey: cleanCoalesce,
-        prompts: initialPrompts,
         taskIds: taskId ? [taskId] : [],
-        waiters: [{ resolve, reject }],
+        waiters: [waiter],
       };
       if (signal) {
         cancelQueued = () => {
@@ -610,6 +600,26 @@ export class CompanyOrchestrator extends EventEmitter {
       q.pending.sort((a, b) => b.priority - a.priority);
       this._pumpRoleQueue(roleId);
     }).finally(() => { if (cancelQueued) signal.removeEventListener("abort", cancelQueued); });
+  }
+
+  // Every merged caller owns both a prompt and a closure bound to its task.
+  // Removing the first must also move the worker, lock owner and result to the next.
+  _refreshMergedItem(q, item) {
+    const members = item.waiters;
+    const first = members[0];
+    item.taskIds = members.map(w => w.taskId).filter(Boolean);
+    // Session locks can change between requests. Only remaining members contribute.
+    item.requiredLocks = [...new Set(members.flatMap(w => w.requiredLocks))];
+    item.inheritCwdLock = members.every(w => w.inheritCwdLock);
+    item.waitReason = "";
+    item.originSessionId = members.find(w => w.originSessionId)?.originSessionId || null;
+    item.priority = Math.max(...members.map(w => w.priority));
+    item.baseLabel = first.baseLabel;
+    item.label = members.length === 1 ? first.baseLabel :
+      this._normalizeQueueLabel(first.baseLabel + " (合并 " + members.length + " 条)");
+    const prompt = members.map(w => w.prompt).join("\n\n---\n\n");
+    item.fn = (stateless, holder) => first.makeFn(prompt, stateless, holder);
+    q.pending.sort((a, b) => b.priority - a.priority);
   }
 
   _pruneSupersededQueueItems(roleId, { reason = "已被上级新方向打断覆盖", sessionId = null } = {}) {
@@ -780,12 +790,36 @@ export class CompanyOrchestrator extends EventEmitter {
         ? { ok: true, aborted: true, roleId, requestedBy, reason, abortedCount }
         : { ok: false, aborted: false, roleId, reason: "当前没有正在运行的独立审阅任务" };
     }
+    // A run selector can never match an unstarted task. A role-wide stop
+    // and the primary-only interrupt used by steer keep their active-only scope.
+    if (taskId && runId == null && !primaryOnly) {
+      const q = this.roleQueues.get(roleId);
+      const item = q?.pending.find(i => i.taskIds.includes(taskId) &&
+        (sessionId == null || i.roleSessionId === sessionId));
+      if (item) {
+        const error = createAbortError(reason + " (by " + requestedBy + ")");
+        error.cancelledBy = requestedBy;
+        const task = this.db.getTask(taskId);
+        const updated = task && [TASK_STATUS.QUEUED, TASK_STATUS.RUNNING].includes(task.status) &&
+          this.db.updateTask(taskId, { status: TASK_STATUS.FAILED, resultSummary: "已撤回排队任务: " + error.message });
+        const index = item.waiters.findIndex(w => w.taskId === taskId);
+        const [withdrawn] = item.waiters.splice(index, 1);
+        if (item.waiters.length) this._refreshMergedItem(q, item);
+        else q.pending.splice(q.pending.indexOf(item), 1);
+        withdrawn.reject(error);
+        if (updated) this.broadcast("task_updated", updated);
+        this._pumpRoleQueue(roleId);
+        return { ok: true, aborted: true, abortedCount: 1, queued: true, roleId, taskId,
+          sessionId: item.roleSessionId, requestedBy, reason };
+      }
+    }
     let abortedCount = 0;
     for (const [id, run] of this.activeAbortControllers) {
       if (run.roleId !== roleId || (runId != null && id !== runId) || (taskId != null && run.taskId !== taskId)) continue;
       if (sessionId != null && run.roleSessionId !== sessionId) continue;
       if (primaryOnly && !run.primary) continue;
       if (!run.controller.signal.aborted) {
+        if (!primaryOnly && (taskId || runId || sessionId)) run.cancelledBy = requestedBy;
         run.controller.abort(`${reason} (by ${requestedBy})`);
         abortedCount++;
       }
@@ -1073,10 +1107,10 @@ export class CompanyOrchestrator extends EventEmitter {
     }
     const busy = [...this.activeExecutions.values()].some(e => e.roleId === roleId && e.sessionId === platformSessionId);
     const relaySteerResult = busy ? null : { current: correction };
-    const notify = (status, summary) => {
+    const notify = (status, summary, cancelledBy) => {
       if (this.disposed) return;
       const { requestedBy: recipient, callerSessionId, title: subject } = relaySteerResult?.current || correction;
-      if (!relaySteerResult || recipient === "owner") {
+      if (!relaySteerResult || recipient === "owner" || recipient === cancelledBy) {
         recordActivity(this, { action: status === TASK_STATUS.DONE ? "steer_reply" : "failed",
           sender: roleId, recipient, fromSession: platformSessionId, toSession: callerSessionId, content: summary });
         return;
@@ -1106,7 +1140,7 @@ export class CompanyOrchestrator extends EventEmitter {
       ...(queue && { priority: 20, coalesceKey: `steer_queue:${roleId}:${platformSessionId}:${requestedBy}:${callerSessionId || ""}` }),
       notifyRole: requestedBy,
     }).catch((err) => {
-      if (!this.disposed) console.error(`[Steer ${roleId} error]`, err.message);
+      if (!this.disposed && !err.cancelledBy) console.error(`[Steer ${roleId} error]`, err.message);
     });
     const queued = !interrupted && Boolean(this.roleQueues.get(roleId)?.pending.some(item => item.triggerType === "steer" && item.roleSessionId === platformSessionId));
     return { ok: true, roleId, sessionId: platformSessionId, requestedBy, deliveryMode: queue ? "queue_coalesce" : "interrupt",
@@ -1756,7 +1790,7 @@ export class CompanyOrchestrator extends EventEmitter {
       try {
         out = await this._runRoleTurn(turn);
       } catch (error) {
-        opts.onSteerResult?.(TASK_STATUS.FAILED, error.message);
+        opts.onSteerResult?.(TASK_STATUS.FAILED, error.message, error.cancelledBy);
         throw error;
       }
       if (!out.steerContinuation) {
@@ -2254,6 +2288,7 @@ export class CompanyOrchestrator extends EventEmitter {
         this.db.finishRun(runId, { status: invalidCwd ? "failed" : "aborted", errorText: err.message, activity });
         this.db.addRunEvent(runId, roleId, invalidCwd ? "error" : "aborted", err.message);
         const entry = this.activeAbortControllers.get(runId);
+        if (entry?.cancelledBy && !invalidCwd) err.cancelledBy = entry.cancelledBy;
         if (entry?.supersededBySteer && !invalidCwd) {
           terminalEmployeeState = { status: EMPLOYEE_STATUS.IDLE, currentActivity: "接续纠偏" };
           return { steerContinuation: entry, resume: Boolean(this.db.getRoleSession(platformSessionId)?.provider_session_id) };

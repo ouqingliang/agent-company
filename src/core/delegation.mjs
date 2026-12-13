@@ -632,13 +632,18 @@ export function startAsyncDelegation(
       }
     } catch (err) {
       const latestTask = orch.db.getTask(childTask.id);
+      // A targeted withdrawal already returned its receipt to this caller.
+      // Keep task history, other recipients, real failures and final batch results.
+      // A contributor to a batch need not be its progress recipient.
+      const recipient = barrierId ? orch.db.getBarrier(barrierId)?.caller_role : wakeTarget;
+      const selfCancelled = err?.code === "ABORTED" && Boolean(recipient) && err.cancelledBy === recipient;
       let failureInboxId = err?.ceoInboxItemId || null;
       if (latestTask && latestTask.status !== TASK_STATUS.FAILED) {
         orch.db.updateTask(childTask.id, { status: TASK_STATUS.FAILED, resultSummary: `Error: ${err.message}` });
         orch.broadcast("task_updated", orch.db.getTask(childTask.id));
       }
       // Directory and breaker rejections bypass worker failure escalation.
-      if (latestTask && !failureInboxId && (err?.code === "INVALID_CWD" ||
+      if (!selfCancelled && latestTask && !failureInboxId && (err?.code === "INVALID_CWD" ||
           latestTask.status !== TASK_STATUS.FAILED || !orch.db.listRunsByTask(childTask.id).length)) {
         const targetRole = orch.registry.get(toRole);
         const reportsToCeo = !targetRole || !targetRole.reportsTo || targetRole.reportsTo === "ceo" || targetRole.reportsTo === "owner";
@@ -666,12 +671,12 @@ export function startAsyncDelegation(
       });
       orch.broadcast("stats_updated", orch.getCombinedStats());
 
-      if (!willWake() || wakeTarget !== fromRole || err.code === "INVALID_CWD") {
+      if (selfCancelled || !willWake() || wakeTarget !== fromRole || err.code === "INVALID_CWD") {
         recordReply(orch, childTask, "failed", err.message);
       }
       if (barrierId) {
-        await orch._evaluateBarrier(barrierId, { settledTaskId: childTask.id });
-      } else if (willWake()) {
+        await orch._evaluateBarrier(barrierId, { settledTaskId: selfCancelled ? null : childTask.id });
+      } else if (!selfCancelled && willWake()) {
         await wakeDelegationCaller(orch, {
           callerRoleId: wakeTarget,
           sourceCallerRole: fromRole,
@@ -935,7 +940,7 @@ export async function askPeer(orch, { fromRole, toRole, message, cwd = null, cal
         if (typeof orch.getCombinedStats === "function") {
           orch.broadcast("stats_updated", orch.getCombinedStats());
         }
-        console.error(`[Async askPeer ${task.id} error]`, err?.message || String(err));
+        if (!err?.cancelledBy) console.error(`[Async askPeer ${task.id} error]`, err?.message || String(err));
       })
       .finally(() => {
         if (asyncExecId && typeof orch._finishActiveExecution === "function") {
