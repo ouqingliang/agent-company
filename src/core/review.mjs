@@ -1,4 +1,4 @@
-import { ASTRA } from "../shared/model-id.mjs";
+import { ASTRA, selectedModel } from "../shared/model-id.mjs";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 import { slimTask } from "../domain/task-view.mjs";
@@ -150,7 +150,7 @@ export async function runUnbiasedReview(orch, {
     orch.broadcast("task_updated", slimTask(orch.db.updateTask(task.id, { status: TASK_STATUS.RUNNING })));
     await Promise.all(perspectives.map(async (perspective, i) => {
       const role = {
-        id: orch._uid("review-ephemeral"), name: "无偏见只读审阅官", tier: 3, runtime, model, thinking,
+        id: orch._uid("review-ephemeral"), name: "无偏见只读审阅官", tier: 3, runtime, model: selectedModel(model), thinking,
         guardrails: { permissionMode: "read-only", allowedTools: ["read", "grep", "find", "ls"] },
         circuitBreaker: { runTimeoutSec: Number(timeoutSec) },
       };

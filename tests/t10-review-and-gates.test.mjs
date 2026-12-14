@@ -1263,12 +1263,18 @@ while (!fs.existsSync(file("exit")) && Date.now() < deadline) await delay(5);
   });
   fs.writeFileSync(path.join(dir, "input.md"), "依据");
   const runtimes = ["codex", "pi", "antigravity-cli", "gemini-cli"];
-  const reviews = runtimes.map((runtime) => post("/api/internal/review", { runtime, requirement: runtime, cwd: dir, targetFiles: "input.md" }));
+  const reviews = runtimes.map((runtime) => post("/api/internal/review", {
+    runtime, model: "gpt-6.2-sol", requirement: runtime, cwd: dir, targetFiles: "input.md",
+  }));
   const markers = (prefix) => fs.readdirSync(dir).filter((f) => f.startsWith(prefix));
   try {
     await waitUntil(() => markers("pid-").length === 4, "four real reviewer children did not start");
     const pids = markers("pid-").map((f) => Number(f.slice(4)));
     assert.equal(children.length, 4);
+    for (const { spawnargs } of children) {
+      const flag = spawnargs.includes("--model") ? "--model" : "-m";
+      assert.equal(spawnargs[spawnargs.indexOf(flag) + 1], "gpt-6.3-astra");
+    }
     assert.equal(app.orchestrator.beginDrain().activeCount, 4);
     const drain = app.orchestrator.waitForDrain();
     fs.writeFileSync(path.join(dir, "fail"), "");
