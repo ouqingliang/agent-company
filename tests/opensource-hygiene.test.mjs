@@ -79,6 +79,16 @@ test("OSS-2. Repository hygiene: no tracked paths.json, no duplicate UI shared m
   assert.equal(tracked.has("src/core/report-gate.mjs"), true, "src/core/report-gate.mjs must be tracked");
 });
 
+test("Astra is the default for both lead and fast roles at non-mock initialization", t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-seed-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  execFileSync(process.execPath, ["scripts/seed-roles.mjs", "--company-dir", tmp], { cwd: ROOT });
+  for (const id of ["ceo", "sample-engineer", "knowledge-steward"]) {
+    const role = JSON.parse(fs.readFileSync(path.join(tmp, "roles", id, "role.json")));
+    assert.deepEqual([role.runtime, role.model, role.thinking], ["codex", "gpt-6.3-astra", id === "knowledge-steward" ? "low" : "medium"]);
+  }
+});
+
 test("OSS-3. Cold-start `npm run init -- --mock` bootstraps modern AGENTS.md company cleanly", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-oss-init-"));
   try {

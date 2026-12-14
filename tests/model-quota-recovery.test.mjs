@@ -7,7 +7,7 @@ import { createCompanyApp } from "../src/server.mjs";
 
 for (const key of Object.keys(process.env)) if (key === "PORT" || key.startsWith("AGENT_COMPANY_")) delete process.env[key];
 const quota = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 102h16m3s.";
-const backup = "gpt-6.2-sol";
+const backup = "gpt-6.3-astra";
 // Two local executables implement the actual agy stream-json and codex exec protocols.
 const provider = String.raw`#!/usr/bin/env node
 const fs = require('node:fs'), path = require('node:path');
@@ -350,6 +350,22 @@ test("cancellation reaches the replacement process and never starts another atte
   await request;
   assert.equal(app.db.listRunsByRole("ceo")[0].status,"aborted");
   assert.deepEqual(app.trace().filter(x=>x.argv).map(x=>x.bin),["agy","codex"]);
+});
+
+test("an existing Sol quota receipt continues on Astra once without rewriting history or replaying delivery", async t => {
+  const app = await fixture(t,{ceo:"report-quota"});
+  const { task } = await (await app.chat()).json();
+  app.db.db.prepare(`UPDATE run_events SET payload_json=json_set(payload_json, '$.target.model', ?)
+    WHERE event_type='model_quota_switch'`).run("gpt-6.2-sol");
+  await app.orchestrator.executeRoleRun({roleId:"ceo",taskId:task.id,prompt:"核对已交付结果"});
+  const calls = app.trace().filter(row => row.argv);
+  assert.deepEqual(calls.map(r => r.bin), ["agy", "codex", "codex"]);
+  const {argv} = calls.at(-1);
+  assert.equal(argv[argv.indexOf("-m")+1], backup);
+  assert.ok(argv.includes("read-only") && argv.includes('model_reasoning_effort="xhigh"'));
+  assert.equal(app.db.getTaskQuotaSwitch(task.id).target_model, "gpt-6.2-sol");
+  assert.equal(app.db.listCeoInbox().length, 1);
+  assert.equal(app.trace().filter(row => row.reportStatus).length, 1);
 });
 
 test("failed verification uses the already chosen standby for the repair turn without another notice", async t => {

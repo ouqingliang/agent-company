@@ -1,3 +1,4 @@
+import { ASTRA, defaultGptModel, selectedModel } from "../shared/model-id.mjs";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -30,8 +31,7 @@ const modesFromIds = (ids) => ids.map((id) => PERMISSION_MODE_META[id] || { id, 
 const PI_MODES = modesFromIds(["full", "read-only", "custom"]);
 
 const FALLBACK_CODEX_MODELS = [
-  { id: "gpt-6.2-astra", label: "GPT-6.2-Astra", defaultThinking: "high", supportedThinking: ["low", "medium", "high", "xhigh", "max", "ultra"] },
-  { id: "gpt-6.2-sol", label: "GPT-6.2-Sol", defaultThinking: "medium", supportedThinking: ["low", "medium", "high", "xhigh", "max", "ultra"] },
+  { id: ASTRA, label: "GPT-6.3-Astra", defaultThinking: "high", supportedThinking: ["low", "medium", "high", "xhigh", "max", "ultra"] },
   { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", defaultThinking: "low", supportedThinking: ["low", "medium", "high", "xhigh", "max", "ultra"] },
   { id: "gpt-6-luna", label: "GPT-6-Luna", defaultThinking: "low", supportedThinking: ["low", "medium", "high", "xhigh", "max"] },
 ];
@@ -113,7 +113,7 @@ function resolveAgyBin(companyConfig = {}, env = process.env) {
 function loadCodexModels(env = process.env) {
   const raw = readJsonSafe(path.join(resolveCodexHome(env), "models_cache.json"));
   const models = (Array.isArray(raw?.models) ? raw.models : [])
-    .filter((m) => m && typeof m.slug === "string" && m.slug.trim() && m.visibility !== "hide")
+    .filter((m) => m && typeof m.slug === "string" && m.slug.trim() && selectedModel(m.slug) === m.slug && m.visibility !== "hide")
     .map((m) => {
       const levels = Array.isArray(m.supported_reasoning_levels)
         ? m.supported_reasoning_levels.map((x) => String(x?.effort || "").trim()).filter((x) => ALL_THINKING_LEVELS.includes(x))
@@ -126,7 +126,9 @@ function loadCodexModels(env = process.env) {
         supportedThinking,
       };
     });
-  return models.length ? models : FALLBACK_CODEX_MODELS;
+  if (!models.length) return FALLBACK_CODEX_MODELS;
+  if (!models.some(m => m.id === ASTRA)) models.push(FALLBACK_CODEX_MODELS[0]);
+  return models;
 }
 
 export function parseAgyModelsOutput(stdout = "") {
@@ -137,7 +139,7 @@ export function parseAgyModelsOutput(stdout = "") {
     if (!line || /^(?:fetching\b|error:)/i.test(line)) continue;
     const parts = line.split(/\t+|\s{2,}/).map((s) => s.trim()).filter(Boolean);
     const id = parts[0];
-    if (!id || !/^[a-z0-9._-]+$/i.test(id) || seen.has(id)) continue;
+    if (!id || selectedModel(id) !== id || !/^[a-z0-9._-]+$/i.test(id) || seen.has(id)) continue;
     seen.add(id);
     models.push({
       id,
@@ -186,7 +188,7 @@ function loadPiCatalog(codexModels, env) {
   const ultra = withIds("google-ai-ultra", ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"]);
   const codex = withProvider("openai-codex", codexModels);
   const apiModels = withIds("google", ["gemini-3.8-flash", "gemini-4-neon", "gemini-4-hydrogen"]);
-  const builtins = [...codex, ...ultra, ...withIds("openai", ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"]),
+  const builtins = [...codex, ...ultra, ...withIds("openai", [ASTRA, "gpt-6.1-terra", "gpt-6-luna"]),
     ...apiModels, ...withProvider("google-vertex", apiModels)];
   const key = model => JSON.stringify([model.provider, model.id]);
   const models = new Map(builtins.map(model => [key(model), model]));
@@ -195,7 +197,7 @@ function loadPiCatalog(codexModels, env) {
   for (const [provider, spec] of Object.entries(raw?.providers || {})) {
     providers.add(provider);
     for (const m of Array.isArray(spec?.models) ? spec.models : []) {
-      if (!m?.id) continue;
+      if (!m?.id || selectedModel(m.id) !== m.id) continue;
       const model = { id: String(m.id), label: m.name || m.id, provider, defaultThinking: "off", supportedThinking: PI_THINKING };
       models.set(key(model), model);
     }
@@ -217,7 +219,7 @@ export function getRuntimeCatalog(companyConfig = {}, env = process.env, { probe
       usesProvider: false,
       defaultProvider: "openai-codex",
       providers: ["openai-codex"],
-      defaultModel: codexModels[0]?.id || "gpt-6.2-astra",
+      defaultModel: defaultGptModel(codexModels[0].id),
       defaultThinking: "medium",
       models: codexModels,
       supportedThinking: codexThinkingUnion,
@@ -245,7 +247,7 @@ export function getRuntimeCatalog(companyConfig = {}, env = process.env, { probe
       usesProvider: true,
       defaultProvider: "openai-codex",
       providers: piLoaded.providers,
-      defaultModel: "gpt-6.2-sol",
+      defaultModel: ASTRA,
       defaultThinking: "off",
       models: piLoaded.models,
       supportedThinking: PI_THINKING,
@@ -271,7 +273,7 @@ export function getRuntimeCatalog(companyConfig = {}, env = process.env, { probe
       usesProvider: true,
       defaultProvider: "openai-codex",
       providers: ["openai-codex"],
-      defaultModel: "gpt-6.2-sol",
+      defaultModel: ASTRA,
       defaultThinking: "low",
       models: piLoaded.models.filter(m => m.provider === "openai-codex"),
       supportedThinking: PI_THINKING,
@@ -316,9 +318,9 @@ export function getRuntimeCatalog(companyConfig = {}, env = process.env, { probe
     { label: "Antigravity · Orchestrator (Neon)", runtime: "antigravity-cli", provider: "google", model: "gemini-pro-orchestrator-neon", thinking: "off" },
     { label: "Antigravity · Neon XHigh", runtime: "antigravity-cli", provider: "google", model: "gemini-4-neon-xhigh", thinking: "xhigh" },
     { label: "Antigravity · Neon High", runtime: "antigravity-cli", provider: "google", model: "gemini-4-neon-high", thinking: "high" },
-    { label: "Codex · GPT-6.2 Astra (XHigh)", runtime: "codex", provider: "openai-codex", model: "gpt-6.2-astra", thinking: "xhigh" },
-    { label: "Codex · GPT-6.2 Sol (High)", runtime: "codex", provider: "openai-codex", model: "gpt-6.2-sol", thinking: "high" },
-    { label: "Codex · GPT-6 Luna 省流", runtime: "codex", provider: "openai-codex", model: "gpt-6-luna", thinking: "low" },
+    { label: "Codex · GPT-6.3 Astra (XHigh)", runtime: "codex", provider: "openai-codex", model: ASTRA, thinking: "xhigh" },
+    { label: "Codex · GPT-6.3 Astra (High)", runtime: "codex", provider: "openai-codex", model: ASTRA, thinking: "high" },
+    { label: "Codex · GPT-6.3 Astra (Low)", runtime: "codex", provider: "openai-codex", model: ASTRA, thinking: "low" },
     { label: "Pi · Gemini 4 Hydrogen", runtime: "pi", provider: "google-ai-ultra", model: "gemini-4-hydrogen", thinking: "low" },
   ];
 

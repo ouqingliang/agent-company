@@ -1,3 +1,5 @@
+import { ASTRA, defaultGptModel, selectedModel } from "../../src/shared/model-id.mjs";
+
 const DEFAULT_THINKING_LABELS = {
   off: "off (关闭/默认)",
   low: "low (省流)",
@@ -23,9 +25,9 @@ export const FALLBACK_RUNTIME_CATALOG = {
       usesProvider: false,
       defaultProvider: "openai-codex",
       providers: ["openai-codex"],
-      defaultModel: "gpt-6.2-astra",
+      defaultModel: ASTRA,
       defaultThinking: "high",
-      models: [{ id: "gpt-6.2-astra", label: "GPT-6.2-Astra" }],
+      models: [{ id: ASTRA, label: "GPT-6.3-Astra" }],
       supportedThinking: ALL_LEVEL_ORDER,
       defaultPermissionMode: "full",
       permissionModes: [PERM_FULL, { id: "workspace-write", label: "workspace-write · 仅工作区写入沙箱" }, PERM_RO],
@@ -62,10 +64,10 @@ export const FALLBACK_RUNTIME_CATALOG = {
       usesProvider: true,
       defaultProvider: "openai-codex",
       providers: ["openai-codex", "google-ai-ultra", "openai", "google", "google-vertex"],
-      defaultModel: "gpt-6.2-sol",
+      defaultModel: ASTRA,
       defaultThinking: "off",
       models: [
-        ...["openai-codex", "openai"].map(provider => ({ id: "gpt-6.2-sol", provider })),
+        ...["openai-codex", "openai"].map(provider => ({ id: ASTRA, provider })),
         ...["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"].map(id => ({ id, provider: "google-ai-ultra" })),
       ],
       supportedThinking: ALL_LEVEL_ORDER.slice(0, 5),
@@ -103,7 +105,10 @@ function normalizeTrigger(t, idx, serialize = false) {
 
 export function getRuntimeSpec(catalog, runtimeId) {
   const runtimes = catalog?.runtimes || {};
-  return runtimes[runtimeId] || runtimes.codex || Object.values(runtimes)[0] || null;
+  const rt = runtimes[runtimeId] || runtimes.codex || Object.values(runtimes)[0] || null;
+  if (!rt || !["codex", "pi-codex", "pi"].includes(rt.id)) return rt;
+  const defaultModel = defaultGptModel(rt.defaultModel);
+  return defaultModel === rt.defaultModel ? rt : { ...rt, defaultModel };
 }
 
 export function getRuntimeOptions(catalog, currentRuntime) {
@@ -113,10 +118,10 @@ export function getRuntimeOptions(catalog, currentRuntime) {
 
 export function getModelOptions(catalog, runtimeId, currentModel = "", provider) {
   const rt = getRuntimeSpec(catalog, runtimeId);
-  const all = rt?.models || [];
+  const all = (rt?.models || []).filter(m => selectedModel(m.id) === m.id);
   const selectedProvider = provider || rt?.defaultProvider;
   const models = all.filter(m => !rt.usesProvider || !m.provider || m.provider === selectedProvider);
-  const current = String(currentModel || "").trim();
+  const current = selectedModel(String(currentModel || "").trim());
   if (current && !all.some(m => m.id === current)) {
     models.unshift({ id: current, label: `${current} (当前)`, isCustom: true });
   }
@@ -126,7 +131,9 @@ export function getModelOptions(catalog, runtimeId, currentModel = "", provider)
 export function applyProviderChange(formState, provider, catalog) {
   const rt = getRuntimeSpec(catalog, formState.runtime);
   const models = getModelOptions(catalog, formState.runtime, "", provider);
-  const model = models.some(m => m.id === formState.model) ? formState.model
+  const current = selectedModel(formState.model);
+  const model = models.some(m => m.id === current) ? current
+    : ["openai", "openai-codex"].includes(provider) ? rt.defaultModel
     : models.find(m => m.id === rt?.defaultModel)?.id ?? models[0]?.id ?? "";
   return { ...formState, provider, model };
 }
@@ -140,7 +147,7 @@ const getAgyFixedThinking = (runtimeId, modelId) => {
 };
 
 export function applyModelChange(formState, model, catalog) {
-  const nextModel = String(model || "").trim();
+  const nextModel = selectedModel(String(model || "").trim());
   const rt = getRuntimeSpec(catalog, formState.runtime);
   if (!rt) return { ...formState, model: nextModel };
   const fixedAgy = getAgyFixedThinking(rt.id, nextModel);
@@ -202,7 +209,7 @@ export function buildRoleFormState(emp, catalog) {
     maxConcurrency: emp?.maxConcurrency ?? 1,
     runtime: emp?.runtime || rt?.id || "codex",
     provider: emp?.provider || rt?.defaultProvider || "openai-codex",
-    model: emp?.model || rt?.defaultModel || "gpt-6-luna",
+    model: selectedModel(emp?.model) || rt?.defaultModel || ASTRA,
     thinking: thinking || rt?.defaultThinking || "low",
     permissionMode: emp?.guardrails?.permissionMode || rt?.defaultPermissionMode || "full",
     canGitPush: auth.canGitPush,
@@ -261,7 +268,7 @@ export function serializeRoleFormState(baseEmp, formState, catalog) {
     provider: rt?.usesProvider
       ? String(formState.provider || rt.defaultProvider || "").trim() || rt.defaultProvider
       : rt?.defaultProvider || String(formState.provider || baseEmp?.provider || "openai-codex").trim(),
-    model: String(formState.model || rt?.defaultModel || "").trim(),
+    model: selectedModel(String(formState.model || rt?.defaultModel || "").trim()),
     thinking: String(formState.thinking || rt?.defaultThinking || "low").trim(),
     authority,
     agentsMd: String(formState.agentsMd ?? ""),

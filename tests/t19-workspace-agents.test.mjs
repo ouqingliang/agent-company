@@ -114,7 +114,7 @@ test("Wave 2 owner API returns the actual two prompt variants and accepts one ed
   const dir = company(t);
   const app = createCompanyApp({ companyDir: dir, startBackground: false });
   t.after(() => app.close());
-  app.registry.saveRole({ ...spec, runtime: "codex", model: "gpt-6.2-sol", agentsMd: charter });
+  app.registry.saveRole({ ...spec, runtime: "codex", model: "gpt-6.3-astra", agentsMd: charter });
   await new Promise(resolve => app.server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${app.server.address().port}`;
   const detail = await (await fetch(base + "/api/roles/ceo")).json();
@@ -127,7 +127,7 @@ test("Wave 2 owner API returns the actual two prompt variants and accepts one ed
   assert.equal("promptPreview" in nonOwner, false);
   const response = await fetch(base + "/api/roles", { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...spec, id: "new-worker", tier: 3, reportsTo: "ceo", runtime: "codex",
-      provider: "openai-codex", model: "gpt-6.2-astra", thinking: "max", agentsMd: sop }) });
+      provider: "openai-codex", model: "gpt-6.3-astra", thinking: "max", agentsMd: sop }) });
   assert.equal(response.status, 200);
   assert.equal(fs.readFileSync(agents(dir, "new-worker"), "utf8"), sop);
   assert.equal((await response.json()).role.agentsSource, "workspace");

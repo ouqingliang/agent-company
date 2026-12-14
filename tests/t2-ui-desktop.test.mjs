@@ -104,7 +104,7 @@ test("4. role-form-model.js exports and lossless round-trip contracts remain int
       reportsTo: "ceo",
       runtime: "codex",
       provider: "openai-codex",
-      model: "gpt-6.2-astra",
+      model: "gpt-6.3-astra",
       thinking: "xhigh",
       authority: { canGitPush: true, canOperateRemoteGpu: false, canManageOrg: true },
       guardrails: { permissionMode: "workspace-write", forbiddenActions: ["force_push"] },
@@ -184,7 +184,7 @@ test("4. role-form-model.js exports and lossless round-trip contracts remain int
     "high"
   );
   const switchedToAgy = applyRuntimeChange(
-    { runtime: "codex", provider: "openai-codex", model: "gpt-6.2-sol", thinking: "xhigh", permissionMode: "full" },
+    { runtime: "codex", provider: "openai-codex", model: "gpt-6.3-astra", thinking: "xhigh", permissionMode: "full" },
     "antigravity-cli",
     FALLBACK_RUNTIME_CATALOG
   );

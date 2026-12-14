@@ -1,3 +1,4 @@
+import { ASTRA } from "../shared/model-id.mjs";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 import { slimTask } from "../domain/task-view.mjs";
@@ -77,7 +78,7 @@ async function reviewMaterials(requirement, diffRange, refFiles, targetFiles, { 
 
 export async function runUnbiasedReview(orch, {
   callerRole = "owner", requirement = "", cwd: requestedCwd = null, callerCwd = null, diffRange = "", refFiles = [], targetFiles = [],
-  perspectives = [], runtime = "codex", model = "gpt-6.2-astra", thinking = "high", timeoutSec = 0,
+  perspectives = [], runtime = "codex", model = ASTRA, thinking = "high", timeoutSec = 0,
   tier, onRegistered = null,
 } = {}) {
   if (callerRole !== "owner" && callerRole !== "ceo" && Number(orch.registry.get(callerRole)?.tier) !== 2) {

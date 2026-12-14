@@ -1,3 +1,4 @@
+import { ASTRA, selectedModel } from "../../../src/shared/model-id.mjs";
 import { store } from "../store.js";
 import { esc, renderMarkdown } from "../markdown.js";
 import { api } from "../api.js";
@@ -47,7 +48,7 @@ export function closeModal() {
 export function openNewRoleModal({ onCreated }) {
   const catalog = store.runtimeCatalog || FALLBACK_RUNTIME_CATALOG;
   const firstRole = !store.employees.length;
-  const specialistEngine = { runtime: "codex", provider: "openai-codex", model: "gpt-6.2-astra", thinking: "max" };
+  const specialistEngine = { runtime: "codex", provider: "openai-codex", model: ASTRA, thinking: "max" };
   const managerEngine = { runtime: "antigravity-cli", provider: "google", model: "gemini-4-neon-high", thinking: "high" };
   const starterEngine = { runtime: "mock", provider: "mock", model: "mock-1", thinking: "low" };
   let draft = { ...(firstRole ? starterEngine : specialistEngine), permissionMode: "full" };
@@ -169,7 +170,7 @@ export function openNewRoleModal({ onCreated }) {
       reportsTo: $("nrReportsTo").value,
       runtime: nrRuntime.value,
       provider: rt?.usesProvider ? nrProvider.value.trim() || rt.defaultProvider : rt?.defaultProvider || "openai-codex",
-      model: nrModel.value.trim() || rt?.defaultModel || draft.model,
+      model: selectedModel(nrModel.value.trim() || rt?.defaultModel || draft.model),
       thinking: nrThinking.value,
       guardrails: { permissionMode: nrPermissionMode.value || "full" },
       agentsMd: $("nrAgentsMd").value,

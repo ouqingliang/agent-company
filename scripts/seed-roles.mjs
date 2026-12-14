@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { ASTRA } from "../src/shared/model-id.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,8 +55,7 @@ if (registry.list().length > 0 && !values.force) {
 const useMock = Boolean(values.mock);
 const runtime = useMock ? "mock" : "codex";
 const provider = useMock ? "mock" : "openai-codex";
-const leadModel = useMock ? "mock-1" : "gpt-6.2-sol";
-const fastModel = useMock ? "mock-fast" : "gpt-6-luna";
+const leadModel = useMock ? "mock-1" : ASTRA;
 
 const STARTER_ROLES = [
   {
@@ -127,7 +127,7 @@ const STARTER_ROLES = [
     enabled: true,
     runtime,
     provider,
-    model: fastModel,
+    model: useMock ? "mock-fast" : ASTRA,
     thinking: "low",
     authority: { canGitPush: false, canOperateRemoteInfra: false, canManageOrg: false },
     guardrails: { permissionMode: "full", forbiddenActions: [] },

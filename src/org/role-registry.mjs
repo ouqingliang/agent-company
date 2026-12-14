@@ -1,3 +1,4 @@
+import { ASTRA, selectedModel } from "../shared/model-id.mjs";
 import { isPiRuntime, piDefaultModel, piProvider } from "../execution/pi-runtime.mjs";
 import fs from "node:fs";
 import path from "node:path";
@@ -5,6 +6,13 @@ import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import { resolveCompanyWorkDir } from "../config/company-config.mjs";
 import { getAuthorityForRole } from "../domain/types.mjs";
+
+function roleModel({ runtime, provider, model }) {
+  if (model) return selectedModel(model);
+  if (!runtime || runtime === "codex") return ASTRA;
+  if (isPiRuntime(runtime)) return piDefaultModel(piProvider({ runtime, provider: String(provider ?? "").trim() }));
+  return model;
+}
 
 function readConcurrency(value = 1) {
   if (!Number.isInteger(value) || value < 1 || value > 8) throw new Error("maxConcurrency 必须为 1 到 8 的整数");
@@ -89,6 +97,7 @@ export class RoleRegistry extends EventEmitter {
     const domainRefs = readDomainRefs(rawRefs);
     const role = {
       ...raw,
+      model: roleModel(raw),
       directOwnerContact: true,
       defaultDir: resolveCompanyWorkDir(this.companyDir, raw.defaultDir || `workspaces/${raw.id}`),
       guardrails: guard,
@@ -225,12 +234,11 @@ export class RoleRegistry extends EventEmitter {
 
     const runtime = meta.runtime || "codex";
     const specialistCodex = tier >= 3 && runtime === "codex";
-    const defaultProviderByRuntime = {
-      "antigravity-cli": "google",
-      "gemini-cli": "google",
-      mock: "mock",
-    };
-    const defaultProvider = defaultProviderByRuntime[runtime] || piProvider({ runtime });
+    const [defaultProvider, defaultModel] = {
+      "antigravity-cli": ["google", "gemini-4-neon-high"],
+      "gemini-cli": ["google", "gemini-3.1-pro"],
+      mock: ["mock", "mock-1"],
+    }[runtime] || [piProvider({ runtime })];
     const rawTimeout = meta.circuitBreaker?.runTimeoutSec;
     const runTimeoutSec =
       rawTimeout === undefined || rawTimeout === null || rawTimeout === "" ? 0 : Math.max(0, Number(rawTimeout));
@@ -254,8 +262,7 @@ export class RoleRegistry extends EventEmitter {
         meta.provider !== undefined && String(meta.provider).trim() !== ""
           ? String(meta.provider).trim()
           : defaultProvider,
-      model: meta.model || (isPiRuntime(runtime) ? piDefaultModel(piProvider({ runtime, provider: String(meta.provider ?? "").trim() }))
-        : specialistCodex ? "gpt-6.2-astra" : "gpt-6-luna"),
+      model: roleModel(meta) || defaultModel,
       thinking,
       authority: {
         canGitPush: defaultAuth.canGitPush,

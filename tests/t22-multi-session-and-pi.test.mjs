@@ -104,9 +104,9 @@ if (gateMatch) {
     runtimeDefaults: { codexBin, ...(piBin ? { piBin } : {}) },
   });
   for (const spec of [
-    { id: "ceo", name: "CEO", tier: 1, reportsTo: "owner", runtime: "codex", model: "gpt-6.2-sol", maxConcurrency: 3 },
-    { id: "lead", name: "Lead", tier: 2, reportsTo: "ceo", runtime: "codex", model: "gpt-6.2-sol", maxConcurrency: 2 },
-    { id: "reader", name: "Reader", tier: 2, reportsTo: "ceo", runtime: "codex", model: "gpt-6.2-sol", maxConcurrency: 2, guardrails: { permissionMode: "read-only" } },
+    { id: "ceo", name: "CEO", tier: 1, reportsTo: "owner", runtime: "codex", model: "gpt-6.3-astra", maxConcurrency: 3 },
+    { id: "lead", name: "Lead", tier: 2, reportsTo: "ceo", runtime: "codex", model: "gpt-6.3-astra", maxConcurrency: 2 },
+    { id: "reader", name: "Reader", tier: 2, reportsTo: "ceo", runtime: "codex", model: "gpt-6.3-astra", maxConcurrency: 2, guardrails: { permissionMode: "read-only" } },
     ...(piBin ? [{ id: "pi-dev", name: "Pi Dev", tier: 3, reportsTo: "lead", runtime: "pi", provider: "google-ai-ultra", model: "gemini-4-neon", maxConcurrency: 1 }] : []),
   ]) {
     app.registry.saveRole(spec);
@@ -600,7 +600,7 @@ test("4b. workspaces/* skips auto cwd write lock (boundary-safe) & --sync parent
 
   // 4) Two cross-role sync child tasks sharing same repo under same parent:
   //    when first child finishes (while parent still holds cwd: lock, holders.size > 0), second child wakes & completes!
-  app.registry.saveRole({ id: "lead-b", name: "Lead B", tier: 2, reportsTo: "ceo", runtime: "codex", model: "gpt-6.2-sol", maxConcurrency: 2 });
+  app.registry.saveRole({ id: "lead-b", name: "Lead B", tier: 2, reportsTo: "ceo", runtime: "codex", model: "gpt-6.3-astra", maxConcurrency: 2 });
   const parentMulti = app.db.createTask({
     id: "task-parent-multi-sync",
     title: "父任务双同步子任务",
@@ -662,7 +662,7 @@ test("4b. workspaces/* skips auto cwd write lock (boundary-safe) & --sync parent
 
 test("4c. steerRole (no taskId) holding external cwd lock allows 1-level & 2-level nested --sync without deadlock while blocking omitted/wrong callerSessionId & unrelated writers", async (t) => {
   const { app, orch, file, release } = await createMultiSessionFixture(t);
-  app.registry.saveRole({ id: "dev", name: "Dev", tier: 3, reportsTo: "lead", runtime: "codex", model: "gpt-6.2-sol", maxConcurrency: 1 });
+  app.registry.saveRole({ id: "dev", name: "Dev", tier: 3, reportsTo: "lead", runtime: "codex", model: "gpt-6.3-astra", maxConcurrency: 1 });
   const extRepo = file("steer-sync-repo");
   fs.mkdirSync(extRepo, { recursive: true });
 
@@ -1536,7 +1536,7 @@ test("11. P0 Indexer incident e2e: co ask --async ceo from subordinate child top
     tier: 3,
     reportsTo: "ceo",
     runtime: "codex",
-    model: "gpt-6.2-sol",
+    model: "gpt-6.3-astra",
     maxConcurrency: 1,
   });
 
@@ -1767,7 +1767,7 @@ test("13. P1-1/2/3/5 regression: shared-child ambiguity & archived non-penetrati
     tier: 3,
     reportsTo: "ceo",
     runtime: "codex",
-    model: "gpt-6.2-sol",
+    model: "gpt-6.3-astra",
     maxConcurrency: 1,
   });
 
@@ -2042,7 +2042,7 @@ test("14. P0 re-review micro-gaps: truncated deep parent chain non-penetration, 
     tier: 2,
     reportsTo: "ceo",
     runtime: "codex",
-    model: "gpt-6.2-sol",
+    model: "gpt-6.3-astra",
     maxConcurrency: 2,
   });
   app.registry.saveRole({
@@ -2051,7 +2051,7 @@ test("14. P0 re-review micro-gaps: truncated deep parent chain non-penetration, 
     tier: 3,
     reportsTo: "ops-lead",
     runtime: "codex",
-    model: "gpt-6.2-sol",
+    model: "gpt-6.3-astra",
     maxConcurrency: 1,
   });
 

@@ -1,3 +1,4 @@
+import { ASTRA, selectedModel } from "../../shared/model-id.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -239,12 +240,13 @@ export async function runCodexWorker(
   const bin = resolveCodexBinary(codexBin, env || process.env);
   const workDir = assertValidWorkingDir(cwd, { role, runtime: "codex", triggerType });
   const perm = role.guardrails?.permissionMode || "full";
+  const model = selectedModel(role.model) || ASTRA;
   const effort = role.thinking && role.thinking !== "off" ? role.thinking : null;
 
   let args;
   if (sessionId && !stateless) {
     args = ["exec", "resume", "--ignore-user-config", "--json", "--skip-git-repo-check"];
-    if (role.model) args.push("-m", role.model);
+    args.push("-m", model);
     if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
     if (perm === "full") args.push("--dangerously-bypass-approvals-and-sandbox");
     args.push(sessionId, "-");
@@ -255,7 +257,7 @@ export async function runCodexWorker(
     for (const d of extraDirs || []) {
       if (d && fs.existsSync(d)) args.push("--add-dir", d);
     }
-    if (role.model) args.push("-m", role.model);
+    args.push("-m", model);
     if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
     if (perm === "full") args.push("--dangerously-bypass-approvals-and-sandbox");
     else if (perm === "workspace-write") args.push("-s", "workspace-write");
@@ -266,8 +268,8 @@ export async function runCodexWorker(
   onEvent({
     type: "status",
     summary: sessionId
-      ? `续接 Codex 常驻会话 (${role.model || "default"})...`
-      : `开启 Codex 新会话 (${role.model || "default"})...`,
+      ? `续接 Codex 常驻会话 (${model})...`
+      : `开启 Codex 新会话 (${model})...`,
   });
 
   return new Promise((resolve, reject) => {

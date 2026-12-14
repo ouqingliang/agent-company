@@ -7,7 +7,8 @@ import { getRuntimeCatalog } from "../src/execution/runtime-catalog.mjs";
 import { piModel, piProvider } from "../src/execution/pi-runtime.mjs";
 import { readCodexQuota } from "../src/services/codex-quota.mjs";
 import { CompanyDatabase } from "../src/storage/database.mjs";
-import { applyProviderChange, getModelOptions, getRuntimeOptions } from "../ui/js/role-form-model.js";
+import { applyModelChange, applyProviderChange, buildRoleFormState, FALLBACK_RUNTIME_CATALOG,
+  getModelOptions, getRuntimeOptions, serializeRoleFormState } from "../ui/js/role-form-model.js";
 
 test("three primary harnesses, lossless old aliases, and model options scoped to Pi provider", async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-"));
@@ -19,16 +20,55 @@ test("three primary harnesses, lossless old aliases, and model options scoped to
   assert.deepEqual(getRuntimeOptions(catalog).map(r => r.id), ["codex", "antigravity-cli", "pi"]);
   assert.deepEqual(getRuntimeOptions(catalog, "pi-gemini").map(r => r.id), ["codex", "antigravity-cli", "pi", "pi-gemini"]);
   for (const alias of ["pi-gemini", "pi-codex", "gemini-cli", "mock"]) assert.ok(catalog.runtimes[alias]);
-  assert.deepEqual(getModelOptions(catalog, "pi", "gpt-6.2-sol", "google-ai-ultra").map(m => m.id),
+  assert.deepEqual(getModelOptions(catalog, "pi", "gpt-6.3-astra", "google-ai-ultra").map(m => m.id),
     ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"]);
   assert.deepEqual(getModelOptions(catalog, "pi", "", "openai-codex").map(m => m.id), catalog.runtimes.codex.models.map(m => m.id));
-  assert.ok(getModelOptions(catalog, "pi", "", "openai").some(m => m.id === "gpt-6.2-sol"));
+  assert.ok(getModelOptions(catalog, "pi", "", "openai").some(m => m.id === "gpt-6.3-astra"));
   assert.deepEqual(getModelOptions(catalog, "pi", "", "custom").map(m => m.id), ["custom-model"]);
-  assert.equal(applyProviderChange({ runtime: "pi", model: "gpt-6.2-sol" }, "google-ai-ultra", catalog).model, "gemini-4-hydrogen");
+  assert.equal(applyProviderChange({ runtime: "pi", model: "gpt-6.3-astra" }, "google-ai-ultra", catalog).model, "gemini-4-hydrogen");
   assert.equal(piProvider({ runtime: "pi-gemini", provider: "gemini-cli-oauth" }), "google-ai-ultra");
   assert.equal(piModel({ runtime: "pi-gemini", model: "gemini-3.8-flash" }), "gemini-4-hydrogen");
-  assert.equal(piModel({ runtime: "pi-codex" }), "gpt-6.2-sol");
+  assert.equal(piModel({ runtime: "pi-codex" }), "gpt-6.3-astra");
   assert.equal(piModel({ runtime: "pi", provider: "custom", model: "custom-model" }), "custom-model");
+});
+
+test("retired GPT models cannot return through Codex or Pi caches or an edited role", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "model-cache-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const catalog = () => getRuntimeCatalog({}, { CODEX_HOME: dir, PI_CODING_AGENT_DIR: dir });
+  const cache = models => fs.writeFile(path.join(dir, "models_cache.json"), JSON.stringify({ models }));
+  const old = "gpt-6.2-sol", current = "gpt-6.3-astra", newer = "gpt-6.4-astra";
+  await cache([{ slug: old }, { slug: "gpt-6.2-astra" }]);
+  await fs.writeFile(path.join(dir, "models.json"), JSON.stringify({ providers: {
+    openai: { models: [{ id: old }, { id: newer }] }, "openai-codex": { models: [{ id: "gpt-6.2" }] },
+    custom: { models: [{ id: "custom-6.2" }] },
+  } }));
+  for (const cat of [catalog(), FALLBACK_RUNTIME_CATALOG]) {
+    for (const id of ["codex", "pi", "pi-codex"].filter(id => cat.runtimes[id])) {
+      assert.equal(cat.runtimes[id].defaultModel, current);
+      assert.equal(getModelOptions(cat, id, old).filter(m => m.id === current).length, 1);
+    }
+    assert.doesNotMatch(JSON.stringify(cat), /gpt-6\.2\b/i);
+    const role = { runtime: "codex", model: old, thinking: "max" };
+    assert.equal(buildRoleFormState(role, cat).model, current);
+    assert.deepEqual(applyModelChange(role, " GPT-6.2-ASTRA ", cat), { ...role, model: current });
+    assert.equal(serializeRoleFormState({}, role, cat).model, current);
+  }
+  for (const slug of ["gpt-6-luna", "gpt-6.1-terra"]) {
+    await cache([{ slug }, { slug: old }]);
+    const stale = catalog();
+    assert.equal(stale.runtimes.codex.defaultModel, current);
+    assert.ok(getModelOptions(stale, "codex").some(m => m.id === current));
+    assert.equal(buildRoleFormState({ runtime: "codex", model: slug }, stale).model, slug);
+  }
+  assert.equal(buildRoleFormState({}, {}).model, current);
+  await cache([{ slug: newer }, { slug: old }, { slug: current, display_name: "Live Astra" }]);
+  const mixed = catalog();
+  assert.equal(mixed.runtimes.codex.defaultModel, newer);
+  assert.deepEqual(getModelOptions(mixed, "codex", old).map(m => m.label), [newer, "Live Astra"]);
+  assert.deepEqual(getModelOptions(mixed, "pi", "", "custom").map(m => m.id), ["custom-6.2"]);
+  assert.equal(piModel({ runtime: "pi", provider: "openai", model: old }), current);
+  assert.equal(piModel({ runtime: "pi-codex", model: "gpt-6.20-astra" }), "gpt-6.20-astra");
 });
 
 test("Codex returns one latest real quota receipt, and Ultra counts only provable local runs", async t => {

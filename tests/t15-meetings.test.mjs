@@ -101,6 +101,9 @@ test("T15-1. Blind resident and expert rounds share only previous arguments, the
   const done = await json(url + "?wait=1");
   assert.equal(done.meeting.status, "closed");
   assert.equal(done.meeting.summary, "论点-ceo");
+  const { args } = calls().find(c => c.role === expert.roleId);
+  assert.equal(args[args.indexOf("-m") + 1], "gpt-6.3-astra");
+  assert.ok(args.includes('model_reasoning_effort="high"'));
   const rounds = calls().slice(2);
   assert.equal(rounds.length, 3);
   for (const c of rounds) {

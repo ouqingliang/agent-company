@@ -1,7 +1,8 @@
+import { ASTRA } from "../shared/model-id.mjs";
 import { createWorkerBudget, runWorker } from "../execution/adapters/index.mjs";
 import { createAbortError } from "../execution/adapters/process-utils.mjs";
 
-const fallback = Object.freeze({ runtime: "codex", provider: "openai-codex", model: "gpt-6.2-sol", thinking: "xhigh" });
+const fallback = Object.freeze({ runtime: "codex", provider: "openai-codex", model: ASTRA, thinking: "xhigh" });
 
 export function canSwitchQuotaModel(role) {
   return role.id === "ceo" && role.runtime === "antigravity-cli" && /^gemini-4-neon-(low|medium|high|xhigh)$/.test(role.model);
@@ -65,7 +66,7 @@ export async function runRoleWorker(orch, runId, options, injectedFailure, hardS
   };
   if (previous) {
     if (signal?.aborted) throw createAbortError(signal.reason);
-    if (role.id !== "ceo" || previous.target_model !== fallback.model) {
+    if (role.id !== "ceo" || ![fallback.model, "gpt-6.2-sol"].includes(previous.target_model)) {
       throw hold(new Error("任务已有历史限额回执"), "原备用路线已停用");
     }
     // The existing verification/correction turn belongs to the same task and stays on its chosen route.
@@ -103,7 +104,7 @@ export async function runRoleWorker(orch, runId, options, injectedFailure, hardS
   }
   const result = await checkedRun(backup).catch(error => {
     if (signal?.aborted || error.code === "ABORTED") throw error;
-    if (error.providerQuota) throw hold(error, "Sol 限额");
+    if (error.providerQuota) throw hold(error, `${fallback.model} 限额`);
     throw error;
   });
   return { ...result, sessionId:null };

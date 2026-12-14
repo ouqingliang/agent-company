@@ -1,3 +1,4 @@
+import { ASTRA } from "../shared/model-id.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { resolveCompanyWorkDir, toCompanyRelativePath } from "../config/company-config.mjs";
@@ -82,7 +83,7 @@ async function speak(orch, meeting, person, prompt, tempRuntime, summary = false
     delete env.AGENT_COMPANY_WORKER_TOKEN;
     delete env.AGENT_COMPANY_AUTH_TOKEN;
     const runtime = tempRuntime || (orch.registry.get(meeting.host_role)?.runtime === "mock" || companyConfig.defaultRuntime === "mock" ? "mock" : "codex");
-    const role = { id: person.roleId, name: person.name, tier: 3, runtime, model: "gpt-6.2-astra", thinking: "high",
+    const role = { id: person.roleId, name: person.name, tier: 3, runtime, model: ASTRA, thinking: "high",
       guardrails: { permissionMode: "read-only", allowedTools: ["read", "grep", "find", "ls"] } };
     return (await runWorker({ ...opts, role, paths: orch.paths, companyConfig, env, signal: controller.signal,
       systemPrompt: "你是参加本场会议的临时只读专家。请独立核查证据，只在白板发言。" })).text;

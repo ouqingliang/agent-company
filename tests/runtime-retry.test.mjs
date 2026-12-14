@@ -194,7 +194,7 @@ for (const [mode,expectedHttp,error] of [
   ["exit",500,/exited with code 7/],
 ]) {
   test(`Codex terminal receipt through owner chat: ${mode}`, async t => {
-    const app = await sandbox(t,{ceo:"codex-terminal-"+mode},{ceo:{runtime:"codex",model:"gpt-6.2-sol"}});
+    const app = await sandbox(t,{ceo:"codex-terminal-"+mode},{ceo:{runtime:"codex",model:"gpt-6.3-astra"}});
     const out = await app.chat();
     assert.equal(out.http,expectedHttp);
     const [task] = app.db.listTasks();
@@ -261,7 +261,7 @@ for (const runtime of ["pi","gemini-cli"]) {
 }
 
 test("Codex exhausts one budget and records one failure, breaker increment and escalation", async t => {
-  const app = await sandbox(t,{lead:"exhaust"},{lead:{runtime:"codex",model:"gpt-6.2-sol"}});
+  const app = await sandbox(t,{lead:"exhaust"},{lead:{runtime:"codex",model:"gpt-6.3-astra"}});
   const failedUpdates = [];
   app.orchestrator.on("sse",e=>{ if(e.type==="task_updated" && e.data.status==="failed") failedUpdates.push(e.data.id); });
   assert.equal((await app.delegate()).http,500);
@@ -275,12 +275,22 @@ test("Codex exhausts one budget and records one failure, breaker increment and e
 });
 
 test("Codex stale session opens fresh in the same run and uses the same retry slots", async t => {
-  const app = await sandbox(t,{ceo:"stale"},{ceo:{runtime:"codex",model:"gpt-6.2-sol"}});
+  const app = await sandbox(t,{ceo:"stale"},{ceo:{runtime:"codex",provider:"openai-codex",thinking:"high"}});
+  const file = path.join(app.dir,"roles","ceo","role.json");
+  const legacy = JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), model:"gpt-6.2-sol" });
+  fs.writeFileSync(file,legacy);
+  app.registry.loadAll();
   app.db.upsertActiveSession({roleId:"ceo",runtime:"codex",sessionId:"old-thread",contextHash:"old"});
   const out = await app.chat();
   assert.equal(out.http,200);
   const run = checkAttempts(app,out.task.id,2);
   assert.deepEqual(app.attempts(out.task.id).map(r=>r.argv.includes("resume")),[true,false]);
+  assert.equal(run.model,"gpt-6.3-astra");
+  assert.equal(fs.readFileSync(file,"utf8"),legacy);
+  for (const {argv} of app.attempts(out.task.id)) {
+    assert.equal(argv[argv.indexOf("-m")+1],run.model);
+    assert.ok(argv.includes('model_reasoning_effort="high"'));
+  }
   assert.equal(app.db.getActiveSession("ceo").active_session_id,"recreated-thread");
   assert.equal(app.events(run).filter(e=>e.event_type==="worker_retry").length,1);
 });
@@ -320,7 +330,7 @@ test("a report committed during backoff is preserved and prevents the next launc
 
 for (const mode of ["permission","business","unsafe","unsafe-exit","reported","tool-output"]) {
   test(`${mode} does not cause a retry or double delivery`, async t => {
-    const app = await sandbox(t,{ceo:mode},mode==="reported" ? {} : {ceo:{runtime:"codex",model:"gpt-6.2-sol"}});
+    const app = await sandbox(t,{ceo:mode},mode==="reported" ? {} : {ceo:{runtime:"codex",model:"gpt-6.3-astra"}});
     const out = await app.chat();
     const ok = mode==="tool-output";
     assert.equal(out.http,ok?200:500);
@@ -385,13 +395,13 @@ for (const mode of ["live-safe","live-unsafe"]) {
   });
 }
 
-test("Neon quota can switch once but Sol cannot start a second transient budget", async t => {
+test("Neon quota can switch once but Astra cannot start a second transient budget", async t => {
   const app = await sandbox(t,{agy:"mix-quota",codex:"exhaust"});
   assert.equal((await app.chat()).http,500);
   const [task] = app.db.listTasks();
   const run = checkAttempts(app,task.id,5,"failed");
   assert.deepEqual(app.attempts(task.id).map(r=>r.bin),["agy","agy","agy","agy","codex"]);
-  assert.equal(run.model,"gpt-6.2-sol");
+  assert.equal(run.model,"gpt-6.3-astra");
   assert.equal(app.events(run).filter(e=>e.event_type==="worker_retry").length,3);
   assert.equal(app.db.listCeoInbox().filter(i=>i.title.startsWith("[模型限额切换]")).length,1);
 });

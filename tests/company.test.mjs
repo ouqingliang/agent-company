@@ -1556,7 +1556,7 @@ test("26. resolveCodexBinary recovers from stale WindowsApps path via CODEX_HOME
     fs.writeFileSync(cmdShim, "@echo off\r\n", "utf8");
     fs.writeFileSync(
       path.join(codexHome, "config.toml"),
-      `model = "gpt-6.2-astra"\nCODEX_CLI_PATH = '${desktopExe}'\n`,
+      `model = "gpt-6.3-astra"\nCODEX_CLI_PATH = '${desktopExe}'\n`,
       "utf8"
     );
 
@@ -1718,7 +1718,7 @@ if (mode === "aftertool") {
       id: "retry-tester",
       name: "Retry Tester",
       runtime: "codex",
-      model: "gpt-6.2-astra",
+      model: "gpt-6.3-astra",
       thinking: "xhigh",
       guardrails: { permissionMode: "full" },
     };
@@ -1865,7 +1865,7 @@ test("30. Runtime Catalog API, /api/roles validation, & lossless round-trip cont
 
   // 30b. Isolated company contract: GET /api/runtime-catalog + GET /api/state + validation + multi-trigger/xhigh/pi round-trip
   const { app: realApp, base: realBase } = makeTempCompany();
-  realApp.registry.saveRole({ id: "eng-codex", name: "Codex Eng", tier: 2, reportsTo: "ceo", runtime: "codex", model: "gpt-6.2-sol", thinking: "high", agentsMd: "Build." });
+  realApp.registry.saveRole({ id: "eng-codex", name: "Codex Eng", tier: 2, reportsTo: "ceo", runtime: "codex", model: "gpt-6.3-astra", thinking: "high", agentsMd: "Build." });
   realApp.registry.saveRole({ id: "eng-agy", name: "AGY Eng", tier: 2, reportsTo: "ceo", runtime: "antigravity-cli", model: "gemini-4-neon-high", thinking: "high", agentsMd: "Design." });
   realApp.registry.saveRole({ id: "eng-pi", name: "Pi Eng", tier: 3, reportsTo: "eng-codex", runtime: "pi", provider: "google-ai-ultra", model: "gemini-4-hydrogen", thinking: "low", agentsMd: "Research." });
   await realApp.checksReady;
@@ -2422,7 +2422,7 @@ test("38. Slimmed Role Editor removes redundant blocks and preserves all roles l
 
   const { app: realApp, base: realBase } = makeTempCompany();
   for (const spec of [
-    { id: "lead-a", name: "Lead A", tier: 2, reportsTo: "ceo", runtime: "codex", model: "gpt-6.2-sol", thinking: "medium" },
+    { id: "lead-a", name: "Lead A", tier: 2, reportsTo: "ceo", runtime: "codex", model: "gpt-6.3-astra", thinking: "medium" },
     { id: "lead-b", name: "Lead B", tier: 2, reportsTo: "ceo", runtime: "antigravity-cli", model: "gemini-4-neon-high", thinking: "high" },
     { id: "spec-c", name: "Spec C", tier: 3, reportsTo: "lead-a", runtime: "pi", provider: "google-ai-ultra", model: "gemini-4-hydrogen", thinking: "low" },
   ]) {
@@ -2943,7 +2943,7 @@ process.exit(0);
       id: "stale-tester",
       name: "Stale Tester",
       runtime: "codex",
-      model: "gpt-6.2-astra",
+      model: "gpt-6.3-astra",
       thinking: "high",
       guardrails: { permissionMode: "full" },
     };

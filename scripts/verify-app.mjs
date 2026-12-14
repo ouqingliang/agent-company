@@ -39,7 +39,7 @@ app.registry.saveRole({
   tier: 3,
   reportsTo: "sample-engineer",
   runtime: "codex",
-  model: "gpt-6.2-sol",
+  model: "gpt-6.3-astra",
   thinking: "medium",
   agentsMd: "Verify role configuration round trips.",
 });
@@ -71,6 +71,7 @@ try {
     "/js/main.js",
     "/js/markdown.js",
     "/src/shared/markdown-links.mjs",
+    "/src/shared/model-id.mjs",
     "/js/desktop-ux.js",
     "/js/role-form-model.js",
     "/js/views/role-editor.js",

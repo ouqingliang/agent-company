@@ -67,15 +67,31 @@ async function waitUntil(check, label) {
   }
 }
 
+test("Astra defaults do not inject GPT into legacy roles without a model", async t => {
+  const { app } = await fixture(t);
+  for (const runtime of ["gemini-cli", "antigravity-cli", "mock"]) {
+    const file = path.join(app.registry.rolesDir, runtime, "role.json");
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, JSON.stringify({ id: runtime, runtime }));
+    const role = app.registry.loadRoleFromDir(path.dirname(file));
+    assert.equal(role.model, undefined);
+    assert.doesNotMatch(app.registry.saveRole(role).model, /^gpt-/i);
+  }
+});
+
 test("T10-1. T3 Codex defaults, explicit overrides and new-role form", async (t) => {
   const { app } = await fixture(t);
   for (const [spec, expected] of [
-    [{ id: "specialist", tier: 3 }, ["codex", "gpt-6.2-astra", "max"]],
-    [{ id: "implicit", thinking: " " }, ["codex", "gpt-6.2-astra", "max"]],
+    [{ id: "specialist", tier: 3 }, ["codex", "gpt-6.3-astra", "max"]],
+    [{ id: "empty-runtime", runtime: "" }, ["codex", "gpt-6.3-astra", "max"]],
+    [{ id: "implicit", thinking: " " }, ["codex", "gpt-6.3-astra", "max"]],
+    [{ id: "old", model: "gpt-6.2-astra", thinking: "ultra" }, ["codex", "gpt-6.3-astra", "ultra"]],
+    [{ id: "newer", model: "gpt-6.4-astra" }, ["codex", "gpt-6.4-astra", "max"]],
     [{ id: "custom", model: "custom-model", thinking: "high" }, ["codex", "custom-model", "high"]],
-    [{ id: "manager", tier: 2 }, ["codex", "gpt-6-luna", "low"]],
-    [{ id: "ceo", tier: 3 }, ["codex", "gpt-6-luna", "low"]],
-    [{ id: "other", runtime: "pi" }, ["pi", "gpt-6.2-sol", "low"]],
+    [{ id: "manager", tier: 2 }, ["codex", "gpt-6.3-astra", "low"]],
+    [{ id: "ceo", tier: 3 }, ["codex", "gpt-6.3-astra", "low"]],
+    [{ id: "explicit", model: "gpt-6-luna" }, ["codex", "gpt-6-luna", "max"]],
+    [{ id: "other", runtime: "pi" }, ["pi", "gpt-6.3-astra", "low"]],
   ]) {
     app.registry.saveRole(spec);
     const { runtime, model, thinking } = app.registry.get(spec.id);
@@ -98,7 +114,7 @@ test("T10-1. T3 Codex defaults, explicit overrides and new-role form", async (t)
     const html = elements.get("modalContent").innerHTML;
     assert.match(html, /value="3" selected>Tier 3/);
     assert.match(html, /value="codex" selected/);
-    for (const [id, value] of Object.entries({ nrProvider: "openai-codex", nrModel: "gpt-6.2-astra", nrThinking: "max", nrPermissionMode: "full" })) {
+    for (const [id, value] of Object.entries({ nrProvider: "openai-codex", nrModel: "gpt-6.3-astra", nrThinking: "max", nrPermissionMode: "full" })) {
       assert.equal(elements.get(id).value, value);
     }
     const change = (id, value, event = "onchange") => {
@@ -304,7 +320,7 @@ test("T10-3. CLI/API run independent stateless read-only viewpoints, aggregate f
   assert.match(fallback, /\+工作区修改/);
   assert.doesNotMatch(fallback, /应在截断之外/);
   assert.ok(Buffer.byteLength(fallback.split("最多 24 KiB）\n")[1]) <= 24 * 1024);
-  const timed = await post(endpoint, { ...opts, perspectives: "时限", timeoutSec: 1 });
+  const timed = await post(endpoint, { ...opts, model: "gpt-6.2-sol", perspectives: "时限", timeoutSec: 1 });
   assert.equal(timed.data.verdict, "REJECT");
   assert.match(timed.data.reviews[0].text, /超时/);
   const mock = await post(endpoint, { ...opts, runtime: "mock", requirement: "[VERIFY_RETRY] __SIMULATE_VERIFY_FIX_FILE:forbidden__" });
@@ -341,7 +357,7 @@ test("T10-3. CLI/API run independent stateless read-only viewpoints, aggregate f
     assert.ok(r.args.includes("--ephemeral"));
     assert.ok(!r.args.includes("resume"));
     assert.equal(r.args[r.args.indexOf("-s") + 1], "read-only");
-    assert.equal(r.args[r.args.indexOf("-m") + 1], "gpt-6.2-astra");
+    assert.equal(r.args[r.args.indexOf("-m") + 1], "gpt-6.3-astra");
     assert.ok(r.args.includes('model_reasoning_effort="high"'));
     assert.ok(!r.prompt.includes(privateChat));
     assert.equal(r.controlToken, false);
@@ -1196,10 +1212,12 @@ test("T10-18. Core, CLI and browser imports stay in bounds; both static module U
       if (!spec.startsWith(".")) { assert.ok(!browser.has(file), `${file} imports ${spec}`); continue; }
       const target = path.relative(root, path.resolve(path.dirname(file), spec)).split(path.sep).join("/");
       if (browser.has(file)) {
-        assert.ok((target.startsWith("ui/") || target === "src/shared/markdown-links.mjs") && fs.existsSync(path.join(root, target)), `${file} imports ${target}`);
+        assert.ok((target.startsWith("ui/") || ["src/shared/markdown-links.mjs", "src/shared/model-id.mjs"].includes(target)) && fs.existsSync(path.join(root, target)), `${file} imports ${target}`);
       } else assert.ok(!target.startsWith("ui/") && (file === cliFile || !target.startsWith("src/api/")), `${file} imports ${target}`);
     }
   }
+  const modelModule = await fetch(base + "/src/shared/model-id.mjs");
+  assert.deepEqual(Buffer.from(await modelModule.arrayBuffer()), fs.readFileSync(path.join(root, "src/shared/model-id.mjs")));
   const markdown = await fetch(base + "/js/markdown.js");
   const spec = [...(await markdown.text()).matchAll(/from "([^"]+)"/g)].find(m => m[1].endsWith("/markdown-links.mjs"))[1];
   assert.equal(new URL(spec, markdown.url).pathname, "/src/shared/markdown-links.mjs");
