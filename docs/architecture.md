@@ -45,6 +45,32 @@ For a CLI extension, write `tools/co-<command>.mjs` under the company directory.
 
 The organization view reads role metrics using the configured company name. Set `orgMetrics.exactSince` to an ISO timestamp when older runtime logs should be excluded, and optionally set `exactSinceLocal` as its display label.
 
+## Plugins
+
+**系统 → 插件** loads `GET /api/services?plugins=1` on demand. The original `/api/services` lists only company entries. Both accept `refresh=1`. The plugin view appends built-ins from `src/services/plugins.mjs` after merging company files. A company ID takes precedence, and an existing `pi_auth` provider keeps its own ID, status and login controls. No migration or installer runs.
+
+Add a card to `services.json` in the company directory. This example shows the last result of an existing scheduler check.
+
+```json
+{
+  "schemaVersion": 1,
+  "services": [
+    { "id": "backup", "name": "Backup", "purpose": "Latest scheduled backup check",
+      "probe": { "type": "precheck_plugin", "checkName": "backup" } }
+  ]
+}
+```
+
+The existing `checks/` and `tools/` contracts still apply. `services.local.json` can override labels and read-only settings or restrict control. It cannot grant commands or change trusted scripts. New built-ins supply an ID, name and a fixed check that returns a status, a short label (`ttlText`) and an optional `hint`. Keep raw CLI output out of the API. Only an authenticated console owner can invoke actions through `POST /api/services/<id>/action`.
+
+| Built-in | What the card checks |
+| --- | --- |
+| `lark` | `lark-cli auth status --json` distinguishes user and bot identity. **连通体检** adds `--verify` for a network check. |
+| `codex` | `codex login status` checks login independently of cached quota receipts. A receipt can predate the current login. |
+| `pi-google-ai-ultra`, `pi-openai-codex` | Pi checks each provider with `--no-refresh`. Linux console login uses the existing owner-only OAuth session. |
+| `antigravity-cli` | `agy login --status` checks the primary Google runtime. |
+| `gemini-cli` | The separate Gemini adapter checks CLI version and local configuration metadata. Only the interactive CLI can confirm login. |
+
 ## Network and client trust
 
 Protect remote traffic with TLS and an access token. The control plane supports Bearer authentication and an HTTP-only browser session. Workers use a per-run token for control-plane calls. HTTP file routes enforce allowed roots and screen credential paths. Operating-system permissions govern subprocesses and extensions.

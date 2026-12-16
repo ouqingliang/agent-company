@@ -5,7 +5,7 @@ import { store } from "../store.js";
 import { closeModal, openModal, renderDiagnostics } from "./modals.js";
 import { renderPublicServices } from "./services-view.js";
 
-const tabs = { services: "公共服务", engines: "额度与引擎", run: "定时与运行" };
+const tabs = { services: "插件", engines: "额度与引擎", run: "定时与运行" };
 const pct = value => Number.isFinite(value) ? `${value}%` : "—";
 const time = value => value ? new Date(value).toLocaleString() : "—";
 const quotaClock = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });

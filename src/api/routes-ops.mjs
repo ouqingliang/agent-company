@@ -60,6 +60,13 @@ const agyQuotaCaches = new WeakMap();
 const codexQuotaCaches = new WeakMap();
 const runAgy = promisify(execFile);
 
+function codexReceipt(configStore, force) {
+  if (!codexQuotaCaches.has(configStore)) {
+    codexQuotaCaches.set(configStore, createCodexQuotaCache(configStore.loadLocalEnv()));
+  }
+  return codexQuotaCaches.get(configStore)(force);
+}
+
 export function createAgyQuotaCache({ run = runAgy, now = Date.now, bin = () => resolveAntigravityBinary(process.env) } = {}) {
   let snapshot = { quota: null, updatedAt: null, lastError: null }, checkedAt = -Infinity, pending;
   return async (force = false) => {
@@ -211,15 +218,21 @@ export async function handleOpsRoutes({
   const serviceRoute = /^\/api\/services\/([a-z0-9_-]+)\/(action|qr)$/.exec(pathname);
   const serviceList = req.method === "GET" && pathname === "/api/services";
   if (serviceList || (serviceRoute && req.method === (serviceRoute[2] === "qr" ? "GET" : "POST"))) {
+    res.setHeader("Cache-Control", "no-store");
     const ctx = { paths, db, registry, companyConfig: configStore.loadConfig(), env: configStore.loadLocalEnv() };
-    const masterToken = String(process.env.AGENT_COMPANY_AUTH_TOKEN || configStore.loadLocalEnv().AGENT_COMPANY_AUTH_TOKEN || "").trim();
+    const masterToken = String(process.env.AGENT_COMPANY_AUTH_TOKEN || ctx.env.AGENT_COMPANY_AUTH_TOKEN || "").trim();
     if (serviceList) {
+      ctx.plugins = url.searchParams.get("plugins") === "1";
+      if (ctx.plugins && req._authRole) {
+        sendJson(res, 403, { error: "仅控制台可查看插件" });
+        return true;
+      }
+      ctx.codexQuota = force => codexReceipt(configStore, force);
       ctx.authToken = masterToken;
       ctx.allowScriptProbe = !req._authRole && Boolean(masterToken && isRequestAuthenticated(req, masterToken));
       sendJson(res, 200, { services: await listServices(ctx, url.searchParams.get("refresh") === "1") });
     } else {
       const [, id, endpoint] = serviceRoute;
-      res.setHeader("Cache-Control", "no-store");
       let result;
       if (req._authRole) {
         result = { status: 403, error: "仅控制台会话可操作服务或查看登录二维码" };
@@ -256,12 +269,9 @@ export async function handleOpsRoutes({
     if (!agyQuotaCaches.has(configStore)) agyQuotaCaches.set(configStore, createAgyQuotaCache({
       bin: () => resolveAntigravityBinary(process.env, configStore.loadConfig().runtimeDefaults?.antigravityBin),
     }));
-    if (!codexQuotaCaches.has(configStore)) {
-      codexQuotaCaches.set(configStore, createCodexQuotaCache({ ...process.env, ...configStore.loadLocalEnv() }));
-    }
     const force = url.searchParams.get("refresh") === "1";
     const [quotaStatus, codexQuota] = await Promise.all([
-      agyQuotaCaches.get(configStore)(force), codexQuotaCaches.get(configStore)(force),
+      agyQuotaCaches.get(configStore)(force), codexReceipt(configStore, force),
     ]);
     sendJson(res, 200, { ...quotaStatus, cache: db.getAgyCacheStats(), codexQuota, piUltraUsage: db.getPiUltraUsage() });
     return true;

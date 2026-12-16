@@ -37,6 +37,12 @@ node bin/co.mjs delegate sample-engineer "整理一份项目上手清单" --sync
 
 默认把示例公司放在源码目录旁的 `agent-hq`。要使用自定义目录，先设置 `AGENT_HQ_DIR`，再执行初始化和启动。已有岗位时初始化会保留配置。接入真实模型后，可在岗位设置中选择已完成认证的 Runtime 和模型。
 
+## 插件
+
+打开「系统 → 插件」，即可查看飞书、Codex、Pi（Google AI Ultra 和 OpenAI Codex）、Antigravity CLI（`agy`）和 Gemini CLI（`gemini`）。按卡片提示在运行服务的机器上安装或登录，再点「刷新状态」。缺少这些工具也能使用 Mock。
+
+飞书默认只检查本机状态。登录时把 `--scope` 后的「权限名」换成实际需要的权限。点「连通体检」才会联网验证。Codex 显示最近的额度回执。Gemini 需要在终端运行 `gemini`，输入 `/auth` 确认登录。开启控制台鉴权后，所有者可在 Linux 服务上发起 Pi OAuth 登录。已有卡片保留原操作，扩展方式见[插件配置](docs/architecture.md#plugins)。
+
 ## 三端安装与构建
 
 | 客户端 | 如何安装与连接 | 如何从源码构建 |

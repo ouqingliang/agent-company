@@ -117,11 +117,11 @@ function findCodexOnPath(env, platform) {
 export function resolveCodexBinary(
   codexBin = null,
   env = process.env,
-  { platform = process.platform, windowsAppsDir = null, allowAppxLookup = true } = {}
+  { platform = process.platform, windowsAppsDir = null, allowAppxLookup = true, readConfig = true } = {}
 ) {
   if (codexBin && fs.existsSync(codexBin)) return codexBin;
 
-  const fromConfig = findCodexInConfigToml(env);
+  const fromConfig = readConfig && findCodexInConfigToml(env);
   if (fromConfig) return fromConfig;
 
   if (platform === "win32") {

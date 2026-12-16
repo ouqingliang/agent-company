@@ -10,6 +10,7 @@ import { hasSensitiveCredentialSegment, resolveAllowedWorkspaceFile } from "../c
 import { localFileLinkPath } from "../shared/markdown-links.mjs";
 
 import { checkPiProviderAuth } from "../execution/adapters/pi-adapter.mjs";
+import { addPlugins } from "./plugins.mjs";
 import { getPiLoginState, PI_LOGIN_PROVIDERS, runPiLogin } from "./pi-login.mjs";
 
 const run = promisify(execFile);
@@ -61,7 +62,7 @@ function readJson(raw, ctx, options) {
   catch { return { ...file, ...fail(422) }; }
 }
 
-export function loadServiceRegistry(ctx) {
+export function loadServiceRegistry(ctx, plugins = false) {
   const opts = { cwd: ctx.paths.companyDir };
   const baselineFile = readJson("services.json", ctx, opts);
   const base = baselineFile.realTarget === path.join(fs.realpathSync(opts.cwd), "services.json") ? baselineFile.data : null;
@@ -95,12 +96,14 @@ export function loadServiceRegistry(ctx) {
       _trustedManagedScript: item?.managedAction?.script, _trustedManagedArgs: item?.managedAction?.args,
     });
   }
+  if (plugins) addPlugins(entries);
   return entries;
 }
 
 function control(service) {
   if (service._lockedReadonly === true || service.selfProtected === true || service.category === "cluster" ||
       [service.id, service.systemdUnit, service.probe?.unit, service.qrLogin?.systemdUnit].some(unit => PROTECTED.has(unit))) return "red_readonly";
+  if (typeof service.verify === "function") return "green_probe";
   if (service.controlLevel === "green_controllable" && UNIT.test(text(service.systemdUnit))) return service.controlLevel;
   if (service.controlLevel === "green_qr_login" && service.qrLogin) return service.controlLevel;
   if (service.controlLevel === "green_managed_session" && service.managedAction?.action === "renew_session" &&
@@ -229,6 +232,7 @@ function credentials(probe, ctx, now, indexName) {
 }
 
 async function probeService(service, ctx, now, refresh, cache) {
+  if (typeof service.check === "function") return service.check(ctx, refresh);
   const p = service.probe ?? {};
   switch (p.type) {
     case "systemd_user": {
@@ -266,7 +270,7 @@ async function probeService(service, ctx, now, refresh, cache) {
         };
         if (file.status !== 403 && (refresh || file.status === 404 || (file.stat && now >= staleAt(file)))) {
           const result = await runScriptAction(service, "probe_now", ctx);
-          if (result.ok) runtime(ctx).readCache = null;
+          if (result.ok) runtime(ctx).readCache = runtime(ctx).readPlugins = null;
           file = readJson(p.path, ctx);
           if (!result.ok && !file.ok) return state("red", "探活未完成");
           if (!result.ok && result.status !== 409) {
@@ -281,7 +285,8 @@ async function probeService(service, ctx, now, refresh, cache) {
     }
     case "pi_auth": {
       if (control(service) !== "green_pi_login") return state("red", "探针配置无效");
-      const { status } = await checkPiProviderAuth(ctx.companyConfig.runtimeDefaults?.piBin, p.provider, { ...process.env, ...ctx.env });
+      const { status, missing } = await checkPiProviderAuth(ctx.companyConfig?.runtimeDefaults?.piBin, p.provider, { ...process.env, ...ctx.env });
+      if (ctx.plugins && missing) return { ...state("red", "探测失败"), hint: "未找到 Pi CLI，请运行 npm install -g @earendil-works/pi-coding-agent" };
       return status === "ready" ? state("green", "已登录") : state("red", status === "unavailable" ? "探测失败" : "未登录");
     }
     case "cred_meta": return credentials(p, ctx, now, service._indexName);
@@ -311,20 +316,22 @@ function serviceActionBusy(rt, id) {
 
 function invalidateLists(ctx) {
   const rt = runtime(ctx);
-  rt.cache = rt.readCache = null;
+  rt.cache = rt.readCache = rt.plugins = rt.readPlugins = null;
 }
 
 export async function listServices(ctx, refresh = false) {
   const rt = runtime(ctx), now = (ctx.now || Date.now)();
-  const key = ctx.allowScriptProbe === false ? "readCache" : "cache";
+  const key = ctx.plugins ? (ctx.allowScriptProbe === false ? "readPlugins" : "plugins") :
+    (ctx.allowScriptProbe === false ? "readCache" : "cache");
   if (rt[key]?.pending || (!refresh && rt[key] && now < rt[key].until)) return rt[key].result;
   const cache = rt[key] = { pending: true, until: Infinity };
-  cache.result = Promise.all([...loadServiceRegistry(ctx).values()].map(async service => {
+  cache.result = Promise.all([...loadServiceRegistry(ctx, ctx.plugins).values()].map(async service => {
     const controlLevel = control(service);
     const result = await probeService(service, ctx, now, refresh, cache).catch(() => state("red", "探测失败"));
     return { id: service.id, name: text(service.name) || service.id, ownerRole: text(service.ownerRole),
       category: text(service.category), purpose: text(service.purpose), controlLevel, ...result,
-      statusLabel: controlLevel === "green_pi_login" ? result.ttlText : { green: "正常", yellow: "待处理", red: "异常" }[result.status],
+      statusLabel: typeof service.check === "function" || controlLevel === "green_pi_login" ? result.ttlText : { green: "正常", yellow: "待处理", red: "异常" }[result.status],
+      ...(controlLevel === "green_probe" && { canVerify: ctx.allowScriptProbe !== false }),
       ...(controlLevel === "green_pi_login" && { provider: service.probe.provider }),
       ...(controlLevel === "green_qr_login" && qrPresentation(service.qrLogin)),
       ...(controlLevel === "green_managed_session" && { actionLabel: displayText(service.managedAction.label) || "静默续期" }),
@@ -343,7 +350,7 @@ const QR_TIMEOUT = 30_000;
 const stamp = file => file.ok ? `${file.stat.ino}:${file.stat.mtimeMs}` : null;
 
 export function checkServiceAccess(id, endpoint, ctx) {
-  const service = loadServiceRegistry(ctx).get(id);
+  const service = loadServiceRegistry(ctx, true).get(id);
   if (!service) return fail(404, "服务不存在");
   const level = control(service);
   if (endpoint === "qr") {
@@ -618,6 +625,11 @@ export async function runServiceAction(id, action, ctx, body) {
   const access = checkServiceAccess(id, "action", ctx);
   if (!access.ok) return access;
   const { service, level } = access;
+  if (level === "green_probe") {
+    if (action !== "verify_connection") return fail(403, "仅支持连通体检");
+    const result = await service.verify(ctx);
+    return { ok: true, status: 200, data: { ...result, probedAt: new Date().toISOString() } };
+  }
   if (action === "probe_now" || action === "renew_session" || action === "password_login") {
     if (action === "renew_session" && level !== "green_managed_session") return fail(403, "该服务未授权续期");
     const result = await runScriptAction(service, action, ctx, body);
@@ -662,7 +674,7 @@ export async function runServiceAction(id, action, ctx, body) {
 }
 
 export function getServiceQrState(id, ctx, nonce) {
-  const service = loadServiceRegistry(ctx).get(id);
+  const service = loadServiceRegistry(ctx, true).get(id);
   if (!service) return fail(404, "服务不存在");
   const level = control(service);
   if (level === "green_pi_login") return getPiLoginState(ctx, service.probe.provider, nonce);

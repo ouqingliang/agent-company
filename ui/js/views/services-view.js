@@ -7,7 +7,7 @@ const CHECKED = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numer
 const post = (url, action, signal) => api(url + "/action", { method: "POST", body: JSON.stringify({ action }), signal });
 
 const SITE_STATUS = { green: "在线", yellow: "待处理", red: "离线" };
-const CATEGORY = { shared_auth: "共享鉴权", cluster: "集群", platform: "平台", local_tool: "本地工具", network: "网络" };
+const CATEGORY = { runtime: "AI 引擎", shared_auth: "共享鉴权", cluster: "集群", platform: "平台", local_tool: "本地工具", network: "网络" };
 
 export function renderServiceCard(item) {
   const button = (action, label, primary = false) =>
@@ -21,7 +21,8 @@ export function renderServiceCard(item) {
   switch (item.controlLevel) {
     case "green_controllable": actions = Object.entries(CONTROLS).map(([k, v]) => button(k, v)).join(""); break;
     case "green_qr_login": actions = button("start_qr_login", item.actionLabel || "扫码登录", true); break;
-    case "green_pi_login": actions = button("start_pi_login", "账号登录", true); break;
+    case "green_pi_login": if (item.canLogin !== false) actions = button("start_pi_login", "账号登录", true); break;
+    case "green_probe": if (item.canVerify) actions = button("verify_connection", "连通体检"); break;
     case "green_managed_session": actions = button("renew_session", item.actionLabel || "静默续期", true); break;
   }
   if (item.passwordLogin && item.controlLevel !== "red_readonly") actions += button("password_login", item.passwordLogin.label);
@@ -30,17 +31,18 @@ export function renderServiceCard(item) {
     <div class="service-head"><h4>${esc(item.name)}</h4><span class="service-status" data-status="${esc(item.status)}">${esc(item.statusLabel)}</span></div>
     <p class="service-meta">${esc([category, item.ownerRole && "负责人 " + item.ownerRole].filter(Boolean).join("　·　"))}</p>
     ${item.purpose ? `<p class="service-purpose">${esc(item.purpose)}</p>` : ""}
+    ${item.hint ? `<p class="service-purpose">${esc(item.hint)}</p>` : ""}
     ${sites ? `<ul class="service-sites" aria-label="站点状态">${sites}</ul>` : ""}
-    <div class="service-facts">${item.controlLevel !== "green_pi_login" ? `<strong class="service-ttl">${esc(item.ttlText)}</strong>` : ""}
+    <div class="service-facts">${item.statusLabel !== item.ttlText ? `<strong class="service-ttl">${esc(item.ttlText)}</strong>` : ""}
       <small>${Number.isFinite(probed) ? "最近探活" : "列表刷新"}　${Number.isFinite(date) ? CHECKED.format(date) : "—"}</small></div>
-    <div class="service-actions">${actions || "<span>外部只读</span>"}</div>
+    ${actions || !item.hint ? `<div class="service-actions">${actions || "<span>外部只读</span>"}</div>` : ""}
   </article>`;
 }
 
 export function renderPublicServices(root, signal, force = false) {
   root.innerHTML = `<section class="services-panel">
     <header class="services-toolbar">
-      <p id="servicesSummary" role="status">正在检查服务…</p>
+      <p id="servicesSummary" role="status">正在检查插件…</p>
       <button class="sm" id="servicesRefresh">↻ 刷新状态</button>
     </header>
     <div class="services-grid"></div>
@@ -61,15 +63,20 @@ export function renderPublicServices(root, signal, force = false) {
     refresh.disabled = true;
     grid.inert = true;
     try {
-      const { services } = await api("/api/services" + (force ? "?refresh=1" : ""), { signal });
+      const { services } = await api("/api/services?plugins=1" + (force ? "&refresh=1" : ""), { signal });
       if (signal.aborted) return;
       entries = new Map(services.map(item => [item.id, item]));
-      const healthy = services.filter(item => item.status === "green").length;
-      summary.textContent = services.length ? `${services.length} 项 · ${healthy} 正常 · ${services.length - healthy} 待查看` : "尚未配置公共服务";
-      grid.innerHTML = services.map(renderServiceCard).join("");
+      paint();
     } catch (error) {
       if (!signal.aborted) summary.textContent = error.message;
     } finally { refresh.disabled = false; grid.inert = false; }
+  }
+
+  function paint() {
+    const services = [...entries.values()];
+    const healthy = services.filter(item => item.status === "green").length;
+    summary.textContent = `${services.length} 项 · ${healthy} 正常 · ${services.length - healthy} 待查看`;
+    grid.innerHTML = services.map(renderServiceCard).join("");
   }
 
   refresh.onclick = () => load(true);
@@ -87,7 +94,7 @@ export function renderPublicServices(root, signal, force = false) {
       clearInterval(clock);
       return openPiLogin(root, item, signal);
     }
-    const managed = action === "probe_now" || action === "renew_session";
+    const managed = action === "probe_now" || action === "renew_session" || action === "verify_connection";
     const verb = managed ? button.textContent : CONTROLS[action];
     if (!verb) return;
     acting = true;
@@ -97,8 +104,17 @@ export function renderPublicServices(root, signal, force = false) {
       if (signal.aborted) return;
       for (const control of root.querySelectorAll("button")) control.disabled = true;
       button.textContent = action === "probe_now" ? "探活中…" : action === "renew_session" ? "续期中…" : "执行中…";
+      const url = "/api/services/" + encodeURIComponent(item.id);
+      if (action === "verify_connection") {
+        const result = await post(url, action, signal);
+        if (!signal.aborted) {
+          entries.set(item.id, { ...item, hint: "", ...result, statusLabel: result.ttlText });
+          paint();
+        }
+        return;
+      }
       try {
-        await post("/api/services/" + encodeURIComponent(item.id), action, signal);
+        await post(url, action, signal);
         if (!signal.aborted) showToast(`${item.name} · ${verb}完成`, "success");
       } finally {
         if (!signal.aborted) await load();
@@ -200,7 +216,7 @@ async function openQr(root, item, tabSignal) {
   const url = "/api/services/" + encodeURIComponent(item.id);
   let timer, approval, submittedNonce;
   root.innerHTML = `<section class="service-qr">
-    <header class="services-toolbar"><h3>${esc(item.qrTitle || "统一门户扫码登录")}</h3><button class="sm" id="qrBack">返回服务</button></header>
+    <header class="services-toolbar"><h3>${esc(item.qrTitle || "统一门户扫码登录")}</h3><button class="sm" id="qrBack">返回插件</button></header>
     <p>${esc(item.name)}</p><p id="qrStatus" role="status">正在启动登录脚本…</p>
     <ul id="qrResults" hidden></ul>
     <img id="loginQrImage" alt="登录二维码" hidden>
@@ -315,8 +331,8 @@ async function openPiLogin(root, item, tabSignal) {
   window.addEventListener("pagehide", () => controller.abort(), { once: true, signal });
   signal.addEventListener("abort", () => { clearTimeout(timer); cancel(); }, { once: true });
   root.innerHTML = `<section class="service-qr">
-    <header class="services-toolbar"><h3>Pi 账号登录</h3><button class="sm" id="piLoginBack">返回服务</button></header>
-    <p>${esc(item.name)} · ${esc(item.purpose)}</p>
+    <header class="services-toolbar"><h3>Pi 账号登录</h3><button class="sm" id="piLoginBack">返回插件</button></header>
+    <p>${esc([item.name, item.purpose].filter(Boolean).join(" · "))}</p>
     <p id="piLoginStatus" role="status">正在启动官方登录…</p>
     <p><a id="piAuthorizationUrl" target="_blank" rel="noopener noreferrer" hidden>打开官方授权页面</a></p>
     <p id="piDeviceCode" hidden></p>

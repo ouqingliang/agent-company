@@ -37,6 +37,12 @@ node bin/co.mjs delegate sample-engineer "Summarize the onboarding checklist" --
 
 The starter company lives in a sibling `agent-hq` directory. To use a different directory, set `AGENT_HQ_DIR` before running both initialization and startup. When returning to an existing company, `init` preserves its current roles. Set a real runtime and model in role settings once you have working provider credentials. The shipped console uses Chinese labels.
 
+## Plugins
+
+Open **系统 → 插件** (System → Plugins) on the server console. Even in mock mode you can check Feishu / Lark, Codex, Pi (Google AI Ultra and OpenAI Codex), Antigravity CLI (`agy`) and Gemini CLI (`gemini`). Follow the card's instructions in a terminal on the server, then refresh. Mock mode works without these tools.
+
+Lark checks locally until you request **连通体检**. Replace `权限名` after `--scope` with the permission you need. Codex shows the latest quota receipt when available. Gemini needs interactive confirmation with `/auth`. With console authentication enabled, the owner can start Pi OAuth on Linux. Existing company cards keep their actions. See [plugin configuration](docs/architecture.md#plugins).
+
 ## Install the clients
 
 | Client | Install and connect | Build from source |

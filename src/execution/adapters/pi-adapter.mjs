@@ -336,11 +336,12 @@ export async function runPiWorker({
 export function checkPiProviderAuth(piBin, provider, env) {
   const command = piCommand(piBin, ["auth", "check", "--provider", provider, "--json", "--no-refresh"], env);
   return new Promise(resolve => {
-    execFile(...command, { encoding: "utf8", env, windowsHide: true, timeout: 8000, maxBuffer: 64 * 1024 }, (_error, stdout) => {
+    execFile(...command, { encoding: "utf8", env, windowsHide: true, timeout: 8000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 }, (error, stdout) => {
+      if (error?.code === "ENOENT") return resolve({ provider, status: "unavailable", missing: true });
       // Unauthenticated checks exit nonzero but still return JSON. Never expose raw CLI output.
       let status;
       try { status = JSON.parse(stdout).status; } catch {}
-      resolve({ provider, status: ["ready", "not_ready", "invalid"].includes(status) ? status : "unavailable" });
+      resolve({ provider, status: (!error && status === "ready") || ["not_ready", "invalid"].includes(status) ? status : "unavailable" });
     });
   });
 }
