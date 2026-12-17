@@ -572,7 +572,7 @@ body.resizing { user-select: none; cursor: col-resize; }
 .service-card { display: flex; flex-direction: column; min-width: 0; gap: 7px; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); overflow-wrap: anywhere; }
 .service-head { align-items: baseline; }
 .plugin-card .service-actions { margin-top: auto; }
-.company-plugins { grid-column: 1 / -1; }
+.company-plugins, .plugin-card[data-service="lark"] { grid-column: 1 / -1; }
 .company-plugins summary { cursor: pointer; font-size: 13px; padding-block: 8px; }
 .plugin-mode, .plugin-owner, .plugin-card details, .plugin-card a { font-size: 12px; line-height: 1.7; }
 .plugin-mode[open] { flex-basis: 100%; order: 1; }

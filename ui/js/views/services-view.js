@@ -15,7 +15,8 @@ export function renderServiceCard(item, owner = true) {
     const accounts = item.options.filter(o => o.signedIn).map(o => o.label);
     return `<article class="service-card plugin-card" data-service="pi">
       <div class="service-head"><h4>Pi</h4>${accounts.length ? `<span class="service-status" data-status="yellow">${esc(item.ttlText)}</span>` : ""}</div>
-      <p class="service-purpose">登录 Google AI Ultra 或 OpenAI Codex，使用 API Key，或接入自定义模型。</p>
+      <p class="service-purpose">使用 Google AI Ultra 或 OpenAI Codex 登录。</p>
+      <p>支持 DeepSeek、OpenAI、Anthropic、Google 的 API Key 和自定义模型服务。</p>
       ${accounts.length ? `<p>已登录 · ${esc(accounts.join("、"))}</p>` : ""}
       <div class="service-actions">${owner ? '<button class="sm primary" data-action="manage">登录与模型设置</button>' : "<span>登录所有者账号后可管理</span>"}</div>
     </article>`;

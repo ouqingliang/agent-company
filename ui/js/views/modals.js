@@ -46,7 +46,7 @@ export function closeModal() {
 }
 
 export function openNewRoleModal({ onCreated }) {
-  let catalog = store.runtimeCatalog || FALLBACK_RUNTIME_CATALOG;
+  const catalog = store.runtimeCatalog || FALLBACK_RUNTIME_CATALOG;
   const firstRole = !store.employees.length;
   const specialistEngine = { runtime: "codex", provider: "openai-codex", model: ASTRA, thinking: "max" };
   const managerEngine = { runtime: "antigravity-cli", provider: "google", model: "gemini-4-neon-high", thinking: "high" };
@@ -124,13 +124,6 @@ export function openNewRoleModal({ onCreated }) {
     nrPermissionMode.value = draft.permissionMode;
   };
 
-  nrProvider.addEventListener("pi-catalog", () => {
-    catalog = store.runtimeCatalog;
-    if (draft.runtime === "pi") {
-      draft = applyModelChange(draft, draft.model, catalog);
-      syncModalControls();
-    }
-  });
   const nrTier = $("nrTier");
   nrTier.onchange = () => {
     if (userEditedEngine) return;

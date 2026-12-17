@@ -30,7 +30,7 @@ export async function openPiProviders(root, signal, { accounts, initial, back, r
   panel.querySelector("[data-close]").onclick = back;
   async function catalog(refresh = false) {
     store.runtimeCatalog = await api("/api/runtime-catalog?refresh=0");
-    if (refresh) for (const id of ["edProvider", "nrProvider"]) document.getElementById(id)?.dispatchEvent(new Event("pi-catalog"));
+    if (refresh) document.getElementById("edProvider")?.dispatchEvent(new Event("pi-catalog"));
     return store.runtimeCatalog.runtimes.pi;
   }
   let runtime;
