@@ -39,9 +39,13 @@ node bin/co.mjs delegate sample-engineer "整理一份项目上手清单" --sync
 
 ## 插件
 
-打开「系统 → 插件」，即可查看飞书、Codex、Pi（Google AI Ultra 和 OpenAI Codex）、Antigravity CLI（`agy`）和 Gemini CLI（`gemini`）。按卡片提示在运行服务的机器上安装或登录，再点「刷新状态」。缺少这些工具也能使用 Mock。
+打开「系统 → 插件」。Mock 无需安装任何 CLI。缺少工具时按卡片说明在服务端安装，再点「重新检测」。要启用操作，请在公司私有的 `.env.local` 设置 `AGENT_COMPANY_AUTH_TOKEN`，使用该令牌登录控制台。
 
-飞书默认只检查本机状态。登录时把 `--scope` 后的「权限名」换成实际需要的权限。点「连通体检」才会联网验证。Codex 显示最近的额度回执。Gemini 需要在终端运行 `gemini`，输入 `/auth` 确认登录。开启控制台鉴权后，所有者可在 Linux 服务上发起 Pi OAuth 登录。已有卡片保留原操作，扩展方式见[插件配置](docs/architecture.md#plugins)。
+- **飞书**首次接入需配置应用。本人授权读取日历列表后，点「试读日历」查看首批可见日历数量，最多 50 个。平台不读取日程。
+- **Codex**、**Agy（Antigravity）** 和 **Gemini** 各自登录。Codex 支持设备码。Agy 和 Gemini 按各自卡片里的命令在服务端终端登录。
+- **Pi** 打开「登录与模型设置」，可用 Google AI Ultra 或 OpenAI Codex 账号登录，也可配置 API Key 和自定义模型。使用订阅账号时，先选模型再点「试问一句」。固定试问需本人确认，可能消耗额度。
+
+公司运维项在同页折叠显示。将 `services.json` 的 `mode` 设为 `open` 只启用四个运行时和飞书，设为 `company` 恢复已启用的公司服务。详见[插件配置与撤销](docs/architecture.md#plugins)。
 
 ## 三端安装与构建
 
@@ -72,9 +76,9 @@ Windows 安装包连接已运行的服务。如果需要桌面端代管本机服
 
 ## Pi 的 API Key 和模型
 
-以控制台所有者身份登录，打开 **系统 → 插件 → Pi · API Key 与模型**。选 **DeepSeek**，输入 Key，点 **保存并检查**。绿色表示 Pi 已识别本地凭据。这一步不调用模型。新建或编辑岗位时，选 **Pi**、**deepseek** 和模型，例如 **deepseek-flash**。
+以控制台所有者身份登录，打开 **系统 → 插件 → Pi → 登录与模型设置**。选 **DeepSeek**，输入 Key，点 **保存并检查**。绿色表示 Pi 已识别本地凭据。这一步不调用模型。新建或编辑岗位时，选 **Pi**、**deepseek** 和模型，例如 **deepseek-flash**。
 
-接入其他服务时，点 **新增自定义**，填写 Provider ID、协议、可信的 Base URL、Key 和模型列表。可用 OpenAI 模板预填。保存后岗位下拉列表立即更新。编辑时 Key 留空沿用原值，改地址须重新输入。删除前请先调整使用该服务的岗位。Google AI Ultra 和 OpenAI Codex 仍在插件页通过 OAuth 登录。详见[凭据与模型](docs/architecture.md#pi-credentials-and-models)。
+接入其他服务时，点 **新增自定义**，填写服务商 ID、协议、可信的服务地址、Key 和模型列表。可用 OpenAI 模板预填。保存后岗位下拉列表立即更新。编辑时 Key 留空沿用原值，改地址须重新输入。删除前请先调整使用该服务的岗位。选好模型后点「设为 Pi 默认模型」，Pi 和新选用 Pi 的岗位会使用它。已有岗位保持原选择。删除默认模型或对应 Key 前请先切换默认模型。详见[凭据与模型](docs/architecture.md#pi-credentials-and-models)。
 
 ## 配置与安全
 

@@ -1,4 +1,4 @@
-import { api, getAuthStatus } from "../api.js";
+import { api } from "../api.js";
 import { esc } from "../markdown.js";
 import { store } from "../store.js";
 
@@ -16,77 +16,101 @@ export function piModelRow(m = {}) {
   </div>`;
 }
 
-export function mountPiProviders(refresh, signal) {
-  const button = document.createElement("button");
-  button.className = "sm";
-  button.id = "piProviders";
-  button.textContent = "Pi · API Key 与模型";
-  refresh.before(button);
-  button.onclick = () => openProviders(signal);
-}
-
-async function openProviders(signal) {
-  const dialog = document.createElement("dialog");
-  dialog.className = "pi-providers";
-  dialog.setAttribute("aria-labelledby", "piTitle");
-  dialog.innerHTML = `<header class="services-toolbar"><h3 id="piTitle">Pi · API Key 与模型</h3>
-      <button class="sm" type="button" data-close>关闭</button></header>
-    <p>Google AI Ultra 和 OpenAI Codex 沿用插件里的 OAuth 登录。这里管理服务端 Pi 的 API Key，使用同一 Pi 目录的岗位共享配置。</p>
+export async function openPiProviders(root, signal, { accounts, initial, back, renderAccount }) {
+  root.innerHTML = `<section class="pi-providers">
+    <header class="services-toolbar"><h3>Pi · 登录与模型设置</h3>
+      <button class="sm" type="button" data-close>返回插件</button></header>
+    <p>使用同一 Pi 目录的岗位共享账号和密钥。默认模型用于 Pi 和新选用 Pi 的岗位，已有岗位保持原选择。</p>
     <form autocomplete="off"><fieldset hidden></fieldset></form>
-    <p role="status">正在加载…</p>`;
-  const form = dialog.querySelector("form"), fields = form.querySelector("fieldset");
-  const status = dialog.querySelector('[role="status"]');
-  const close = () => dialog.close();
-  signal.addEventListener("abort", close, { once: true });
-  dialog.querySelector("[data-close]").onclick = close;
-  dialog.onclose = () => {
-    signal.removeEventListener("abort", close);
-    form.reset();
-    dialog.remove();
-  };
-  document.body.append(dialog);
-  dialog.showModal();
+    <p role="status">正在加载…</p>
+  </section>`;
+  const panel = root.querySelector(".pi-providers");
+  const form = panel.querySelector("form"), fields = form.querySelector("fieldset");
+  const status = panel.querySelector('[role="status"]');
+  panel.querySelector("[data-close]").onclick = back;
+  async function catalog(refresh = false) {
+    store.runtimeCatalog = await api("/api/runtime-catalog?refresh=0");
+    if (refresh) for (const id of ["edProvider", "nrProvider"]) document.getElementById(id)?.dispatchEvent(new Event("pi-catalog"));
+    return store.runtimeCatalog.runtimes.pi;
+  }
+  let runtime;
   let data;
   function markEdited() {
     status.removeAttribute("data-status");
     status.textContent = "修改尚未保存。请保存后检查本地凭据。";
-    const check = fields.querySelector("[data-check]");
-    if (check) check.disabled = true;
+    for (const el of fields.querySelectorAll("[data-check], [data-default], #piModel")) el.disabled = true;
   }
-  form.oninput = e => { if (e.target.id !== "piChoice") markEdited(); };
+  form.oninput = e => { if (!e.target.matches("#piChoice, #piModel")) markEdited(); };
+
+  function showModels(id, readonly) {
+    const models = runtime.models.filter(m => m.provider === id && !m.legacy);
+    if (!models.length) return;
+    fields.insertAdjacentHTML("beforeend", `<div class="pi-choice pi-default">
+      <label>模型<select id="piModel">${models.map(m => {
+        const selected = id === runtime.defaultProvider && m.id === runtime.defaultModel;
+        const name = m.label === m.id ? m.id : m.label + " · " + m.id;
+        return `<option value="${esc(m.id)}"${selected ? " selected" : ""}>${esc(name)}${selected ? "（默认）" : ""}</option>`;
+      }).join("")}</select></label>
+      ${readonly ? "" : '<button type="button" data-default>设为 Pi 默认模型</button>'}</div><p data-capabilities></p>`);
+    const select = fields.querySelector("#piModel");
+    const button = fields.querySelector("[data-default]");
+    select.onchange = () => {
+      const m = models.find(m => m.id === select.value);
+      const levels = m.supportedThinking.filter(level => level !== "off");
+      fields.querySelector("[data-capabilities]").textContent = [
+        id === "openai-codex" && "来自 Codex 目录，实际可用性请试问确认",
+        levels.length ? "推理档位 " + levels.join(" / ") : "不支持推理",
+        m.contextWindow && "上下文 " + m.contextWindow + " token", m.maxTokens && "输出上限 " + m.maxTokens + " token",
+      ].filter(Boolean).join(" · ");
+      if (button) button.disabled = id === runtime.defaultProvider && m.id === runtime.defaultModel;
+    };
+    select.onchange();
+    if (button) button.onclick = () => submit("default");
+  }
+
   function paint(id) {
-    const current = data.providers.find(p => p.provider === id);
-    const custom = !current?.builtin;
+    const account = accounts.find(p => p.provider === id);
+    const current = account || data.providers.find(p => p.provider === id);
+    const custom = !account && !current?.builtin;
     const configured = current?.configured;
-    const label = current?.readonly ? "由 Pi 管理，已保护原配置。请使用其他 Provider ID。" :
-      configured ? "已保存。可检查 Pi 是否识别该凭据。" : "保存后可在新建或编辑岗位时选择 Pi 和对应模型。";
-    status.textContent = label;
+    status.textContent = current?.readonly ? "此项由外部配置管理，仅供查看。" : account ? "" :
+      configured ? "已保存。可检查 Pi 是否识别该凭据。" : "保存后可在岗位中选择此服务商和模型。";
     status.removeAttribute("data-status");
     fields.hidden = false;
-    fields.innerHTML = `<div class="pi-choice"><label>Provider<select id="piChoice">
-        ${data.providers.map(p => `<option value="${esc(p.provider)}"${id === p.provider ? " selected" : ""}>${esc(titles[p.provider] || p.provider)}${p.configured ? " · 已保存" : ""}</option>`).join("")}
-        <option value="" ${!current ? "selected" : ""}>新增自定义 Provider</option>
-      </select></label><button type="button" data-new>＋ 新增自定义</button></div>`;
+    const choice = p => `<option value="${esc(p.provider)}"${id === p.provider ? " selected" : ""}>${esc(p.label || titles[p.provider] || p.provider)}${p.configured ? " · 已保存" : ""}</option>`;
+    fields.innerHTML = `<div class="pi-choice"><label>接入方式<select id="piChoice">
+        <optgroup label="账号登录 · OAuth">${accounts.map(choice).join("")}</optgroup>
+        <optgroup label="内置 API Key">${data.providers.filter(p => p.builtin).map(choice).join("")}</optgroup>
+        <optgroup label="自定义服务">${data.providers.filter(p => !p.builtin).map(choice).join("")}
+          <option value="" ${!current ? "selected" : ""}>新增自定义服务</option></optgroup>
+      </select></label><button type="button" data-new>＋ 新增自定义</button></div>
+      <p>当前默认 · ${esc(runtime.defaultProvider)} / ${esc(runtime.defaultModel)}</p>`;
     fields.querySelector("#piChoice").onchange = e => paint(e.target.value);
     fields.querySelector("[data-new]").onclick = () => paint("");
-    if (current?.readonly) return;
+    if (current) showModels(id, current.readonly);
+    if (account) {
+      const target = document.createElement("div");
+      fields.append(target);
+      renderAccount(target, account);
+    }
+    if (account || current?.readonly) return;
     if (custom) fields.insertAdjacentHTML("beforeend", `
       ${current ? "" : '<button type="button" class="sm" data-template>填入 OpenAI 模板</button>'}
       <div class="pi-choice">
-      <label>Provider ID<input id="piId" required maxlength="64" pattern="[a-z][a-z0-9_\\-]*" placeholder="小写英文，如 my-team" value="${esc(id)}" ${current ? "readonly" : ""}></label>
+      <label>服务商 ID<input id="piId" required maxlength="64" pattern="[a-z][a-z0-9_\\-]*" placeholder="小写英文，如 my-team" value="${esc(id)}" ${current ? "readonly" : ""}></label>
       <label>协议<select id="piApi">${data.protocols.map(a => `<option ${current?.api === a ? "selected" : ""}>${esc(a)}</option>`).join("")}</select></label></div>
-      <label>Base URL<input id="piBase" required type="url" maxlength="512" value="${esc(current?.baseUrl)}" placeholder="https://api.example.com/v1"></label>
+      <label>服务地址<input id="piBase" required type="url" maxlength="512" value="${esc(current?.baseUrl)}" placeholder="https://api.example.com/v1"></label>
       <p>请确认服务地址可信。改地址时需重新输入 Key。</p>`);
     else fields.insertAdjacentHTML("beforeend", `<p>${current.baseUrl ? "已指定服务地址 " + esc(current.baseUrl) :
-      "使用 Pi 内置服务地址。"}${id === "deepseek" ? " 可选 deepseek-flash 和 deepseek-v4-pro。" : ""}</p>`);
+      "使用 Pi 内置服务地址。"}</p>`);
     fields.insertAdjacentHTML("beforeend", `<label>API Key<input id="piKey" type="password" maxlength="4096" spellcheck="false"
       autocomplete="new-password" ${configured ? 'placeholder="留空沿用已保存的 Key"' : 'required placeholder="输入 API Key"'}></label>
       ${custom ? `<div data-models>${(current?.models || [{}]).map(piModelRow).join("")}</div>
         <button type="button" class="sm" data-add>＋ 添加模型</button>` : ""}
-      <p>只检查本地凭据，不发送模型请求。请在岗位设置中选择 Pi 和对应的 Provider。</p>
+      <p>只检查本地凭据，不发送模型请求。请在岗位设置中选择 Pi 和对应的服务商。</p>
       <div class="service-actions"><button class="primary" type="submit">保存并检查</button>
       ${configured ? `<button type="button" data-check>重新检查</button>
-        <button type="button" data-delete>删除${custom ? " Provider" : " Key"}</button>` : ""}</div>`);
+        <button type="button" data-delete>删除${custom ? "服务商" : " Key"}</button>` : ""}</div>`);
     if (custom) {
       const models = fields.querySelector("[data-models]");
       if (!current) fields.querySelector("[data-template]").onclick = () => {
@@ -121,10 +145,11 @@ async function openProviders(signal) {
     const key = fields.querySelector("#piKey");
     if (!id && data.providers.some(p => p.provider === provider)) {
       key.value = "";
-      status.textContent = "Provider 已存在，请从列表选择后编辑。";
+      status.textContent = "服务商已存在，请从列表选择后编辑。";
       return;
     }
     const body = { action, provider };
+    if (action === "default") body.model = fields.querySelector("#piModel").value;
     if (action === "save") {
       if (key.value) body.apiKey = key.value;
       if (fields.querySelector("#piApi")) {
@@ -137,38 +162,39 @@ async function openProviders(signal) {
         }));
       }
     }
-    key.value = "";
+    if (key) key.value = "";
     fields.disabled = true;
+    panel.querySelector("[data-close]").disabled = true;
     status.removeAttribute("data-status");
     status.textContent = "正在处理…";
     try {
       const request = api(endpoint, { method: "POST", body: JSON.stringify(body) });
       delete body.apiKey;
       data = await request;
-      if (action !== "check") {
-        store.runtimeCatalog = null;
-        store.runtimeCatalog = await api("/api/runtime-catalog?refresh=0");
-        document.getElementById("edProvider")?.dispatchEvent(new Event("pi-catalog"));
-      }
-      if (!dialog.open) return;
+      if (action !== "check") runtime = await catalog(true);
+      if (!panel.isConnected) return;
       paint(action === "delete" ? "deepseek" : provider);
+      if (action === "default") {
+        status.dataset.status = "green";
+        status.textContent = "已更新 Pi 默认模型，已有岗位保持原选择。";
+        return;
+      }
       const ready = data.status === "ready";
       status.dataset.status = ready ? "green" : "yellow";
       status.textContent = action === "delete" ? "已删除，岗位模型目录已刷新。" :
         (action === "save" ? "已保存。 " : "") + (ready ? "Pi 本地凭据就绪。" :
           data.status === "missing" ? "未找到 Pi CLI，请在服务端安装后重新检查。" : "Pi 未确认凭据就绪，请检查 Key 或 CLI 配置。");
     } catch (error) { status.textContent = error.message; }
-    finally { fields.disabled = false; }
+    finally { fields.disabled = panel.querySelector("[data-close]").disabled = false; }
   }
 
-  form.onsubmit = event => { event.preventDefault(); submit("save"); };
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (!fields.disabled && fields.querySelector("#piKey")) submit("save");
+  };
   try {
-    const auth = await getAuthStatus();
-    if (!auth.authRequired || !auth.authenticated) {
-      status.textContent = "请先启用控制台所有者认证并登录。";
-      return;
-    }
-    data = await api(endpoint, { signal });
-    if (dialog.open) paint("deepseek");
+    [data, runtime] = await Promise.all([api(endpoint, { signal }), catalog()]);
+    const preferred = [...accounts, ...data.providers].some(p => p.provider === runtime.defaultProvider);
+    if (panel.isConnected) paint(initial || (preferred ? runtime.defaultProvider : accounts[0].provider));
   } catch (error) { status.textContent = error.message; }
 }

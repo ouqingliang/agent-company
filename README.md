@@ -39,9 +39,13 @@ The starter company lives in a sibling `agent-hq` directory. To use a different 
 
 ## Plugins
 
-Open **系统 → 插件** (System → Plugins) on the server console. Even in mock mode you can check Feishu / Lark, Codex, Pi (Google AI Ultra and OpenAI Codex), Antigravity CLI (`agy`) and Gemini CLI (`gemini`). Follow the card's instructions in a terminal on the server, then refresh. Mock mode works without these tools.
+Open **系统 → 插件** (System → Plugins). Mock works without installing any CLI. Follow the install link on the server and click **重新检测**. To enable actions, set `AGENT_COMPANY_AUTH_TOKEN` in the company’s private `.env.local` and sign in to the console as its owner.
 
-Lark checks locally until you request **连通体检**. Replace `权限名` after `--scope` with the permission you need. Codex shows the latest quota receipt when available. Gemini needs interactive confirmation with `/auth`. With console authentication enabled, the owner can start Pi OAuth on Linux. Existing company cards keep their actions. See [plugin configuration](docs/architecture.md#plugins).
+- **Feishu / Lark** counts up to 50 visible calendars on the first page. Configure the app once, authorize calendar list read access yourself, then click **试读日历**. It never requests events.
+- **Codex**, **Agy (Antigravity)** and **Gemini** have separate sign-ins. Codex offers a device code. Follow the terminal instructions on the Agy and Gemini cards.
+- **Pi** groups Google AI Ultra and OpenAI Codex sign-in, API keys and custom models under **登录与模型设置**. To try a subscription, select a model, click **试问一句** and confirm the possible quota cost.
+
+Company operations are collapsed on the same panel. Use `"mode": "open"` in `services.json` to show just the four runtimes and Lark. See [configuration and rollback](docs/architecture.md#plugins).
 
 ## Install the clients
 
@@ -72,9 +76,9 @@ Use `node bin/co.mjs` as shown above, or `co` if you have linked the project wit
 
 ## Pi API keys and models
 
-Sign in as the console owner. Open **系统 → 插件 → Pi · API Key 与模型**. Choose **DeepSeek**, enter the key and click **保存并检查**. A green result confirms that Pi recognizes a local credential. It makes no model request. In a new or existing role, choose **Pi**, **deepseek** and a model such as **deepseek-flash**.
+Sign in as the console owner. Open **系统 → 插件 → Pi → 登录与模型设置**. Choose **DeepSeek**, enter the key and click **保存并检查**. A green result confirms that Pi recognizes a local credential. It makes no model request. In a new or existing role, choose **Pi**, **deepseek** and a model such as **deepseek-flash**.
 
-Use **新增自定义** to add a compatible provider. Enter its ID, protocol, trusted Base URL, key and models or start from the OpenAI template. The model picker updates immediately. Leave the key blank to retain it when editing. Changing the endpoint requires re-entering the key. Check affected roles before deleting a provider. Google AI Ultra and OpenAI Codex still use the Pi OAuth controls. See [Pi credentials and models](docs/architecture.md#pi-credentials-and-models).
+Use **新增自定义** to add a compatible provider. Enter its ID, protocol, trusted Base URL, key and models or start from the OpenAI template. The model picker updates immediately. Leave the key blank to retain it when editing. Changing the endpoint requires re-entering the key. Check affected roles before deleting a provider. Choose **设为 Pi 默认模型** to set the default for Pi and roles switching to Pi. Existing roles keep their choices. Switch the default before removing its model or key. See [Pi credentials and models](docs/architecture.md#pi-credentials-and-models).
 
 ## Configure a company
 

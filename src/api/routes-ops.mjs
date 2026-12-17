@@ -1,4 +1,5 @@
-import { listPiProviders, PiConfigError, savePiProvider } from "../execution/pi-providers.mjs";
+import { getRuntimeCatalog } from "../execution/runtime-catalog.mjs";
+import { listPiProviders, PiConfigError, savePiDefault, savePiProvider } from "../execution/pi-providers.mjs";
 import { checkPiProviderAuth } from "../execution/adapters/pi-adapter.mjs";
 import { createCodexQuotaCache } from "../services/codex-quota.mjs";
 import fs from "node:fs";
@@ -230,8 +231,15 @@ export async function handleOpsRoutes({
         let status;
         if (req.method === "POST") {
           const body = await readJsonBody(req);
-          savePiProvider(env, body);
-          if (body.action !== "delete") {
+          if (body?.action === "default") {
+            const companyConfig = configStore.loadConfig();
+            const account = checkServiceAccess("pi", "action", { paths, companyConfig }).service?.option(body.provider);
+            if (account?.readonly || (!account && !listPiProviders(env).providers.some(p => p.provider === body.provider && !p.readonly))) {
+              throw new PiConfigError("请选择可管理的 Pi 账号或服务商");
+            }
+            savePiDefault(env, body, getRuntimeCatalog(companyConfig, env).runtimes.pi.models);
+          } else savePiProvider(env, body);
+          if (["save", "check"].includes(body.action)) {
             const probe = { PI_OFFLINE: "1" };
             for (const k of ["PATH", "Path", "SystemRoot", "HOME", "USERPROFILE", "PI_CODING_AGENT_DIR", "AGENT_COMPANY_CODE_DIR"]) {
               if (env[k]) probe[k] = env[k];
@@ -265,7 +273,8 @@ export async function handleOpsRoutes({
       ctx.codexQuota = force => codexReceipt(configStore, force);
       ctx.authToken = masterToken;
       ctx.allowScriptProbe = !req._authRole && Boolean(masterToken && isRequestAuthenticated(req, masterToken));
-      sendJson(res, 200, { services: await listServices(ctx, url.searchParams.get("refresh") === "1") });
+      const services = await listServices(ctx, url.searchParams.get("refresh") === "1");
+      sendJson(res, 200, { services, ...(ctx.plugins && { mode: ctx.mode, owner: ctx.allowScriptProbe }) });
     } else {
       const [, id, endpoint] = serviceRoute;
       let result;
@@ -278,9 +287,12 @@ export async function handleOpsRoutes({
       } else {
         const access = checkServiceAccess(id, endpoint, ctx);
         if (!access.ok) result = access;
-        else if (endpoint === "qr") result = getServiceQrState(id, ctx, req.headers["x-pi-login-nonce"]);
+        else if (endpoint === "qr") result = getServiceQrState(id, ctx, req.headers["x-pi-login-nonce"], url.searchParams.get("provider"));
         else {
           const body = await readJsonBody(req);
+          const controller = new AbortController();
+          res.once("close", () => { if (!res.writableEnded) controller.abort(); });
+          ctx.signal = controller.signal;
           result = await runServiceAction(id, body?.action, ctx, body);
         }
       }

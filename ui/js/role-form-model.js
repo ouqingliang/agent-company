@@ -110,7 +110,7 @@ function normalizeTrigger(t, idx, serialize = false) {
 export function getRuntimeSpec(catalog, runtimeId) {
   const runtimes = catalog?.runtimes || {};
   const rt = runtimes[runtimeId] || runtimes.codex || Object.values(runtimes)[0] || null;
-  if (!rt || !["codex", "pi-codex", "pi"].includes(rt.id)) return rt;
+  if (!rt || !["codex", "pi-codex"].includes(rt.id)) return rt;
   const defaultModel = defaultGptModel(rt.defaultModel);
   return defaultModel === rt.defaultModel ? rt : { ...rt, defaultModel };
 }
@@ -136,10 +136,10 @@ export function applyProviderChange(formState, provider, catalog) {
   const rt = getRuntimeSpec(catalog, formState.runtime);
   const models = getModelOptions(catalog, formState.runtime, "", provider);
   const current = selectedModel(formState.model);
-  const model = provider === "openai" && formState.provider !== provider && rt?.id === "pi" ? models[0]?.id
+  const preferred = provider === rt?.defaultProvider ? rt.defaultModel : "";
+  const model = rt?.id === "pi" && formState.provider !== provider ? preferred || (provider === "openai-codex" ? ASTRA : models[0]?.id)
     : models.some(m => m.id === current) ? current
-    : provider === "openai-codex" ? rt.defaultModel
-    : models.find(m => m.id === rt?.defaultModel)?.id ?? models[0]?.id ?? "";
+    : models.find(m => m.id === preferred)?.id ?? models[0]?.id ?? "";
   return applyModelChange({ ...formState, provider }, model, catalog);
 }
 
@@ -233,8 +233,10 @@ export function buildRoleFormState(emp, catalog) {
 export function applyRuntimeChange(formState, nextRuntime, catalog) {
   const rt = getRuntimeSpec(catalog, nextRuntime);
   if (!rt) return { ...formState, runtime: nextRuntime };
-  const provider = rt.usesProvider && rt.providers?.includes(formState.provider) ? formState.provider : rt.defaultProvider;
-  const aligned = applyProviderChange({ ...formState, runtime: rt.id }, provider, catalog);
+  const provider = rt.id !== "pi" && rt.usesProvider && rt.providers?.includes(formState.provider) ? formState.provider : rt.defaultProvider;
+  const aligned = rt.id === "pi"
+    ? applyModelChange({ ...formState, runtime: rt.id, provider, thinking: rt.defaultThinking }, rt.defaultModel, catalog)
+    : applyProviderChange({ ...formState, runtime: rt.id }, provider, catalog);
   const nextModel = aligned.model;
   const thinkingOpts = getThinkingOptions(catalog, rt.id, nextModel, aligned.thinking, provider);
   const validThinking = new Set((rt.supportedThinking || []).map(String));

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFile, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { inspectKnownMounts } from "../config/company-config.mjs";
@@ -10,8 +10,8 @@ import { hasSensitiveCredentialSegment, resolveAllowedWorkspaceFile } from "../c
 import { localFileLinkPath } from "../shared/markdown-links.mjs";
 
 import { checkPiProviderAuth } from "../execution/adapters/pi-adapter.mjs";
-import { addPlugins } from "./plugins.mjs";
-import { getPiLoginState, PI_LOGIN_PROVIDERS, runPiLogin } from "./pi-login.mjs";
+import { addPlugins, runPluginAction } from "./plugins.mjs";
+import { cliEnv, getPiLoginState, PI_LOGIN_PROVIDERS, runPiLogin } from "./pi-login.mjs";
 
 const run = promisify(execFile);
 const UNIT = /^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$/;
@@ -62,7 +62,7 @@ function readJson(raw, ctx, options) {
   catch { return { ...file, ...fail(422) }; }
 }
 
-export function loadServiceRegistry(ctx, plugins = false) {
+export function loadServiceRegistry(ctx, plugins = false, includeInactive = false) {
   const opts = { cwd: ctx.paths.companyDir };
   const baselineFile = readJson("services.json", ctx, opts);
   const base = baselineFile.realTarget === path.join(fs.realpathSync(opts.cwd), "services.json") ? baselineFile.data : null;
@@ -72,8 +72,13 @@ export function loadServiceRegistry(ctx, plugins = false) {
     .filter(item => /^[a-z0-9][a-z0-9_-]*$/.test(text(item?.id))) : [];
   const overrides = new Map(valid(local).map(item => [item.id, item]));
   const baseline = new Map(valid(base).map(item => [item.id, item]));
+  entries.mode = base?.mode === "open" || local?.mode === "open" ? "open" :
+    base?.mode === "company" || baseline.size || overrides.size ? "company" : "open";
+  // Both files are already parsed. Rapid rewrites can share inode, mtime and ctime.
+  entries.version = createHash("sha256").update(JSON.stringify([base, local])).digest("hex");
   for (const id of new Set([...baseline.keys(), ...overrides.keys()])) {
     const item = baseline.get(id), local = overrides.get(id);
+    if (!includeInactive && (entries.mode === "open" || item?.enabled === false || local?.enabled === false)) continue;
     // Local configuration can describe services and read-only probes, never grant executable authority.
     const level = item?.controlLevel ?? "red_readonly";
     const session = ["green_qr_login", "green_managed_session", "green_pi_login"].includes(level);
@@ -96,14 +101,14 @@ export function loadServiceRegistry(ctx, plugins = false) {
       _trustedManagedScript: item?.managedAction?.script, _trustedManagedArgs: item?.managedAction?.args,
     });
   }
-  if (plugins) addPlugins(entries);
+  if (plugins) addPlugins(entries, control);
   return entries;
 }
 
 function control(service) {
   if (service._lockedReadonly === true || service.selfProtected === true || service.category === "cluster" ||
       [service.id, service.systemdUnit, service.probe?.unit, service.qrLogin?.systemdUnit].some(unit => PROTECTED.has(unit))) return "red_readonly";
-  if (typeof service.verify === "function") return "green_probe";
+  if (typeof service.option === "function") return "plugin";
   if (service.controlLevel === "green_controllable" && UNIT.test(text(service.systemdUnit))) return service.controlLevel;
   if (service.controlLevel === "green_qr_login" && service.qrLogin) return service.controlLevel;
   if (service.controlLevel === "green_managed_session" && service.managedAction?.action === "renew_session" &&
@@ -285,7 +290,7 @@ async function probeService(service, ctx, now, refresh, cache) {
     }
     case "pi_auth": {
       if (control(service) !== "green_pi_login") return state("red", "探针配置无效");
-      const { status, missing } = await checkPiProviderAuth(ctx.companyConfig?.runtimeDefaults?.piBin, p.provider, { ...process.env, ...ctx.env });
+      const { status, missing } = await checkPiProviderAuth(ctx.companyConfig?.runtimeDefaults?.piBin, p.provider, cliEnv(ctx.env));
       if (ctx.plugins && missing) return { ...state("red", "探测失败"), hint: "未找到 Pi CLI，请运行 npm install -g @earendil-works/pi-coding-agent" };
       return status === "ready" ? state("green", "已登录") : state("red", status === "unavailable" ? "探测失败" : "未登录");
     }
@@ -323,15 +328,20 @@ export async function listServices(ctx, refresh = false) {
   const rt = runtime(ctx), now = (ctx.now || Date.now)();
   const key = ctx.plugins ? (ctx.allowScriptProbe === false ? "readPlugins" : "plugins") :
     (ctx.allowScriptProbe === false ? "readCache" : "cache");
+  const registry = loadServiceRegistry(ctx, ctx.plugins);
+  ctx.mode = registry.mode;
+  if (rt.version !== registry.version) {
+    invalidateLists(ctx);
+    rt.version = registry.version;
+  }
   if (rt[key]?.pending || (!refresh && rt[key] && now < rt[key].until)) return rt[key].result;
   const cache = rt[key] = { pending: true, until: Infinity };
-  cache.result = Promise.all([...loadServiceRegistry(ctx, ctx.plugins).values()].map(async service => {
+  cache.result = Promise.all([...registry.values()].map(async service => {
     const controlLevel = control(service);
     const result = await probeService(service, ctx, now, refresh, cache).catch(() => state("red", "探测失败"));
     return { id: service.id, name: text(service.name) || service.id, ownerRole: text(service.ownerRole),
       category: text(service.category), purpose: text(service.purpose), controlLevel, ...result,
       statusLabel: typeof service.check === "function" || controlLevel === "green_pi_login" ? result.ttlText : { green: "正常", yellow: "待处理", red: "异常" }[result.status],
-      ...(controlLevel === "green_probe" && { canVerify: ctx.allowScriptProbe !== false }),
       ...(controlLevel === "green_pi_login" && { provider: service.probe.provider }),
       ...(controlLevel === "green_qr_login" && qrPresentation(service.qrLogin)),
       ...(controlLevel === "green_managed_session" && { actionLabel: displayText(service.managedAction.label) || "静默续期" }),
@@ -350,11 +360,12 @@ const QR_TIMEOUT = 30_000;
 const stamp = file => file.ok ? `${file.stat.ino}:${file.stat.mtimeMs}` : null;
 
 export function checkServiceAccess(id, endpoint, ctx) {
-  const service = loadServiceRegistry(ctx, true).get(id);
+  const registry = loadServiceRegistry(ctx, true);
+  const service = registry.get(id) ?? registry.legacy.get(id);
   if (!service) return fail(404, "服务不存在");
   const level = control(service);
   if (endpoint === "qr") {
-    return ["green_qr_login", "green_pi_login"].includes(level) ? { ok: true, status: 200, service } : fail(403, "该服务不支持登录面板");
+    return ["green_qr_login", "green_pi_login", "plugin"].includes(level) ? { ok: true, status: 200, service } : fail(403, "该服务不支持登录面板");
   }
   if (level === "red_readonly") return fail(403, "越权拦截：外部或只读/自保护服务禁止从控制台启停");
   return { ok: true, status: 200, service, level };
@@ -394,7 +405,7 @@ export function guardServicePrivateReadRequest(rawPath, ctx) {
   if (targets.some((t) => t === serviceRuntimeDir || t.startsWith(serviceRuntimeDir + path.sep))) {
     return fail(403, "安全拦截：禁止读取公共服务运行态或登录状态文件");
   }
-  for (const service of loadServiceRegistry(ctx).values()) {
+  for (const service of loadServiceRegistry(ctx, false, true).values()) {
     if (!service.qrLogin && !service.managedAction) continue;
     const statusTargets = resolveCandidateTargets(service.qrLogin?.statusPath ?? service.probe?.path, ctx);
     const probeTargets = resolveCandidateTargets(service.probe?.path, ctx);
@@ -415,7 +426,7 @@ export function guardServiceQrRawRequest(rawPath, ctx, { isWorker = false, isOwn
   if (!targets.length) return { ok: true, isQrAsset: false };
   const rootReal = realOrParent(ctx.paths.companyDir);
   const serviceRuntimeDir = path.join(rootReal, "runtime", "services") + path.sep;
-  const entries = [...loadServiceRegistry(ctx).values()];
+  const entries = [...loadServiceRegistry(ctx, false, true).values()];
   const matches = entries.filter(service => {
     const img = text(service.qrLogin?.qrImage);
     if (!img) return false;
@@ -625,10 +636,15 @@ export async function runServiceAction(id, action, ctx, body) {
   const access = checkServiceAccess(id, "action", ctx);
   if (!access.ok) return access;
   const { service, level } = access;
-  if (level === "green_probe") {
-    if (action !== "verify_connection") return fail(403, "仅支持连通体检");
-    const result = await service.verify(ctx);
-    return { ok: true, status: 200, data: { ...result, probedAt: new Date().toISOString() } };
+  if (level === "plugin") {
+    const option = service.option(body?.provider);
+    if (!option || option.readonly || ctx.allowScriptProbe === false) return fail(403, "请检查操作权限及所选账号");
+    if (id === "pi" && action !== "try") return runPiLogin(ctx, option.provider, action, body, () => invalidateLists(ctx));
+    const rt = runtime(ctx);
+    if (serviceActionBusy(rt, id)) return fail(409, "操作正在执行");
+    rt.actions.set(id, null);
+    try { return await runPluginAction(ctx, option, action, body, () => invalidateLists(ctx)); }
+    finally { rt.actions.delete(id); }
   }
   if (action === "probe_now" || action === "renew_session" || action === "password_login") {
     if (action === "renew_session" && level !== "green_managed_session") return fail(403, "该服务未授权续期");
@@ -673,10 +689,16 @@ export async function runServiceAction(id, action, ctx, body) {
   } finally { rt.actions.delete(id); invalidateLists(ctx); }
 }
 
-export function getServiceQrState(id, ctx, nonce) {
-  const service = loadServiceRegistry(ctx, true).get(id);
+export function getServiceQrState(id, ctx, nonce, provider) {
+  const registry = loadServiceRegistry(ctx, true);
+  const service = registry.get(id) ?? registry.legacy.get(id);
   if (!service) return fail(404, "服务不存在");
   const level = control(service);
+  if (level === "plugin") {
+    const option = service.option(provider);
+    if (!option || option.readonly || !option.embedded) return fail(403, "未启用内嵌登录");
+    return getPiLoginState(ctx, option.provider, nonce);
+  }
   if (level === "green_pi_login") return getPiLoginState(ctx, service.probe.provider, nonce);
   if (level !== "green_qr_login") return fail(403, "该服务不支持扫码登录");
   const { statusPath, qrImage } = service.qrLogin;

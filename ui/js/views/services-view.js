@@ -1,4 +1,4 @@
-import { mountPiProviders } from "./pi-providers.js";
+import { openPiProviders } from "./pi-providers.js";
 import { api } from "../api.js";
 import { showConfirm, showToast } from "../desktop-ux.js";
 import { esc } from "../markdown.js";
@@ -10,9 +10,19 @@ const post = (url, action, signal) => api(url + "/action", { method: "POST", bod
 const SITE_STATUS = { green: "在线", yellow: "待处理", red: "离线" };
 const CATEGORY = { runtime: "AI 引擎", shared_auth: "共享鉴权", cluster: "集群", platform: "平台", local_tool: "本地工具", network: "网络" };
 
-export function renderServiceCard(item) {
+export function renderServiceCard(item, owner = true) {
+  if (item.id === "pi" && item.options) {
+    const accounts = item.options.filter(o => o.signedIn).map(o => o.label);
+    return `<article class="service-card plugin-card" data-service="pi">
+      <div class="service-head"><h4>Pi</h4>${accounts.length ? `<span class="service-status" data-status="yellow">${esc(item.ttlText)}</span>` : ""}</div>
+      <p class="service-purpose">登录 Google AI Ultra 或 OpenAI Codex，使用 API Key，或接入自定义模型。</p>
+      ${accounts.length ? `<p>已登录 · ${esc(accounts.join("、"))}</p>` : ""}
+      <div class="service-actions">${owner ? '<button class="sm primary" data-action="manage">登录与模型设置</button>' : "<span>登录所有者账号后可管理</span>"}</div>
+    </article>`;
+  }
+  if (item.options) return pluginCard(item, item.options[0], owner);
   const button = (action, label, primary = false) =>
-    `<button class="sm${primary ? " primary" : ""}" data-action="${action}">${esc(label)}</button>`;
+    `<button type="button" class="sm${primary ? " primary" : ""}" data-action="${action}">${esc(label)}</button>`;
   const category = Object.hasOwn(CATEGORY, item.category) ? CATEGORY[item.category] : item.category;
   const sites = (item.sites || []).map(site =>
     `<li data-status="${esc(site.status)}">${esc(site.label)}<span> · ${esc(site.detail || SITE_STATUS[site.status])}</span></li>`).join("");
@@ -23,7 +33,6 @@ export function renderServiceCard(item) {
     case "green_controllable": actions = Object.entries(CONTROLS).map(([k, v]) => button(k, v)).join(""); break;
     case "green_qr_login": actions = button("start_qr_login", item.actionLabel || "扫码登录", true); break;
     case "green_pi_login": if (item.canLogin !== false) actions = button("start_pi_login", "账号登录", true); break;
-    case "green_probe": if (item.canVerify) actions = button("verify_connection", "连通体检"); break;
     case "green_managed_session": actions = button("renew_session", item.actionLabel || "静默续期", true); break;
   }
   if (item.passwordLogin && item.controlLevel !== "red_readonly") actions += button("password_login", item.passwordLogin.label);
@@ -36,22 +45,61 @@ export function renderServiceCard(item) {
     ${sites ? `<ul class="service-sites" aria-label="站点状态">${sites}</ul>` : ""}
     <div class="service-facts">${item.statusLabel !== item.ttlText ? `<strong class="service-ttl">${esc(item.ttlText)}</strong>` : ""}
       <small>${Number.isFinite(probed) ? "最近探活" : "列表刷新"}　${Number.isFinite(date) ? CHECKED.format(date) : "—"}</small></div>
-    ${actions || !item.hint ? `<div class="service-actions">${actions || "<span>外部只读</span>"}</div>` : ""}
+    ${owner && (actions || !item.hint) ? `<div class="service-actions">${actions || "<span>外部只读</span>"}</div>` : ""}
   </article>`;
 }
 
-export function renderPublicServices(root, signal, force = false) {
+function pluginCard(item, option, owner, receipt, busy) {
+  const { provider, label, missing, setup, install, login, embedded, signedIn, purpose, quota, sampledAt } = option;
+  const read = item.id === "lark";
+  const button = (action, text, primary = false) => `<button type="button" class="sm${primary ? " primary" : ""}" data-action="${action}">${esc(text)}</button>`;
+  const result = receipt || option;
+  const command = missing ? "npm install -g " + install : setup ? "lark-cli config init --new" : login;
+  const installUrl = install.startsWith("https:") ? install : "https://www.npmjs.com/package/" + install;
+  const canTry = owner && !option.readonly && !missing && !setup;
+  const tryFirst = signedIn || provider === "gemini-cli";
+  const authorize = canTry && embedded ? button("login", read ? "授权日历只读" : signedIn ? "重新登录" : "登录", !tryFirst) : "";
+  const trial = canTry ? button("try", read ? "试读日历" : "试问一句", tryFirst) : "";
+  const next = missing ? `<a href="${esc(installUrl)}" target="_blank" rel="noopener noreferrer">查看安装说明 ↗</a>` : "";
+  const answer = receipt?.answer && (read ? "首批可见日历 " + receipt.answer + " 个" : label + " 回答 " + receipt.answer);
+  const local = missing ? "在控制台所在机器上安装" : setup ? "配置飞书应用" : embedded ? "备用终端登录方式" : "在服务端终端登录";
+  const details = missing && install.startsWith("https:") ? "" :
+    `<details${missing || setup || (!embedded && !signedIn) ? " open" : ""}><summary>${local}</summary>
+       <code>${esc(command)}</code> ${button("copy", "复制")}
+       <p>${missing ? "安装后重新检测。" : setup ? "本人在官方网页完成配置，重新检测后再授权。" :
+          provider === "gemini-cli" ? "启动后输入 /auth，选择账号并亲自授权，然后返回试问。" :
+          "在服务端运行命令，亲自在官方页面确认。完成后重新检测。"}</p></details>`;
+  return `<article class="service-card plugin-card" data-service="${esc(item.id)}">
+    <div class="service-head"><h4>${esc(item.id === "pi" ? label : item.name)}</h4><span class="service-status" data-status="${esc(result.status)}">${esc(result.ttlText)}</span></div>
+    <p class="service-purpose">${esc(purpose || "试问 17 + 25，确认后才发送固定问题，可能消耗额度。")}</p>
+    ${result.hint ? `<p>${esc(result.hint)}</p>` : ""}
+    ${quota ? `<p>历史额度 · ${sampledAt ? CHECKED.format(Date.parse(sampledAt)) : "采集时间未知"} · ${esc(quota)}</p>` : ""}
+    ${details}
+    ${receipt?.probedAt ? `<p role="status">${answer ? `<strong>${esc(answer)}</strong> · ` : ""}本次验证 ${CHECKED.format(Date.parse(receipt.probedAt))}</p>` : ""}
+    <div class="service-actions">${busy ? button("cancel", "取消本次验证") :
+      (option.readonly ? "<span>仅供查看</span>" : tryFirst ? trial + authorize : authorize + trial) + next + button("detect", "重新检测")}</div>
+  </article>`;
+}
+
+export function renderPublicServices(root, signal, force = false, receipts = new Map(), account) {
   root.innerHTML = `<section class="services-panel">
     <header class="services-toolbar">
       <p id="servicesSummary" role="status">正在检查插件…</p>
+      <details class="plugin-mode"><summary>如何切换模式</summary>
+        在公司目录 services.json 中把 mode 设为 open，仅启用核心插件。改回 company 并刷新即可恢复公司插件。
+        若 services.local.json 也设为 open，请一并恢复。切换模式不会启停服务。</details>
       <button class="sm" id="servicesRefresh">↻ 刷新状态</button>
     </header>
+    <details class="plugin-owner" hidden><summary>当前仅供查看 · 如何启用所有者登录</summary>
+      在公司目录的 .env.local 中设置 AGENT_COMPANY_AUTH_TOKEN。由管理员使配置生效，刷新控制台并使用该令牌登录。
+      <button class="sm" id="pluginReload">重新进入控制台</button></details>
     <div class="services-grid"></div>
   </section>`;
   const grid = root.querySelector(".services-grid");
   const refresh = root.querySelector("#servicesRefresh");
   const summary = root.querySelector("#servicesSummary");
-  let entries = new Map(), acting = false;
+  root.querySelector("#pluginReload").onclick = () => window.location.reload();
+  let entries = new Map(), acting = false, owner, mode, trial;
   const clock = setInterval(() => {
     for (const ttl of grid.querySelectorAll(".service-ttl")) {
       const item = entries.get(ttl.closest("[data-service]").dataset.service);
@@ -59,16 +107,19 @@ export function renderPublicServices(root, signal, force = false) {
     }
   }, 60_000);
   signal.addEventListener("abort", () => clearInterval(clock), { once: true });
-  mountPiProviders(refresh, signal);
 
   async function load(force = false) {
     refresh.disabled = true;
     grid.inert = true;
     try {
-      const { services } = await api("/api/services?plugins=1" + (force ? "&refresh=1" : ""), { signal });
+      const response = await api("/api/services?plugins=1" + (force ? "&refresh=1" : ""), { signal });
       if (signal.aborted) return;
-      entries = new Map(services.map(item => [item.id, item]));
-      paint();
+      ({ owner, mode } = response);
+      root.querySelector(".plugin-owner").hidden = owner;
+      if (!owner) receipts.clear();
+      entries = new Map(response.services.map(item => [item.id, item]));
+      if (account && owner) managePi(account);
+      else paint();
     } catch (error) {
       if (!signal.aborted) summary.textContent = error.message;
     } finally { refresh.disabled = false; grid.inert = false; }
@@ -76,16 +127,96 @@ export function renderPublicServices(root, signal, force = false) {
 
   function paint() {
     const services = [...entries.values()];
-    const healthy = services.filter(item => item.status === "green").length;
-    summary.textContent = `${services.length} 项 · ${healthy} 正常 · ${services.length - healthy} 待查看`;
-    grid.innerHTML = services.map(renderServiceCard).join("");
+    summary.textContent = (mode === "company" ? "公司模式" : "开源模式") + " · " + services.length + " 个插件";
+    const company = services.filter(item => !item.options);
+    const expanded = grid.querySelector(".company-plugins")?.open;
+    grid.innerHTML = services.filter(item => item.options).map(item => {
+      if (item.id === "pi") return renderServiceCard(item, owner);
+      const option = item.options[0];
+      return pluginCard(item, option, owner, receipts.get(option.provider), trial?.provider === option.provider);
+    }).join("") + (company.length ? `<details class="company-plugins"${expanded ? " open" : ""}>
+      <summary>公司运维 · ${company.length} 项</summary>
+      <div class="services-grid">${company.map(item => renderServiceCard(item, owner)).join("")}</div></details>` : "");
+    refresh.disabled = Boolean(trial);
+    if (trial) for (const control of grid.querySelectorAll('select, button:not([data-action="cancel"])')) control.disabled = true;
   }
 
-  refresh.onclick = () => load(true);
+  function managePi(initial) {
+    clearInterval(clock);
+    const item = entries.get("pi");
+    openPiProviders(root, signal, {
+      accounts: item.options, initial, back: () => renderPublicServices(root, signal, false, receipts),
+      renderAccount(target, option) {
+        const model = root.querySelector("#piModel");
+        const repaint = () => {
+          const receipt = receipts.get(option.provider);
+          target.innerHTML = pluginCard(item, option, owner, receipt?.model === model.value ? receipt : null, Boolean(trial));
+          for (const control of root.querySelectorAll("[data-close], [data-new], select")) control.disabled = Boolean(trial);
+          const button = root.querySelector("[data-default]");
+          if (button) button.hidden = Boolean(trial);
+        };
+        model.addEventListener("change", repaint);
+        target.onclick = event => {
+          const button = event.target.closest("button[data-action]");
+          if (button) pluginAction(button, item, option, repaint);
+        };
+        repaint();
+      },
+    });
+  }
+
+  async function tryOnce(item, option, repaint) {
+    const { provider, question, purpose, label } = option;
+    const model = item.id === "pi" ? root.querySelector("#piModel").value : undefined;
+    acting = true;
+    try {
+      if (!await showConfirm({ title: "使用 " + label + (model ? " · " + model : "") + (question ? " 试问" : " 试读"),
+        message: question ? "只发送以下问题，可能消耗额度。「" + question + "」" : purpose,
+        confirmText: question ? "发送试问" : "只读一次" }) || signal.aborted) return;
+      const controller = new AbortController();
+      trial = { provider, controller };
+      receipts.set(provider, { model, ttlText: "正在验证…", status: "yellow" });
+      repaint();
+      const result = await api("/api/services/" + item.id + "/action", {
+        method: "POST", signal: AbortSignal.any([signal, controller.signal]),
+        body: JSON.stringify({ action: "try", provider, model, confirm: true }),
+      });
+      receipts.set(provider, { ...result, model });
+    } catch (error) {
+      receipts.set(provider, { model, ttlText: trial?.controller.signal.aborted ? "已取消 · 可重试" : "验证失败",
+        status: "yellow", hint: error.name === "AbortError" ? "" : error.message });
+    } finally { trial = null; acting = false; if (!signal.aborted) repaint(); }
+  }
+
+  async function pluginAction(button, item, option, repaint) {
+    const action = button.dataset.action;
+    if (action === "cancel") return trial?.controller.abort();
+    if (acting) return;
+    if (action === "manage") return managePi();
+    if (action === "copy") {
+      try {
+        await navigator.clipboard.writeText(button.parentNode.querySelector("code").textContent);
+        showToast("命令已复制", "success");
+      } catch { showToast("请手动复制旁边的命令", "error"); }
+      return;
+    }
+    if (action === "try") return tryOnce(item, option, repaint);
+    receipts.delete(option.provider);
+    const back = () => renderPublicServices(root, signal, true, receipts, item.id === "pi" ? option.provider : undefined);
+    if (action === "detect") return item.id === "pi" ? back() : load(true);
+    if (action === "login") {
+      clearInterval(clock);
+      return openPluginLogin(root, { ...item, ...option }, signal, back);
+    }
+  }
+
+  refresh.onclick = () => { receipts.clear(); load(true); };
   grid.onclick = async event => {
     const button = event.target.closest("button[data-action]");
     const item = entries.get(button?.closest("[data-service]")?.dataset.service);
-    if (!item || acting) return;
+    if (!item) return;
+    if (item.options) return pluginAction(button, item, item.options[0], paint);
+    if (acting) return;
     const action = button.dataset.action;
     if (action === "password_login") return openPasswordLogin(root, item, signal, load);
     if (action === "start_qr_login") {
@@ -94,9 +225,9 @@ export function renderPublicServices(root, signal, force = false) {
     }
     if (action === "start_pi_login") {
       clearInterval(clock);
-      return openPiLogin(root, item, signal);
+      return openPluginLogin(root, item, signal, () => renderPublicServices(root, signal, true));
     }
-    const managed = action === "probe_now" || action === "renew_session" || action === "verify_connection";
+    const managed = action === "probe_now" || action === "renew_session";
     const verb = managed ? button.textContent : CONTROLS[action];
     if (!verb) return;
     acting = true;
@@ -107,14 +238,6 @@ export function renderPublicServices(root, signal, force = false) {
       for (const control of root.querySelectorAll("button")) control.disabled = true;
       button.textContent = action === "probe_now" ? "探活中…" : action === "renew_session" ? "续期中…" : "执行中…";
       const url = "/api/services/" + encodeURIComponent(item.id);
-      if (action === "verify_connection") {
-        const result = await post(url, action, signal);
-        if (!signal.aborted) {
-          entries.set(item.id, { ...item, hint: "", ...result, statusLabel: result.ttlText });
-          paint();
-        }
-        return;
-      }
       try {
         await post(url, action, signal);
         if (!signal.aborted) showToast(`${item.name} · ${verb}完成`, "success");
@@ -316,24 +439,25 @@ async function openQr(root, item, tabSignal) {
   }
 }
 
-async function openPiLogin(root, item, tabSignal) {
+async function openPluginLogin(root, item, tabSignal, back) {
   const controller = new AbortController();
   const { signal } = controller;
   const url = "/api/services/" + encodeURIComponent(item.id);
-  const command = `pi auth login ${item.provider} --no-browser`;
+  const isPi = item.id === "pi" || item.controlLevel === "green_pi_login";
+  const command = item.login || `pi auth login ${item.provider} --no-browser`;
   const send = (action, data, keepalive = false) => api(url + "/action", {
-    method: "POST", body: JSON.stringify({ action, ...data }), keepalive,
+    method: "POST", body: JSON.stringify({ action, provider: item.provider, ...data }), keepalive,
   });
   let timer, nonce;
   const cancel = () => {
-    if (nonce) send("cancel_pi_login", { nonce }, true).catch(() => {});
+    if (nonce) send(isPi ? "cancel_pi_login" : "cancel_login", { nonce }, true).catch(() => {});
     nonce = null;
   };
   tabSignal.addEventListener("abort", () => controller.abort(), { once: true, signal });
   window.addEventListener("pagehide", () => controller.abort(), { once: true, signal });
   signal.addEventListener("abort", () => { clearTimeout(timer); cancel(); }, { once: true });
   root.innerHTML = `<section class="service-qr">
-    <header class="services-toolbar"><h3>Pi 账号登录</h3><button class="sm" id="piLoginBack">返回插件</button></header>
+    <header class="services-toolbar"><h3>${esc(item.label || item.name)} · 官方授权</h3><button class="sm" id="piLoginBack">取消并返回${item.id === "pi" ? " Pi" : "插件"}</button></header>
     <p>${esc([item.name, item.purpose].filter(Boolean).join(" · "))}</p>
     <p id="piLoginStatus" role="status">正在启动官方登录…</p>
     <p><a id="piAuthorizationUrl" target="_blank" rel="noopener noreferrer" hidden>打开官方授权页面</a></p>
@@ -353,7 +477,7 @@ async function openPiLogin(root, item, tabSignal) {
   const submit = form.querySelector("button");
   root.querySelector("#piLoginBack").onclick = () => {
     controller.abort();
-    renderPublicServices(root, tabSignal, true);
+    back();
   };
   root.querySelector("#piCopyLogin").onclick = async () => {
     try {
@@ -374,7 +498,7 @@ async function openPiLogin(root, item, tabSignal) {
   };
   async function poll() {
     try {
-      const data = await api(url + "/qr", { signal, headers: { "X-Pi-Login-Nonce": nonce } });
+      const data = await api(url + "/qr?provider=" + encodeURIComponent(item.provider), { signal, headers: { "X-Pi-Login-Nonce": nonce } });
       if (signal.aborted) return;
       const authorizing = data.status === "authorizing";
       link.hidden = !authorizing || !data.authorizationUrl;
@@ -385,7 +509,8 @@ async function openPiLogin(root, item, tabSignal) {
       form.hidden = !authorizing || !data.acceptsCallback;
       if (data.status === "logged_in") {
         nonce = null;
-        label.textContent = "已登录";
+        root.querySelector("#piLoginBack").textContent = item.id === "pi" ? "返回 Pi" : "返回插件";
+        label.textContent = "已登录，请返回插件验证。";
         label.dataset.status = "green";
         label.classList.add("service-status");
         return;
@@ -408,7 +533,7 @@ async function openPiLogin(root, item, tabSignal) {
     }
   }
   try {
-    ({ nonce } = await send("start_pi_login"));
+    ({ nonce } = await send(isPi ? "start_pi_login" : "start_login"));
     if (signal.aborted) cancel();
     else await poll();
   } catch (error) {

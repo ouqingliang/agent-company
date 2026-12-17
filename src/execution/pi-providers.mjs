@@ -134,6 +134,28 @@ export function listPiProviders(env) {
   return { providers, protocols };
 }
 
+export const hasPiModel = (models, provider, id) => validProvider(provider) && modelId(id) &&
+  models.some(m => m.provider === provider && m.id === id && !m.legacy);
+
+// Pi stores its default as a pair. Only project a pair from the public catalog.
+export function piDefaults(env, models) {
+  const dir = piAgentDir(env);
+  if (!checkDirectory(dir)) return;
+  const { defaultProvider, defaultModel } = read(dir, "settings.json");
+  if (hasPiModel(models, defaultProvider, defaultModel)) {
+    return { defaultProvider, defaultModel };
+  }
+}
+
+export function savePiDefault(env, body, models) {
+  const { provider, model } = body;
+  requireValue(only(body, ["action", "provider", "model"]) && hasPiModel(models, provider, model), "请选择该服务商目录中的可用模型");
+  update(piAgentDir(env), "settings.json", data => {
+    data.defaultProvider = provider;
+    data.defaultModel = model;
+  });
+}
+
 export function savePiProvider(env, body) {
   const { action, provider, apiKey } = body || {};
   const builtin = builtins.includes(provider);
@@ -151,6 +173,11 @@ export function savePiProvider(env, body) {
     requireValue(literal(apiKey) || reuse, "请输入有效的 API Key，不支持命令或变量");
   }
 
+  const settings = read(dir, "settings.json");
+  if (provider === settings.defaultProvider && settings.defaultModel) {
+    requireValue(action !== "delete" && (builtin || (Array.isArray(body.models) &&
+      body.models.some(m => m?.id === settings.defaultModel))), "请先切换 Pi 默认模型，再删除当前模型或凭据");
+  }
   if (builtin) {
     update(dir, "auth.json", auth => {
       requireValue(!describe(provider, auth[provider]).readonly, "已有凭据由 Pi 管理");

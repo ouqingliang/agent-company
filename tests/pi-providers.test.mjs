@@ -11,7 +11,7 @@ import { getRuntimeCatalog } from "../src/execution/runtime-catalog.mjs";
 import { listPiProviders, savePiProvider } from "../src/execution/pi-providers.mjs";
 import { runPiWorker } from "../src/execution/adapters/pi-adapter.mjs";
 import { piModel } from "../src/execution/pi-runtime.mjs";
-import { applyProviderChange, getModelOptions, getThinkingOptions } from "../ui/js/role-form-model.js";
+import { applyRuntimeChange, applyProviderChange, getModelOptions, getThinkingOptions } from "../ui/js/role-form-model.js";
 import { piModelRow } from "../ui/js/views/pi-providers.js";
 
 function fixture(t) {
@@ -198,6 +198,38 @@ test("owner API checks local readiness, preserves OAuth and rejects anonymous, w
   assert.ok(read("auth").deepseek.key === secrets.at(-1));
   await call(200, { action: "check", provider: "deepseek" });
   assert.equal((await call(200, spec)).status, "unavailable");
+  const preferred = { action: "default", provider: spec.provider, model: spec.models[0].id };
+  write("settings", { retry: { enabled: false } });
+  await call(401, preferred, {});
+  await call(403, preferred, { Authorization: "Bearer " + worker });
+  await call(403, preferred, { ...headers, origin: "https://other.example.org" });
+  await call(400, { ...preferred, model: "deepseek-flash" });
+  await call(400, { ...preferred, apiKey: key });
+  await call(400, { action: "default", provider: "openai", model: "gpt-6.3-astra" });
+  assert.deepEqual(read("settings"), { retry: { enabled: false } });
+  await call(200, preferred);
+  assert.deepEqual(read("settings"), { retry: { enabled: false }, defaultProvider: spec.provider, defaultModel: preferred.model });
+  assert.equal(fs.statSync(file("settings")).mode & 0o777, 0o600);
+  const draft = { runtime: "codex", provider: "openai-codex", model: "gpt-6.3-astra", thinking: "max" };
+  const select = () => applyRuntimeChange(draft, "pi", getRuntimeCatalog({}, env));
+  assert.deepEqual([select().provider, select().model, select().thinking], [spec.provider, preferred.model, "off"]);
+  await call(200, { id: "pi-default", runtime: "pi", reportsTo: "ceo" }, undefined, "/api/roles");
+  const created = app.registry.get("pi-default");
+  assert.deepEqual([created.provider, created.model, created.thinking], [spec.provider, preferred.model, "off"]);
+  await call(400, { action: "delete", provider: spec.provider });
+  await call(400, { ...spec, models: [{ id: "other" }] });
+  await call(200, { action: "default", provider: "deepseek", model: "deepseek-v4-pro" });
+  assert.equal(select().model, "deepseek-v4-pro");
+  assert.equal(applyProviderChange(select(), "openai-codex", getRuntimeCatalog({}, env)).model, "gpt-6.3-astra");
+  await call(400, { action: "delete", provider: "deepseek" });
+  const ultra = { action: "default", provider: "google-ai-ultra", model: "gemini-4-neon" };
+  fs.writeFileSync(path.join(root, "services.json"), JSON.stringify({ services: [{ id: "pi-google-ai-ultra", controlLevel: "red_readonly" }] }));
+  await call(400, ultra);
+  fs.unlinkSync(path.join(root, "services.json"));
+  await call(200, ultra);
+  assert.equal(app.registry.get("pi-default").model, preferred.model);
+  assert.equal(select().model, "gemini-4-neon");
+  assert.deepEqual(read("auth")["google-ai-ultra"], auth["google-ai-ultra"]);
   fs.writeFileSync(cli, `#!${process.execPath}
     const data = require("node:fs").readFileSync(process.env.PI_CODING_AGENT_DIR + "/auth.json", "utf8");
     console.error(data);

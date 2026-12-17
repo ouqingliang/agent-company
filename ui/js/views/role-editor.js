@@ -234,7 +234,10 @@ export function renderRoleEditor(container, emp, { onSaved }) {
   // The plugins dialog can open over an unsaved role. Refresh just its model controls.
   edProvider.addEventListener("pi-catalog", () => {
     catalog = store.runtimeCatalog;
-    if (formState.runtime === "pi") syncCapabilityControls();
+    if (formState.runtime === "pi") {
+      formState = applyModelChange(formState, formState.model, catalog);
+      syncCapabilityControls();
+    }
   });
   edRuntime.onchange = () => {
     formState = applyRuntimeChange(formState, edRuntime.value, catalog);

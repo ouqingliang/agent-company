@@ -571,6 +571,15 @@ body.resizing { user-select: none; cursor: col-resize; }
 }
 .service-card { display: flex; flex-direction: column; min-width: 0; gap: 7px; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); overflow-wrap: anywhere; }
 .service-head { align-items: baseline; }
+.plugin-card .service-actions { margin-top: auto; }
+.company-plugins { grid-column: 1 / -1; }
+.company-plugins summary { cursor: pointer; font-size: 13px; padding-block: 8px; }
+.plugin-mode, .plugin-owner, .plugin-card details, .plugin-card a { font-size: 12px; line-height: 1.7; }
+.plugin-mode[open] { flex-basis: 100%; order: 1; }
+.plugin-mode summary, .plugin-card summary, .plugin-owner summary { cursor: pointer; color: var(--muted); }
+.plugin-card code { user-select: all; }
+.plugin-card a, #piAuthorizationUrl { color: #87c6ff; text-underline-offset: 3px; }
+.plugin-card strong { color: var(--text); }
 .service-head h4 { margin: 0; font-size: 15px; }
 .service-card .service-purpose { color: var(--text); line-height: 1.5; }
 .service-sites { display: flex; flex-wrap: wrap; gap: 5px; list-style: none; margin-block: 4px; }
@@ -1217,8 +1226,8 @@ button.org-orb {
   .chat-activity[open] .activity-preview { display: none; }
 }
 
-.pi-providers { color: var(--text); background: var(--panel); width: min(760px, 94vw); max-height: 90vh; padding: 20px; margin: auto; border: 1px solid var(--border); border-radius: 12px; }
-.pi-providers::backdrop { background: rgb(5 9 18 / 70%); }
+.pi-providers { color: var(--text); max-width: 760px; margin: auto; overflow-wrap: anywhere; }
+.pi-default { border-top: 1px solid var(--border); padding-top: 8px; margin-top: 12px; }
 .pi-providers p, .pi-providers label { color: var(--muted); font-size: 12px; line-height: 1.6; }
 .pi-providers p { margin-block: 10px; }
 .pi-providers fieldset { min-width: 0; border: 0; }

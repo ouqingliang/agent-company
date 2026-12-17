@@ -1,4 +1,4 @@
-import { piCatalogModels } from "./pi-providers.mjs";
+import { piCatalogModels, piDefaults } from "./pi-providers.mjs";
 import { ASTRA, defaultGptModel, selectedModel } from "../shared/model-id.mjs";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -185,8 +185,19 @@ function loadPiCatalog(codexModels, env) {
   const ultra = withIds("google-ai-ultra", ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"]);
   const codex = withProvider("openai-codex", codexModels);
   const apiModels = withIds("google", ["gemini-3.8-flash", "gemini-4-neon", "gemini-4-hydrogen"]);
-  const builtins = [...codex, ...ultra, ...withIds("openai", ["gpt-6.1-terra", "gpt-6-luna", ASTRA]),
-    ...apiModels, ...withProvider("google-vertex", apiModels)];
+  const openai = withIds("openai", ["gpt-6.1-terra", "gpt-6-luna", ASTRA]);
+  for (const model of openai) {
+    if (model.id === ASTRA) model.legacy = true;
+    else Object.assign(model, { api: "openai-responses", reasoning: true, contextWindow: 272000, maxTokens: 128000, supportedThinking: [...PI_THINKING, "max"] });
+  }
+  const vertex = withProvider("google-vertex", apiModels);
+  for (const model of [...apiModels, ...ultra]) {
+    const extended = ["gemini-4-neon", "gemini-4-hydrogen"].includes(model.id);
+    Object.assign(model, { api: model.provider === "google" ? "google-generative-ai" : "google-interactions",
+      reasoning: true, contextWindow: 1048576, maxTokens: 65536, supportedThinking: extended ? PI_THINKING : GEMINI_THINKING });
+  }
+  const builtins = [...codex, ...ultra, ...openai,
+    ...apiModels, ...vertex];
   const key = model => JSON.stringify([model.provider, model.id]);
   const models = new Map(builtins.map(model => [key(model), model]));
   // Common API-key models from the bundled Pi catalog. Provider + model ID is the identity.
@@ -205,7 +216,9 @@ function loadPiCatalog(codexModels, env) {
     const levels = model.reasoning ? ["off", "low", "medium", "high"] : ["off"];
     models.set(key(model), { defaultThinking: "off", supportedThinking: levels, ...model });
   }
-  return { providers: [...providers], models: [...models.values()] };
+  const catalog = { providers: [...providers], models: [...models.values()] };
+  try { catalog.defaults = piDefaults(env, catalog.models); } catch { /* Keep serving models if settings are invalid. */ }
+  return catalog;
 }
 
 export function getRuntimeCatalog(companyConfig = {}, env = process.env, { probeLiveCli = false, backgroundRefresh = false } = {}) {
@@ -251,6 +264,7 @@ export function getRuntimeCatalog(companyConfig = {}, env = process.env, { probe
       defaultProvider: "openai-codex",
       providers: piLoaded.providers,
       defaultModel: ASTRA,
+      ...piLoaded.defaults,
       defaultThinking: "off",
       models: piLoaded.models,
       supportedThinking: [...PI_THINKING, "max"],

@@ -120,6 +120,13 @@ export async function handleEntityRoutes({
       return true;
     }
     const catalog = getRuntimeCatalog(configStore.loadConfig(), configStore.loadLocalEnv(), { probeLiveCli: false });
+    const pi = catalog.runtimes.pi;
+    if (!prev && roleSpec.runtime === "pi" && roleSpec.model === undefined &&
+        (!roleSpec.provider || roleSpec.provider === pi.defaultProvider)) {
+      roleSpec.provider = pi.defaultProvider;
+      roleSpec.model = pi.defaultModel;
+      roleSpec.thinking ??= pi.defaultThinking;
+    }
     const validation = validateRoleRuntimeConfig(roleSpec, catalog);
     if (!validation.ok) {
       sendJson(res, 400, { error: validation.errors.join("；"), errors: validation.errors });

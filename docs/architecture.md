@@ -47,13 +47,14 @@ The organization view reads role metrics using the configured company name. Set 
 
 ## Plugins
 
-**系统 → 插件** loads `GET /api/services?plugins=1` on demand. The original `/api/services` lists only company entries. Both accept `refresh=1`. The plugin view appends built-ins from `src/services/plugins.mjs` after merging company files. A company ID takes precedence, and an existing `pi_auth` provider keeps its own ID, status and login controls. No migration or installer runs.
+**系统 → 插件** loads `GET /api/services?plugins=1` on demand. The four runtimes and Lark appear first. Company operations expand below them. The same registry supplies active company entries, checks, permissions and actions. The original `/api/services` lists active company entries under their configured IDs. Both support `refresh=1` and invalidate cached lists when either parsed configuration changes, even for writes with identical timestamps.
 
-Add a card to `services.json` in the company directory. This example shows the last result of an existing scheduler check.
+Add a service to the company’s `services.json`. This example displays the last result from an existing scheduler check.
 
 ```json
 {
   "schemaVersion": 1,
+  "mode": "company",
   "services": [
     { "id": "backup", "name": "Backup", "purpose": "Latest scheduled backup check",
       "probe": { "type": "precheck_plugin", "checkName": "backup" } }
@@ -61,15 +62,19 @@ Add a card to `services.json` in the company directory. This example shows the l
 }
 ```
 
-The existing `checks/` and `tools/` contracts still apply. `services.local.json` can override labels and read-only settings or restrict control. It cannot grant commands or change trusted scripts. New built-ins supply an ID, name and a fixed check that returns a status, a short label (`ttlText`) and an optional `hint`. Keep raw CLI output out of the API. Only an authenticated console owner can invoke actions through `POST /api/services/<id>/action`.
+With no mode, existing entries select company mode and an empty directory selects open mode. Set `mode` to `open` in either file to disable company entries. Restore the previous value and refresh to switch back. A service with `enabled: false` in either file stays out of both lists, probes and actions. To retire a service, remove its entries from both files. Back up both before migration. Restoring those files reverses the change. Switching modes leaves running processes alone.
 
-| Built-in | What the card checks |
+The `checks/` and `tools/` contracts still apply. `services.local.json` can override labels and read-only settings or restrict control. It cannot grant commands or change trusted scripts. Reserve `lark`, `codex`, `agy`, `pi` and `gemini` for the core plugins. The panel groups existing `pi_auth` providers and CLI aliases into their respective cards. Configured Pi login endpoints remain available until their entries are removed.
+
+| Plugin | Owner workflow |
 | --- | --- |
-| `lark` | `lark-cli auth status --json` distinguishes user and bot identity. **连通体检** adds `--verify` for a network check. |
-| `codex` | `codex login status` checks login independently of cached quota receipts. A receipt can predate the current login. |
-| `pi-google-ai-ultra`, `pi-openai-codex` | Pi checks each provider with `--no-refresh`. Linux console login uses the existing owner-only OAuth session. |
-| `antigravity-cli` | `agy login --status` checks the primary Google runtime. |
-| `gemini-cli` | The separate Gemini adapter checks CLI version and local configuration metadata. Only the interactive CLI can confirm login. |
+| Feishu / Lark | If unconfigured, run `lark-cli config init --new` on the server and finish setup yourself. Authorize with `lark-cli auth login --scope calendar:calendar.calendar:readonly` or the card. The read action returns the first page count only. |
+| Codex | Start device login from the card or run `codex login --device-auth`. A historical quota receipt has its own timestamp. Only the trial checks an actual answer. |
+| Pi | Select Google AI Ultra or OpenAI Codex. Linux uses Pi’s native OAuth flow. On other platforms use the provider command on the card. Login checks use `--no-refresh`. |
+| Agy | Run `agy login --no-browser` on the server for Antigravity. |
+| Gemini | Run `gemini` and enter `/auth`. Complete authorization in the official flow, then try the selected tool. A version check alone leaves it unverified. |
+
+Only an authenticated console owner can invoke `POST /api/services/<id>/action`. In-console authorization uses a short-lived session tied to the selected provider and a nonce. Only the user confirms on the official site. The trial accepts `action: "try"`, a fixed provider ID and `confirm: true`. Pi OAuth trials also accept a model from that provider’s catalog. The server runs one fixed read or arithmetic prompt in an empty temporary directory. The model call may consume quota. The UI displays only a numeric answer, a short status and the verification time for the current selection. Refresh clears trial results. Raw CLI diagnostics stay out of responses. To add a built-in, define its choices, fixed check and allowed action in `src/services/plugins.mjs`.
 
 ## Network and client trust
 
@@ -79,8 +84,8 @@ Windows installation packages contain the Electron client and connect to an exis
 
 ## Pi credentials and models
 
-Google AI Ultra and OpenAI Codex use the existing owner-confirmed Pi OAuth flow. **系统 → 插件 → Pi · API Key 与模型** manages API keys separately. GET and POST on `/api/pi/providers` require an authenticated console owner. Browser writes also require same-origin JSON. The list returns public fields and configuration flags. Saving or checking calls `pi auth check --provider … --json --no-refresh` and reports local readiness. Only a model call can confirm remote access and quota.
+**系统 → 插件 → Pi → 登录与模型设置** offers Google AI Ultra and OpenAI Codex OAuth, built-in API keys and custom services in a single picker. GET and POST on `/api/pi/providers` require an authenticated console owner. Browser writes also require same-origin JSON. The list returns public fields and configuration flags. Saving or checking calls `pi auth check --provider … --json --no-refresh` and reports local readiness. Only a model call can confirm remote access and quota.
 
-The server uses Pi's agent directory (`PI_CODING_AGENT_DIR` or `~/.pi/agent`). All roles running under that Pi profile share credentials. Built-in DeepSeek, OpenAI, Anthropic and Google keys use `auth.json`. A custom provider keeps its key and models together in `models.json`. Each edit replaces one file atomically with mode `0600` on POSIX. OAuth, command-based keys and advanced settings are protected from editing. Use a separate provider ID for a different endpoint. Only HTTPS and local loopback HTTP endpoints are accepted.
+The server uses Pi's agent directory (`PI_CODING_AGENT_DIR` or `~/.pi/agent`). All roles running under that Pi profile share credentials. Built-in DeepSeek, OpenAI, Anthropic and Google keys use `auth.json`. A custom provider keeps its key and models together in `models.json`. The default action stores a validated `defaultProvider` and `defaultModel` pair in Pi’s `settings.json`. This also sets the selection for new Pi roles. Existing roles keep their explicit choices. Switch defaults before deleting the active model or key. Each edit replaces one file atomically with mode `0600` on POSIX. OAuth, command-based keys and advanced settings are protected from editing. Use a separate provider ID for a different endpoint. Only HTTPS and local loopback HTTP endpoints are accepted.
 
 Custom providers support `openai-completions`, `openai-responses`, `anthropic-messages` and `google-generative-ai`. Each model has an ID, display name, reasoning flag, context window and output limit in tokens. The role editor refreshes this catalog after changes. Workers pass the selected provider and model to Pi RPC. Pi resolves credentials on the server. For stored literal keys, a Pi extension masks echoed credentials at `message_end` before Pi appends to the session. The worker also filters RPC events and errors. Deleting a key removes the stored entry. Independently configured environment credentials may still be available to Pi.

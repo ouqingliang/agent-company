@@ -14,8 +14,35 @@ const stale = () => fail(409, "登录会话已失效，请重新打开登录");
 const live = session => session?.child.pid > 0 && session.child.exitCode === null && session.child.signalCode === null;
 const shellQuote = arg => "'" + arg.replaceAll("'", "'\\''") + "'";
 
-function terminalPrompt(line, provider) {
+// Keep credentials and unrelated console settings out of child environments.
+export function cliEnv(source = process.env) {
+  const env = { LARKSUITE_CLI_NO_UPDATE_NOTIFIER: "1", LARKSUITE_CLI_NO_SKILLS_NOTIFIER: "1" };
+  for (const key of ["PATH", "Path", "HOME", "USERPROFILE", "SystemRoot", "APPDATA", "LOCALAPPDATA", "TMPDIR", "LANG",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+    "CODEX_HOME", "PI_CODING_AGENT_DIR", "AGENT_COMPANY_CODE_DIR", "LARK_CLI_CONFIG_DIR"]) {
+    if (source[key] != null) env[key] = source[key];
+  }
+  for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]) {
+    if (!source[key] || !URL.canParse(source[key])) continue;
+    const url = new URL(source[key]);
+    if (/^https?:$/.test(url.protocol) && !url.username && !url.password && url.href === url.origin + "/") env[key] = url.origin;
+  }
+  return env;
+}
+
+function terminalPrompt(line, provider, session) {
   const clean = stripVTControlCharacters(line).trim();
+  if (provider === "codex") {
+    const url = "https://auth.openai.com/codex/device";
+    if (clean.split(/\s+/).at(-1) === url) session.device = true;
+    return session.device && /^[A-Z0-9]{4}-[A-Z0-9]{4,5}$/.test(clean) ? { url, deviceCode: clean } : null;
+  }
+  if (provider === "lark") {
+    if (!/^https:\/\/(?:accounts|open)\.(?:feishu\.cn|larksuite\.com)\/[^\s"<>]+$/.test(clean)) return null;
+    const url = new URL(clean);
+    if (url.hash || [...url.searchParams.keys()].some(k => /token|secret|device_code|password|redirect/i.test(k))) return null;
+    return { url: url.href };
+  }
   if (provider === "openai-codex") {
     const device = /^Open (https:\/\/auth\.openai\.com\/codex\/device) and enter code: ([A-Z0-9-]{4,24})$/i.exec(clean);
     return device ? { url: device[1], deviceCode: device[2] } : null;
@@ -87,58 +114,71 @@ export function getPiLoginState(ctx, provider, nonce) {
 }
 
 export async function runPiLogin(ctx, provider, action, body, invalidate) {
+  if (action !== "start_pi_login") return runCliLogin(ctx, provider, action, body, invalidate);
+  if (process.platform !== "linux") return fail(501, "内嵌登录需要 Linux 服务器，请使用终端命令");
+  const env = { ...cliEnv(ctx.env), NO_COLOR: "1", TERM: "dumb" };
+  const userDir = env.HOME || os.homedir();
+  const configuredDir = env.PI_CODING_AGENT_DIR || path.join(userDir, ".pi", "agent");
+  const agentDir = path.resolve(ctx.paths.codeDir, configuredDir.replace(/^~(?=\/|$)/, () => userDir));
+  env.PI_CODING_AGENT_DIR = agentDir;
+  if (!await privateAuthFile(agentDir, true)) return fail(403, "Pi auth.json 必须是权限为 0600 的普通文件");
+  const bin = ctx.companyConfig?.runtimeDefaults?.piBin;
+  const [file, args] = piCommand(bin, ["auth", "login", provider, "--no-browser"], env);
+  // Pi requires a TTY. script owns the PTY and forwards termination; there is no transcript.
+  return runCliLogin(ctx, provider, "start_login", body, invalidate, {
+    bin: "script", args: ["-qef", "-E", "never", "-c", "exec " + [file, ...args].map(shellQuote).join(" "), "/dev/null"],
+    env: { ...env, SHELL: "/bin/sh" }, verify: async () => {
+      const result = await checkPiProviderAuth(bin, provider, env);
+      return result.status === "ready" && await privateAuthFile(agentDir);
+    },
+  });
+}
+
+// Share the short-lived, nonce-bound session. Only a validated public prompt reaches the owner.
+export async function runCliLogin(ctx, provider, action, body, invalidate, command) {
   const session = sessions.get(ctx.paths);
-  if (action === "start_pi_login") {
+  if (action === "start_login" && command) {
     if (session?.status === "cancelled" || session?.status === "failed") await waitForChildClose(session.child);
-    else if (live(session) || session?.status === "checking") return fail(409, "已有 Pi 登录正在进行");
-    if (process.platform !== "linux") return fail(501, "内嵌登录需要 Linux 服务器，请使用终端命令");
-    const env = { ...process.env, ...ctx.env, NO_COLOR: "1", TERM: "dumb" };
-    const userDir = env.HOME || os.homedir();
-    const configuredDir = env.PI_CODING_AGENT_DIR || path.join(userDir, ".pi", "agent");
-    const agentDir = path.resolve(ctx.paths.codeDir, configuredDir.replace(/^~(?=\/|$)/, () => userDir));
-    env.PI_CODING_AGENT_DIR = agentDir;
-    if (!await privateAuthFile(agentDir, true)) return fail(403, "Pi auth.json 必须是权限为 0600 的普通文件");
-    if (sessions.get(ctx.paths) !== session) return fail(409, "已有 Pi 登录正在进行");
-    const bin = ctx.companyConfig?.runtimeDefaults?.piBin;
-    const [file, args] = piCommand(bin, ["auth", "login", provider, "--no-browser"], env);
-    // Pi requires a TTY. script owns the PTY and forwards termination; there is no transcript.
-    const child = spawnWorkerProcess("script", ["-qef", "-E", "never", "-c",
-      "exec " + [file, ...args].map(shellQuote).join(" "), "/dev/null"], {
-      cwd: ctx.paths.codeDir, env: { ...env, SHELL: "/bin/sh" }, stdio: ["pipe", "pipe", "ignore"],
+    else if (live(session) || session?.status === "checking") return fail(409, "已有登录正在进行");
+    if (sessions.get(ctx.paths) !== session) return fail(409, "已有登录正在进行");
+    const child = spawnWorkerProcess(command.bin, command.args, {
+      cwd: ctx.paths.codeDir, env: command.env, stdio: ["pipe", "pipe", "pipe"],
     });
     const current = { nonce: randomUUID(), provider, child, deadline: Date.now() + 5 * 60_000, status: "starting" };
     sessions.set(ctx.paths, current);
     keepAlive(current);
-    let buffer = "";
     child.stdin.on("error", () => {});
-    child.stdout.setEncoding("utf8").on("data", chunk => {
-      if (current.status !== "starting") return;
-      buffer += chunk;
-      let eol;
-      while ((eol = buffer.indexOf("\n")) !== -1) {
-        const prompt = terminalPrompt(buffer.slice(0, eol), provider);
-        buffer = buffer.slice(eol + 1);
-        if (!prompt) continue;
-        buffer = "";
-        current.prompt = prompt;
-        current.status = "authorizing";
-        break;
-      }
-      if (buffer.length > 8192) buffer = "";
-    });
+    for (const stream of [child.stdout, child.stderr]) {
+      let buffer = "";
+      stream.setEncoding("utf8").on("data", chunk => {
+        if (current.status !== "starting") return;
+        buffer += chunk;
+        let eol;
+        while ((eol = buffer.indexOf("\n")) !== -1) {
+          const prompt = terminalPrompt(buffer.slice(0, eol), provider, current);
+          buffer = buffer.slice(eol + 1);
+          if (!prompt) continue;
+          buffer = "";
+          current.prompt = prompt;
+          current.status = "authorizing";
+          break;
+        }
+        if (buffer.length > 8192) buffer = "";
+      });
+    }
     child.on("error", () => end(current, "failed"));
     child.on("close", async code => {
       if (current.status === "cancelled" || current.status === "failed") return;
       end(current, code === 0 ? "checking" : "failed");
       if (code === 0) {
-        const result = await checkPiProviderAuth(bin, provider, env);
-        const ready = result.status === "ready" && await privateAuthFile(agentDir);
+        const ready = await command.verify().catch(() => false);
         if (current.status === "checking") end(current, ready ? "logged_in" : "failed");
       }
       invalidate();
     });
     return reply({ nonce: current.nonce, status: current.status });
   }
+  if (action === "cancel_login") action = "cancel_pi_login";
   if (action !== "submit_pi_login" && action !== "cancel_pi_login") return fail(400, "不支持的 Pi 登录操作");
   if (!live(session) || session.provider !== provider || body?.nonce !== session.nonce ||
       session.deadline <= Date.now() || !["starting", "authorizing", "verifying"].includes(session.status)) return stale();
