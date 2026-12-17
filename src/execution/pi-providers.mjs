@@ -196,14 +196,12 @@ export function piCatalogModels(env) {
 
 // Some providers include the submitted key in an error. Scrub before emitting RPC events.
 export function piRedactor(env, provider) {
-  const identity = value => value;
-  if (!validProvider(provider) || reserved.has(provider)) return identity;
+  if (!validProvider(provider) || reserved.has(provider)) return;
   try {
     const dir = piAgentDir(env);
-    if (!checkDirectory(dir)) return identity;
+    if (!checkDirectory(dir)) return;
     const auth = read(dir, "auth.json")[provider];
     const key = auth?.type === "api_key" ? auth.key : read(dir, "models.json").providers?.[provider]?.apiKey;
     if (literal(key)) return value => value.replaceAll(key, "[redacted]");
   } catch { /* Leave invalid configuration handling to Pi. */ }
-  return identity;
 }

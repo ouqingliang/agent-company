@@ -230,3 +230,63 @@ test("Pi RPC diagnostics do not echo managed credentials", async t => {
     env, prompt:"test", timeoutSec:5, onEvent:event=>events.push(event) }), err => !err.message.includes(key) && err.message.includes("[redacted]"));
   assert.ok(!JSON.stringify(events).includes(key));
 });
+
+test("Pi masks built-in and custom keys before session append, retry, cancellation and RPC delivery", async t => {
+  const { root, env, key, spec } = fixture(t);
+  const builtinKey = randomUUID();
+  savePiProvider(env, { action: "save", provider: "deepseek", apiKey: builtinKey });
+  savePiProvider(env, spec);
+  const cli = path.join(root, "test-pi");
+  fs.writeFileSync(cli, `#!${process.execPath}
+    import fs from "node:fs";
+    import { pathToFileURL } from "node:url";
+    const arg = name => process.argv[process.argv.indexOf(name) + 1];
+    const provider = arg("--provider");
+    const read = name => JSON.parse(fs.readFileSync(process.env.PI_CODING_AGENT_DIR + "/" + name + ".json"));
+    const key = read("auth")[provider]?.key || read("models").providers[provider].apiKey;
+    if (process.argv.some(v => v.includes(key)) || !process.argv.includes("--extension")) process.exit(1);
+    const hooks = {}, ctx = { model: { provider } };
+    const register = (await import(pathToFileURL(arg("--extension")).href)).default;
+    register({ on(name, fn) { hooks[name] = fn; } });
+    const emit = obj => console.log(JSON.stringify(obj));
+    const append = async msg => {
+      const result = await hooks.message_end({ message: msg }, ctx);
+      const message = result?.message || msg;
+      fs.appendFileSync(arg("--session-dir") + "/history", JSON.stringify(message) + "\\n");
+      emit({ type: "message_end", message });
+    };
+    await hooks.before_provider_request({}, ctx);
+    await append({ role:"assistant", content:[], stopReason:"error", errorMessage:"503 " + key });
+    emit({type:"auto_retry_start", attempt:1, errorMessage:key});
+    if (process.env.TEST_CANCEL) setInterval(() => {}, 1000);
+    else {
+      await hooks.before_provider_request({}, ctx);
+      await append({role:"assistant", content:[{type:"text", text:"ok " + key}], stopReason:"stop"});
+      emit({type:"agent_settled"});
+    }`, { mode: 0o700 });
+  const sessionDir = path.join(root, "sessions"), history = path.join(sessionDir, "history");
+  fs.mkdirSync(sessionDir);
+  fs.writeFileSync(history, "prior message\n");
+  const clean = data => !data.includes(key) && !data.includes(builtinKey);
+  for (const provider of ["deepseek", spec.provider]) {
+    const sessionId = randomUUID();
+    for (const cancel of [true, false]) {
+      const controller = new AbortController(), events = [];
+      const before = fs.readFileSync(history, "utf8");
+      const run = runPiWorker({ piBin: cli, cwd: root, sessionDir, sessionId, role: { id: "local", provider, runtime: "pi" },
+        env: { ...env, TEST_CANCEL: cancel ? "1" : "" }, prompt: "test", timeoutSec: 5, signal: controller.signal,
+        onEvent(event) {
+          events.push(event);
+          if (cancel && event.payload?.attempt) controller.abort("cancel " + (provider === "deepseek" ? builtinKey : key));
+        } });
+      if (cancel) await assert.rejects(run, e => e.code === "ABORTED" && clean(e.message));
+      else {
+        const reply = await run;
+        assert.ok(reply.text === "ok [redacted]" && reply.sessionId === sessionId);
+      }
+      const after = fs.readFileSync(history, "utf8");
+      assert.ok(after.startsWith(before) && after.slice(before.length).includes("503 [redacted]"));
+      assert.ok(clean(after) && clean(JSON.stringify(events)));
+    }
+  }
+});

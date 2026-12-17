@@ -71,7 +71,9 @@ export async function runPiWorker({
   const workDir = assertValidWorkingDir(cwd, { role, runtime: role?.runtime || "pi", triggerType });
   const provider = piProvider(role);
   const model = piModel(role, provider);
-  const redact = piRedactor(env, provider);
+  const maskKey = piRedactor(env, provider);
+  const redact = maskKey || (value => value);
+  const abortError = () => createAbortError(typeof signal?.reason === "string" ? redact(signal.reason) : undefined);
   const resolvedSessionId = sessionId || `${role.id}-${Date.now().toString(36)}`;
 
   const args = [
@@ -90,6 +92,7 @@ export async function runPiWorker({
   } else {
     args.push("--no-session");
   }
+  if (maskKey) args.push("--extension", fileURLToPath(new URL("../pi-session-redaction.mjs", import.meta.url)));
   if (role.thinking) args.push("--thinking", role.thinking);
 
   const perm = role.guardrails?.permissionMode || "full";
@@ -110,7 +113,7 @@ export async function runPiWorker({
       try {
         if (fs.existsSync(tmpSys)) fs.unlinkSync(tmpSys);
       } catch {}
-      return reject(createAbortError(signal.reason));
+      return reject(abortError());
     }
     const child = spawnWorkerProcess(...piCommand(piBin, args, env), {
       cwd: workDir, env: env || process.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
@@ -165,7 +168,7 @@ export async function runPiWorker({
       closed.then(() => reject(err instanceof Error ? err : new Error(String(err))));
     };
 
-    const onAbort = () => finishErr(createAbortError(signal?.reason));
+    const onAbort = () => finishErr(abortError());
     if (signal) signal.addEventListener("abort", onAbort, { once: true });
 
     const timer =
@@ -200,7 +203,7 @@ export async function runPiWorker({
       if (!trimmed || !trimmed.startsWith("{")) return;
       let rec;
       try {
-        rec = JSON.parse(trimmed, (_, value) => typeof value === "string" ? redact(value) : value);
+        rec = JSON.parse(trimmed, maskKey && ((_, value) => typeof value === "string" ? redact(value) : value));
       } catch {
         return;
       }
