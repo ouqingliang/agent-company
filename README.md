@@ -70,6 +70,12 @@ Use `node bin/co.mjs` as shown above, or `co` if you have linked the project wit
 | `co review "Check the acceptance criteria" --diff HEAD~1..HEAD` | Request an independent review with a configured runtime. |
 | `co doc-lint --external report.md` | Check text for private addresses and configured internal identifiers. |
 
+## Pi API keys and models
+
+Sign in as the console owner. Open **系统 → 插件 → Pi · API Key 与模型**. Choose **DeepSeek**, enter the key and click **保存并检查**. A green result confirms that Pi recognizes a local credential. It makes no model request. In a new or existing role, choose **Pi**, **deepseek** and a model such as **deepseek-flash**.
+
+Use **新增自定义** to add a compatible provider. Enter its ID, protocol, trusted Base URL, key and models or start from the OpenAI template. The model picker updates immediately. Leave the key blank to retain it when editing. Changing the endpoint requires re-entering the key. Check affected roles before deleting a provider. Google AI Ultra and OpenAI Codex still use the Pi OAuth controls. See [Pi credentials and models](docs/architecture.md#pi-credentials-and-models).
+
 ## Configure a company
 
 Organizational settings belong in your own company directory. Extend the platform through company prompt policy, document lint rules and operator configuration. The same directory can supply trusted CLI commands and scheduler checks. The [architecture guide](docs/architecture.md) documents the configuration and entry points.

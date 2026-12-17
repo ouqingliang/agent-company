@@ -1,3 +1,5 @@
+import { listPiProviders, PiConfigError, savePiProvider } from "../execution/pi-providers.mjs";
+import { checkPiProviderAuth } from "../execution/adapters/pi-adapter.mjs";
 import { createCodexQuotaCache } from "../services/codex-quota.mjs";
 import fs from "node:fs";
 import { execFile } from "node:child_process";
@@ -215,6 +217,39 @@ export async function handleOpsRoutes({
   isUnderWatchdog,
   scheduleUpgradeExit,
 }) {
+  if (pathname === "/api/pi/providers" && ["GET", "POST"].includes(req.method)) {
+    res.setHeader("Cache-Control", "no-store");
+    const env = configStore.loadLocalEnv();
+    const token = String(process.env.AGENT_COMPANY_AUTH_TOKEN || env.AGENT_COMPANY_AUTH_TOKEN || "").trim();
+    if (req._authRole) sendJson(res, 403, { error: "仅控制台所有者可管理 Pi" });
+    else if (!token || !isRequestAuthenticated(req, token)) sendJson(res, 401, { error: "请启用所有者认证并登录控制台" });
+    else if (req.method === "POST" && !hasOwnerBearer(req, token) && !allowsCookieServiceAction(req.headers)) {
+      sendJson(res, 403, { error: "请在当前控制台提交" });
+    } else {
+      try {
+        let status;
+        if (req.method === "POST") {
+          const body = await readJsonBody(req);
+          savePiProvider(env, body);
+          if (body.action !== "delete") {
+            const probe = { PI_OFFLINE: "1" };
+            for (const k of ["PATH", "Path", "SystemRoot", "HOME", "USERPROFILE", "PI_CODING_AGENT_DIR", "AGENT_COMPANY_CODE_DIR"]) {
+              if (env[k]) probe[k] = env[k];
+            }
+            const result = await checkPiProviderAuth(configStore.loadConfig().runtimeDefaults?.piBin, body.provider, probe);
+            status = result.missing ? "missing" : result.status;
+          }
+        }
+        sendJson(res, 200, { ...listPiProviders(env), status });
+      } catch (error) {
+        const invalid = error instanceof PiConfigError;
+        sendJson(res, invalid || error.status === 400 ? 400 : 409, {
+          error: invalid ? error.message : "无法处理 Pi 配置。请检查文件格式、权限或稍后重试。",
+        });
+      }
+    }
+    return true;
+  }
   const serviceRoute = /^\/api\/services\/([a-z0-9_-]+)\/(action|qr)$/.exec(pathname);
   const serviceList = req.method === "GET" && pathname === "/api/services";
   if (serviceList || (serviceRoute && req.method === (serviceRoute[2] === "qr" ? "GET" : "POST"))) {

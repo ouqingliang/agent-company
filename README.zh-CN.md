@@ -70,6 +70,12 @@ Windows 安装包连接已运行的服务。如果需要桌面端代管本机服
 | `co review "核对验收条件" --diff HEAD~1..HEAD` | 用已配置的 Runtime 发起独立审阅。 |
 | `co doc-lint --external report.md` | 检查内网地址与已配置的内部用词。 |
 
+## Pi 的 API Key 和模型
+
+以控制台所有者身份登录，打开 **系统 → 插件 → Pi · API Key 与模型**。选 **DeepSeek**，输入 Key，点 **保存并检查**。绿色表示 Pi 已识别本地凭据。这一步不调用模型。新建或编辑岗位时，选 **Pi**、**deepseek** 和模型，例如 **deepseek-flash**。
+
+接入其他服务时，点 **新增自定义**，填写 Provider ID、协议、可信的 Base URL、Key 和模型列表。可用 OpenAI 模板预填。保存后岗位下拉列表立即更新。编辑时 Key 留空沿用原值，改地址须重新输入。删除前请先调整使用该服务的岗位。Google AI Ultra 和 OpenAI Codex 仍在插件页通过 OAuth 登录。详见[凭据与模型](docs/architecture.md#pi-credentials-and-models)。
+
 ## 配置与安全
 
 公司目录保存组织、prompt 策略、文档校验规则和运行数据。管理员可在这个目录放入可信的 `co` 扩展和定时检查。字段与调用方式见[架构说明](docs/architecture.md)。

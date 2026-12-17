@@ -1216,3 +1216,21 @@ button.org-orb {
   .activity-preview { order: 1; flex-basis: 100%; padding-left: 14px; }
   .chat-activity[open] .activity-preview { display: none; }
 }
+
+.pi-providers { color: var(--text); background: var(--panel); width: min(760px, 94vw); max-height: 90vh; padding: 20px; margin: auto; border: 1px solid var(--border); border-radius: 12px; }
+.pi-providers::backdrop { background: rgb(5 9 18 / 70%); }
+.pi-providers p, .pi-providers label { color: var(--muted); font-size: 12px; line-height: 1.6; }
+.pi-providers p { margin-block: 10px; }
+.pi-providers fieldset { min-width: 0; border: 0; }
+.pi-providers label { display: block; min-width: 0; margin-top: 6px; }
+.pi-providers :is(input:not([type=checkbox]), select) { display: block; width: 100%; margin-top: 3px; }
+.pi-providers [role=status] { color: var(--amber); margin-bottom: 0; }
+.pi-providers [data-status=green] { color: #68d8ae; }
+.pi-choice, .pi-model { display: grid; align-items: end; gap: 8px; grid-template-columns: 1fr auto; }
+.pi-model { grid-template-columns: 1.4fr 1.2fr 1fr 1fr auto auto; padding: 10px 0; }
+.pi-model :is(button, label:has([type=checkbox])) { margin-bottom: 5px; }
+.pi-providers [data-delete] { margin-left: auto; color: #ff8e98; }
+@media (max-width: 680px) {
+  .pi-choice { grid-template-columns: minmax(0, 1fr); }
+  .pi-model { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

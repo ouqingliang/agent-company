@@ -85,6 +85,7 @@ export function hasSensitiveCredentialSegment(targetPath, { exemptMetadataBasena
       name === "browser-profile" ||
       name === "browser-session" ||
       name === "auth.json" ||
+      name === "models.json" ||
       name === "auth-action.json" ||
       (!allowLeaseJson && name === "lease.json") ||
       name.startsWith("id_rsa") ||

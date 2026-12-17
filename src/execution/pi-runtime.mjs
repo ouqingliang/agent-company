@@ -7,6 +7,9 @@ export function piProvider({ provider, runtime }) {
 }
 
 export function piDefaultModel(provider) {
+  if (provider === "openai") return "gpt-6.1-terra";
+  if (provider === "deepseek") return "deepseek-flash";
+  if (provider === "anthropic") return "claude-sonnet-5-5";
   if (provider === "google-ai-ultra") return "gemini-4-hydrogen";
   if (provider === "google" || provider === "google-vertex") return "gemini-3.8-flash";
   return ASTRA;

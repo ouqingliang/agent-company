@@ -1,3 +1,4 @@
+import { mountPiProviders } from "./pi-providers.js";
 import { api } from "../api.js";
 import { showConfirm, showToast } from "../desktop-ux.js";
 import { esc } from "../markdown.js";
@@ -58,6 +59,7 @@ export function renderPublicServices(root, signal, force = false) {
     }
   }, 60_000);
   signal.addEventListener("abort", () => clearInterval(clock), { once: true });
+  mountPiProviders(refresh, signal);
 
   async function load(force = false) {
     refresh.disabled = true;

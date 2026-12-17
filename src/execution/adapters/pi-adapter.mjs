@@ -1,3 +1,4 @@
+import { piRedactor } from "../pi-providers.mjs";
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -70,6 +71,7 @@ export async function runPiWorker({
   const workDir = assertValidWorkingDir(cwd, { role, runtime: role?.runtime || "pi", triggerType });
   const provider = piProvider(role);
   const model = piModel(role, provider);
+  const redact = piRedactor(env, provider);
   const resolvedSessionId = sessionId || `${role.id}-${Date.now().toString(36)}`;
 
   const args = [
@@ -146,7 +148,7 @@ export async function runPiWorker({
       clearTimeout(timer);
       cleanup();
       resolve({
-        text: workerOutputText(finalText || assembledText, triggerType),
+        text: workerOutputText(redact(finalText || assembledText), triggerType),
         sessionId: sessionDir ? resolvedSessionId : null,
         inputTokens,
         outputTokens,
@@ -198,7 +200,7 @@ export async function runPiWorker({
       if (!trimmed || !trimmed.startsWith("{")) return;
       let rec;
       try {
-        rec = JSON.parse(trimmed);
+        rec = JSON.parse(trimmed, (_, value) => typeof value === "string" ? redact(value) : value);
       } catch {
         return;
       }
@@ -324,7 +326,7 @@ export async function runPiWorker({
       if (code === 0) {
         if (sawAgentSettled || finalText || assembledText) return finishOk();
       }
-      finishErr(workerExitFailure("pi", stderrText.trim(), code, exitSignal, sawTool || assembledText || finalText, turnStarted));
+      finishErr(workerExitFailure("pi", redact(stderrText.trim()), code, exitSignal, sawTool || assembledText || finalText, turnStarted));
     });
 
     try {

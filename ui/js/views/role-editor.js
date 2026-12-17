@@ -26,7 +26,7 @@ export function renderRoleEditor(container, emp, { onSaved }) {
     return;
   }
 
-  const catalog = store.runtimeCatalog || FALLBACK_RUNTIME_CATALOG;
+  let catalog = store.runtimeCatalog || FALLBACK_RUNTIME_CATALOG;
   let formState = buildRoleFormState(resolvedEmp, catalog);
 
   const mgrOptions = [
@@ -135,7 +135,7 @@ export function renderRoleEditor(container, emp, { onSaved }) {
   const triggerListEl = document.getElementById("triggerList");
 
   function syncThinkingOptions(rt) {
-    const thinkingOpts = getThinkingOptions(catalog, rt.id, formState.model, formState.thinking);
+    const thinkingOpts = getThinkingOptions(catalog, rt.id, formState.model, formState.thinking, formState.provider);
     edThinking.innerHTML = thinkingOpts.map((t) => `<option value="${esc(t.value)}">${esc(t.label)}</option>`).join("");
     if (!thinkingOpts.some((t) => t.value === formState.thinking)) {
       formState.thinking = rt.defaultThinking || thinkingOpts[0]?.value || "low";
@@ -231,6 +231,11 @@ export function renderRoleEditor(container, emp, { onSaved }) {
     });
   }
 
+  // The plugins dialog can open over an unsaved role. Refresh just its model controls.
+  edProvider.addEventListener("pi-catalog", () => {
+    catalog = store.runtimeCatalog;
+    if (formState.runtime === "pi") syncCapabilityControls();
+  });
   edRuntime.onchange = () => {
     formState = applyRuntimeChange(formState, edRuntime.value, catalog);
     syncCapabilityControls();

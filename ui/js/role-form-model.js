@@ -63,11 +63,15 @@ export const FALLBACK_RUNTIME_CATALOG = {
       label: "pi (Pi RPC · 自定义 Provider)",
       usesProvider: true,
       defaultProvider: "openai-codex",
-      providers: ["openai-codex", "google-ai-ultra", "openai", "google", "google-vertex"],
+      providers: ["openai-codex", "google-ai-ultra", "openai", "google", "google-vertex", "anthropic", "deepseek"],
       defaultModel: ASTRA,
       defaultThinking: "off",
       models: [
-        ...["openai-codex", "openai"].map(provider => ({ id: ASTRA, provider })),
+        ...["deepseek-flash", "deepseek-v4-pro"].map(id => ({ id, provider: "deepseek" })),
+        ...["claude-sonnet-5-5", "claude-opus-5-5"].map(id => ({ id, provider: "anthropic" })),
+        { id: ASTRA, provider: "openai-codex" },
+        ...["gpt-6.1-terra", "gpt-6-luna", ASTRA].map(id => ({ id, provider: "openai" })),
+        ...["gemini-3.8-flash", "gemini-4-neon", "gemini-4-hydrogen"].map(id => ({ id, provider: "google" })),
         ...["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"].map(id => ({ id, provider: "google-ai-ultra" })),
       ],
       supportedThinking: ALL_LEVEL_ORDER.slice(0, 5),
@@ -132,10 +136,11 @@ export function applyProviderChange(formState, provider, catalog) {
   const rt = getRuntimeSpec(catalog, formState.runtime);
   const models = getModelOptions(catalog, formState.runtime, "", provider);
   const current = selectedModel(formState.model);
-  const model = models.some(m => m.id === current) ? current
-    : ["openai", "openai-codex"].includes(provider) ? rt.defaultModel
+  const model = provider === "openai" && formState.provider !== provider && rt?.id === "pi" ? models[0]?.id
+    : models.some(m => m.id === current) ? current
+    : provider === "openai-codex" ? rt.defaultModel
     : models.find(m => m.id === rt?.defaultModel)?.id ?? models[0]?.id ?? "";
-  return { ...formState, provider, model };
+  return applyModelChange({ ...formState, provider }, model, catalog);
 }
 
 const getAgyFixedThinking = (runtimeId, modelId) => {
@@ -152,7 +157,10 @@ export function applyModelChange(formState, model, catalog) {
   if (!rt) return { ...formState, model: nextModel };
   const fixedAgy = getAgyFixedThinking(rt.id, nextModel);
   let thinking = formState.thinking;
-  if (fixedAgy) {
+  const pi = rt.id === "pi" && rt.models?.find(m => m.id === nextModel && m.provider === formState.provider);
+  if (pi?.supportedThinking && !pi.supportedThinking.includes(thinking)) {
+    thinking = pi.defaultThinking || "off";
+  } else if (fixedAgy) {
     thinking = thinking === "off" ? "off" : fixedAgy;
   } else if (rt.id === "antigravity-cli" && /^gemini-pro-orchestrator/i.test(nextModel)) {
     thinking = "off";
@@ -160,7 +168,7 @@ export function applyModelChange(formState, model, catalog) {
   return { ...formState, model: nextModel, thinking };
 }
 
-export function getThinkingOptions(catalog, runtimeId, modelId = "", currentThinking = "") {
+export function getThinkingOptions(catalog, runtimeId, modelId = "", currentThinking = "", provider) {
   const rt = getRuntimeSpec(catalog, runtimeId);
   const labels = catalog?.thinkingLabels || DEFAULT_THINKING_LABELS;
   const fixedAgy = getAgyFixedThinking(rt?.id, modelId);
@@ -171,11 +179,11 @@ export function getThinkingOptions(catalog, runtimeId, modelId = "", currentThin
   } else if (isAgyOrch) {
     set = new Set(["off"]);
   } else {
-    const matched = (rt?.models || []).find((m) => m.id === modelId);
+    const matched = (rt?.models || []).find((m) => m.id === modelId && (!provider || !m.provider || m.provider === provider));
     const baseLevels = matched?.supportedThinking?.length
       ? matched.supportedThinking
       : rt?.supportedThinking || ALL_LEVEL_ORDER;
-    set = new Set([...(rt?.supportedThinking || []), ...baseLevels]);
+    set = new Set(rt?.id === "pi" && matched ? baseLevels : [...(rt?.supportedThinking || []), ...baseLevels]);
     if (rt?.supportedThinking?.includes("off") || currentThinking === "off") set.add("off");
   }
   const cur = String(currentThinking || "").trim();
@@ -226,9 +234,9 @@ export function applyRuntimeChange(formState, nextRuntime, catalog) {
   const rt = getRuntimeSpec(catalog, nextRuntime);
   if (!rt) return { ...formState, runtime: nextRuntime };
   const provider = rt.usesProvider && rt.providers?.includes(formState.provider) ? formState.provider : rt.defaultProvider;
-  const { model: nextModel } = applyProviderChange({ ...formState, runtime: rt.id }, provider, catalog);
-  const aligned = applyModelChange({ ...formState, runtime: rt.id, provider }, nextModel, catalog);
-  const thinkingOpts = getThinkingOptions(catalog, rt.id, nextModel, aligned.thinking);
+  const aligned = applyProviderChange({ ...formState, runtime: rt.id }, provider, catalog);
+  const nextModel = aligned.model;
+  const thinkingOpts = getThinkingOptions(catalog, rt.id, nextModel, aligned.thinking, provider);
   const validThinking = new Set((rt.supportedThinking || []).map(String));
   const nextThinking = validThinking.has(aligned.thinking)
     ? aligned.thinking

@@ -96,7 +96,7 @@ export function openNewRoleModal({ onCreated }) {
     ["nrRuntime", "nrProviderWrap", "nrProvider", "nrProviderList", "nrModel", "nrModelList", "nrThinking", "nrPermissionMode"].map($);
 
   const syncThinkingOptions = (rt) => {
-    const tOpts = getThinkingOptions(catalog, rt.id, draft.model, draft.thinking);
+    const tOpts = getThinkingOptions(catalog, rt.id, draft.model, draft.thinking, draft.provider);
     nrThinking.innerHTML = optHtml(tOpts, (t) => t.value, (t) => t.label);
     if (!tOpts.some((t) => t.value === draft.thinking)) draft.thinking = rt.defaultThinking || tOpts[0]?.value || "low";
     nrThinking.value = draft.thinking;

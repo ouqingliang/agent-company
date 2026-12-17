@@ -1,0 +1,232 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { once } from "node:events";
+import { randomUUID } from "node:crypto";
+import { hasSensitiveCredentialSegment } from "../src/core/file-guard.mjs";
+import { createCompanyApp } from "../src/server.mjs";
+import { getRuntimeCatalog } from "../src/execution/runtime-catalog.mjs";
+import { listPiProviders, savePiProvider } from "../src/execution/pi-providers.mjs";
+import { runPiWorker } from "../src/execution/adapters/pi-adapter.mjs";
+import { piModel } from "../src/execution/pi-runtime.mjs";
+import { applyProviderChange, getModelOptions, getThinkingOptions } from "../ui/js/role-form-model.js";
+import { piModelRow } from "../ui/js/views/pi-providers.js";
+
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-providers-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, "agent");
+  fs.mkdirSync(dir, { mode: 0o700 });
+  const env = { HOME: root, USERPROFILE: root, PI_CODING_AGENT_DIR: dir, AGENT_COMPANY_CODE_DIR: root, PATH: path.dirname(process.execPath) };
+  const key = randomUUID();
+  const file = name => path.join(dir, name + ".json");
+  const read = name => JSON.parse(fs.readFileSync(file(name), "utf8"));
+  const write = (name, value) => fs.writeFileSync(file(name), JSON.stringify(value), { mode: 0o600 });
+  const spec = { action: "save", provider: "example", api: "openai-completions", baseUrl: "https://api.example.org/v1",
+    apiKey: key, models: [{ id: "local/model-1", name: "Model One", reasoning: true, contextWindow: 8192, maxTokens: 512 }] };
+  return { root, dir, env, key, file, read, write, spec };
+}
+
+test("Pi editor projects all four protocols, scopes model metadata to provider and never pre-fills keys", t => {
+  const { env, key, spec, write, read, file } = fixture(t);
+  const old = { apiKey: randomUUID(), headers: { "X-Test": "external" }, models: [{ id: "local/model-1" }] };
+  write("models", { providers: { prior: old }, extra: "kept" });
+  const protocols = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"];
+  assert.deepEqual(listPiProviders(env).protocols, protocols);
+  for (const api of protocols) {
+    savePiProvider(env, { ...spec, api });
+    const data = listPiProviders(env);
+    const item = data.providers.find(p => p.provider === spec.provider);
+    assert.ok(item.configured && !item.readonly);
+    assert.equal(item.api, api);
+    const cat = getRuntimeCatalog({}, env);
+    const [model] = getModelOptions(cat, "pi", "", spec.provider);
+    assert.equal(model.label, "Model One");
+    assert.deepEqual([model.api, model.contextWindow, model.maxTokens, model.reasoning], [api, 8192, 512, true]);
+    assert.ok(!JSON.stringify([data, cat]).includes(key) && !JSON.stringify([data, cat]).includes(old.apiKey));
+    assert.deepEqual(read("models").providers.prior, old);
+    assert.equal(read("models").extra, "kept");
+    assert.equal(fs.statSync(file("models")).mode & 0o777, 0o600);
+  }
+  savePiProvider(env, { ...spec, apiKey: "", models: [{ ...spec.models[0], reasoning: false }] });
+  assert.ok(read("models").providers.example.apiKey === key);
+  const catalog = getRuntimeCatalog({}, env);
+  const draft = applyProviderChange({ runtime: "pi", model: "previous", thinking: "high" }, "example", catalog);
+  assert.deepEqual([draft.provider, draft.model, draft.thinking], ["example", "local/model-1", "off"]);
+  assert.deepEqual(getThinkingOptions(catalog, "pi", draft.model, "", draft.provider).map(o => o.value), ["off"]);
+  for (const [provider, model] of [["deepseek", "deepseek-flash"], ["anthropic", "claude-sonnet-5-5"], ["openai", "gpt-6.1-terra"]]) {
+    assert.equal(piModel({ runtime: "pi", provider }), model);
+    assert.equal(applyProviderChange({ runtime: "pi", provider: "openai-codex", model: "gpt-6.3-astra" }, provider, catalog).model, model);
+  }
+  assert.deepEqual(getThinkingOptions(catalog, "pi", "deepseek-v4-pro", "", "deepseek").map(o => o.value), ["off", "high", "max"]);
+  assert.doesNotMatch(piModelRow({ name: '"><script>', apiKey: key }), /<script>|apiKey/);
+  assert.ok(!piModelRow(spec).includes(key));
+  const next = randomUUID();
+  savePiProvider(env, { ...spec, apiKey: next });
+  assert.ok(read("models").providers.example.apiKey === next);
+  savePiProvider(env, { action: "delete", provider: "example" });
+  assert.deepEqual(read("models").providers, { prior: old });
+  assert.ok(!getRuntimeCatalog({}, env).runtimes.pi.providers.includes("example"));
+});
+
+test("Pi creates a private profile from scratch and respects existing credential boundaries", t => {
+  const { root, env, key, spec } = fixture(t);
+  delete env.PI_CODING_AGENT_DIR;
+  const dir = path.join(root, ".pi", "agent");
+  assert.ok(listPiProviders(env).providers.every(p => !p.configured));
+  assert.ok(!fs.existsSync(dir));
+  const body = { action: "save", provider: "deepseek", apiKey: key };
+  savePiProvider(env, body);
+  savePiProvider(env, spec);
+  for (const file of ["auth.json", "models.json"]) {
+    assert.ok(hasSensitiveCredentialSegment(path.join(dir, file)));
+    assert.equal(fs.statSync(path.join(dir, file)).mode & 0o777, 0o600);
+  }
+  const auth = path.join(dir, "auth.json");
+  assert.throws(() => savePiProvider(env, { ...body, apiKey: false }));
+  fs.chmodSync(auth, 0o644);
+  savePiProvider(env, body);
+  assert.equal(fs.statSync(auth).mode & 0o777, 0o600);
+  assert.throws(() => savePiProvider({ ...env, PI_CODING_AGENT_DIR: "../bad" }, body));
+  const unsafe = path.join(root, "shared");
+  fs.mkdirSync(unsafe);
+  fs.chmodSync(unsafe, 0o777);
+  if (process.getuid) assert.throws(() => savePiProvider({ ...env, PI_CODING_AGENT_DIR: unsafe }, body));
+  if (process.platform !== "win32") {
+    fs.symlinkSync(dir, path.join(root, "alias"));
+    assert.throws(() => savePiProvider({ ...env, PI_CODING_AGENT_DIR: path.join(root, "alias", "child") }, body));
+    assert.ok(!fs.existsSync(path.join(dir, "child")));
+  }
+});
+
+test("Pi rejects command values, unsafe targets, overrides, invalid files and credential links without destructive edits", t => {
+  const { root, dir, env, key, spec, write, file, read } = fixture(t);
+  const oauth = { type: "oauth", access: randomUUID(), refresh: randomUUID(), expires: 1 };
+  write("auth", { "openai-codex": oauth, anthropic: oauth, other: { type: "api_key", key } });
+  write("models", { providers: { managed: { ...spec, headers: { example: "value" } } } });
+  const before = fs.readFileSync(file("models"));
+  for (const patch of [
+    ...["../bad", "__proto__", "constructor", "prototype", "--help", "a b", "google-ai-ultra", "openai-codex", "other", "managed"].map(provider => ({ provider })),
+    ...["!example", "$EXAMPLE", "bad\nline", "a b", "", "a".repeat(4097)].map(apiKey => ({ apiKey })),
+    ...["file:///example", "http://example.org", "https://user@example.org", "https://example.org?q=value", "https://example.org/#x", "https://example.org/<bad>", "https://example.org/$VALUE"].map(baseUrl => ({ baseUrl })),
+    { api: "unknown" }, { headers: {} }, { models: [] }, { models: [spec.models[0], spec.models[0]] },
+    { models: [{ id: "--help" }] }, { models: [{ id: "a", maxTokens: 999, contextWindow: 1 }] },
+    { models: [{ id: "a", name: key }] }, { models: [{ id: "a", headers: {} }] }, { models: [{ id: "a", reasoning: "true" }] },
+  ]) assert.throws(() => savePiProvider(env, { ...spec, ...patch }));
+  assert.throws(() => savePiProvider(env, { action: "save", provider: "anthropic", apiKey: key }));
+  assert.ok(before.equals(fs.readFileSync(file("models"))));
+  assert.deepEqual(read("auth").anthropic, oauth);
+  savePiProvider(env, spec);
+  assert.throws(() => savePiProvider(env, { ...spec, baseUrl: "https://changed.example.org", apiKey: "" }));
+  assert.equal(read("models").providers.example.baseUrl, spec.baseUrl);
+  const locked = file("models") + ".lock";
+  fs.mkdirSync(locked);
+  assert.throws(() => savePiProvider(env, spec));
+  fs.rmdirSync(locked);
+  fs.writeFileSync(file("models"), "{invalid");
+  assert.throws(() => savePiProvider(env, spec));
+  assert.equal(fs.readFileSync(file("models"), "utf8"), "{invalid");
+  const target = path.join(root, "outside");
+  fs.writeFileSync(target, "{}");
+  fs.unlinkSync(file("models"));
+  fs.linkSync(target, file("models"));
+  assert.throws(() => savePiProvider(env, spec));
+  if (process.platform !== "win32") {
+    fs.unlinkSync(file("models"));
+    fs.symlinkSync(target, file("models"));
+    assert.throws(() => savePiProvider(env, spec));
+    fs.unlinkSync(file("models"));
+    fs.symlinkSync(dir, path.join(root, "alias"));
+    assert.throws(() => savePiProvider({ ...env, PI_CODING_AGENT_DIR: path.join(root, "alias") }, spec));
+  }
+  assert.equal(fs.readFileSync(target, "utf8"), "{}");
+});
+
+test("owner API checks local readiness, preserves OAuth and rejects anonymous, worker and cross-site changes", async t => {
+  const { root, env, key, file, read, write, spec } = fixture(t);
+  const owner = randomUUID(), worker = randomUUID();
+  const auth = { "google-ai-ultra": { type: "oauth", access: randomUUID(), refresh: randomUUID(), expires: 1 },
+    "openai-codex": { type: "oauth", access: randomUUID(), refresh: randomUUID(), expires: 2 } };
+  write("auth", auth);
+  const cli = path.join(root, "test-pi");
+  fs.writeFileSync(cli, `#!${process.execPath}
+    const args = process.argv.slice(2);
+    if (args.join(" ") !== "auth check --provider deepseek --json --no-refresh" ||
+        process.env.AGENT_COMPANY_AUTH_TOKEN || process.env.PI_OFFLINE !== "1") process.exit(1);
+    console.log(JSON.stringify({ status:"ready", detail:"ignored diagnostic" }));`, { mode: 0o700 });
+  fs.writeFileSync(path.join(root, "company.json"), JSON.stringify({ runtimeDefaults: { piBin: cli } }));
+  const configure = token => fs.writeFileSync(path.join(root, ".env.local"),
+    Object.entries({ ...env, AGENT_COMPANY_AUTH_TOKEN: token }).map(([k,v]) => k+"="+v).join("\n"));
+  configure("");
+  const app = createCompanyApp({ companyDir: root, startBackground: false });
+  t.after(() => app.close());
+  await app.checksReady;
+  app.server.listen(0, "127.0.0.1");
+  await once(app.server, "listening");
+  const base = "http://127.0.0.1:" + app.server.address().port;
+  const secrets = [key, auth["google-ai-ultra"].access, auth["openai-codex"].refresh];
+  const call = async (want, body, headers = { Authorization: "Bearer " + owner }, url = "/api/pi/providers") => {
+    const res = await fetch(base + url, { headers, ...(body && { method: "POST", body: typeof body === "string" ? body : JSON.stringify(body) }) });
+    assert.equal(res.status, want);
+    const text = await res.text();
+    assert.ok(!secrets.some(k => text.includes(k)) && !text.includes("ignored diagnostic"));
+    if (url === "/api/pi/providers") assert.ok(!text.includes(root));
+    return JSON.parse(text);
+  };
+  const body = { action: "save", provider: "deepseek", apiKey: key };
+  await call(401, body, {});
+  configure(owner);
+  app.orchestrator.workerTokens.set(worker, "sample-engineer");
+  for (const request of [null, body]) {
+    await call(401, request, {});
+    await call(403, request, { Authorization: "Bearer " + worker });
+  }
+  const login = await fetch(base+"/api/auth/login", { method:"POST", body:JSON.stringify({ token:owner }) });
+  const cookie = login.headers.get("set-cookie").split(";")[0];
+  const headers = { cookie, "Content-Type":"application/json" };
+  await call(403, body, { ...headers, origin:"https://other.example.org" });
+  await call(400, { ...body, script:key });
+  await call(400, "{" + key);
+  assert.deepEqual(read("auth"), auth);
+  assert.equal((await call(200, body, headers)).status, "ready");
+  assert.equal(fs.statSync(file("auth")).mode & 0o777, 0o600);
+  assert.ok(read("auth").deepseek.key === key);
+  secrets.push(randomUUID());
+  await call(200, { ...body, apiKey: secrets.at(-1) });
+  assert.ok(read("auth").deepseek.key === secrets.at(-1));
+  await call(200, { action: "check", provider: "deepseek" });
+  assert.equal((await call(200, spec)).status, "unavailable");
+  fs.writeFileSync(cli, `#!${process.execPath}
+    const data = require("node:fs").readFileSync(process.env.PI_CODING_AGENT_DIR + "/auth.json", "utf8");
+    console.error(data);
+    console.log(JSON.stringify({status:"invalid", detail:data}));
+    process.exitCode = 1;`);
+  const check = { action: "check", provider: "deepseek" };
+  assert.equal((await call(200, check)).status, "invalid");
+  fs.unlinkSync(cli);
+  configure(owner);
+  fs.appendFileSync(path.join(root, ".env.local"), "\nPATH=" + root);
+  assert.equal((await call(200, check)).status, "missing");
+  for (const url of ["/api/pi/providers", "/api/state", "/api/runtime-catalog?refresh=0"]) await call(200, null, undefined, url);
+  await call(200, { action:"delete", provider:"deepseek" });
+  assert.deepEqual(read("auth"), auth);
+  fs.writeFileSync(file("models"), "{" + key);
+  await call(409, spec);
+});
+
+test("Pi RPC diagnostics do not echo managed credentials", async t => {
+  const { root, env, key, spec } = fixture(t);
+  savePiProvider(env, spec);
+  const cli = path.join(root, "test-pi");
+  fs.writeFileSync(cli, `#!${process.execPath}
+    import fs from "node:fs";
+    const k=JSON.parse(fs.readFileSync(process.env.PI_CODING_AGENT_DIR+"/models.json")).providers.example.apiKey;
+    console.log(JSON.stringify({type:"auto_retry_start",errorMessage:k}));
+    console.log(JSON.stringify({type:"rpc_error",error:{message:k}}));`, { mode:0o700 });
+  const events = [];
+  await assert.rejects(runPiWorker({ piBin:cli, cwd:root, role:{ id:"test", provider:"example", model:"local/model-1" },
+    env, prompt:"test", timeoutSec:5, onEvent:event=>events.push(event) }), err => !err.message.includes(key) && err.message.includes("[redacted]"));
+  assert.ok(!JSON.stringify(events).includes(key));
+});

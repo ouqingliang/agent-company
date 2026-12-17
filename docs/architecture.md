@@ -76,3 +76,11 @@ The existing `checks/` and `tools/` contracts still apply. `services.local.json`
 Protect remote traffic with TLS and an access token. The control plane supports Bearer authentication and an HTTP-only browser session. Workers use a per-run token for control-plane calls. HTTP file routes enforce allowed roots and screen credential paths. Operating-system permissions govern subprocesses and extensions.
 
 Windows installation packages contain the Electron client and connect to an existing server. A source checkout can manage a local Watchdog as well. Android uses a WebView for the console and an optional foreground service for alerts. It defaults to HTTPS and allows cleartext only for loopback and the emulator host alias. Remote clients should connect only to company-controlled servers.
+
+## Pi credentials and models
+
+Google AI Ultra and OpenAI Codex use the existing owner-confirmed Pi OAuth flow. **系统 → 插件 → Pi · API Key 与模型** manages API keys separately. GET and POST on `/api/pi/providers` require an authenticated console owner. Browser writes also require same-origin JSON. The list returns public fields and configuration flags. Saving or checking calls `pi auth check --provider … --json --no-refresh` and reports local readiness. Only a model call can confirm remote access and quota.
+
+The server uses Pi's agent directory (`PI_CODING_AGENT_DIR` or `~/.pi/agent`). All roles running under that Pi profile share credentials. Built-in DeepSeek, OpenAI, Anthropic and Google keys use `auth.json`. A custom provider keeps its key and models together in `models.json`. Each edit replaces one file atomically with mode `0600` on POSIX. OAuth, command-based keys and advanced settings are protected from editing. Use a separate provider ID for a different endpoint. Only HTTPS and local loopback HTTP endpoints are accepted.
+
+Custom providers support `openai-completions`, `openai-responses`, `anthropic-messages` and `google-generative-ai`. Each model has an ID, display name, reasoning flag, context window and output limit in tokens. The role editor refreshes this catalog after changes. Workers pass the selected provider and model to Pi RPC. Pi resolves credentials on the server. Deleting a key removes the stored entry. Independently configured environment credentials may still be available to Pi.

@@ -1,3 +1,4 @@
+import { piCatalogModels } from "./pi-providers.mjs";
 import { ASTRA, defaultGptModel, selectedModel } from "../shared/model-id.mjs";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -99,10 +100,6 @@ function resolveCodexHome(env = process.env) {
   return env?.CODEX_HOME || path.join(env?.USERPROFILE || os.homedir(), ".codex");
 }
 
-function resolvePiAgentDir(env = process.env) {
-  return env?.PI_CODING_AGENT_DIR || path.join(env?.USERPROFILE || os.homedir(), ".pi", "agent");
-}
-
 function resolveAgyBin(companyConfig = {}, env = process.env) {
   if (companyConfig?.runtimeDefaults?.antigravityBin) return companyConfig.runtimeDefaults.antigravityBin;
   const localAppData = env?.LOCALAPPDATA || process.env.LOCALAPPDATA;
@@ -188,19 +185,25 @@ function loadPiCatalog(codexModels, env) {
   const ultra = withIds("google-ai-ultra", ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"]);
   const codex = withProvider("openai-codex", codexModels);
   const apiModels = withIds("google", ["gemini-3.8-flash", "gemini-4-neon", "gemini-4-hydrogen"]);
-  const builtins = [...codex, ...ultra, ...withIds("openai", [ASTRA, "gpt-6.1-terra", "gpt-6-luna"]),
+  const builtins = [...codex, ...ultra, ...withIds("openai", ["gpt-6.1-terra", "gpt-6-luna", ASTRA]),
     ...apiModels, ...withProvider("google-vertex", apiModels)];
   const key = model => JSON.stringify([model.provider, model.id]);
   const models = new Map(builtins.map(model => [key(model), model]));
-  const providers = new Set(["openai-codex", "google-ai-ultra", "openai", "google", "google-vertex", "anthropic"]);
-  const raw = readJsonSafe(path.join(resolvePiAgentDir(env), "models.json"));
-  for (const [provider, spec] of Object.entries(raw?.providers || {})) {
-    providers.add(provider);
-    for (const m of Array.isArray(spec?.models) ? spec.models : []) {
-      if (!m?.id || selectedModel(m.id) !== m.id) continue;
-      const model = { id: String(m.id), label: m.name || m.id, provider, defaultThinking: "off", supportedThinking: PI_THINKING };
-      models.set(key(model), model);
-    }
+  // Common API-key models from the bundled Pi catalog. Provider + model ID is the identity.
+  const providers = new Set([...builtins.map(m => m.provider), "anthropic", "deepseek"]);
+  const extra = [
+    { provider: "deepseek", id: "deepseek-flash", label: "DeepSeek V4.1 Flash", api: "openai-completions",
+      reasoning: true, contextWindow: 1000000, maxTokens: 384000, supportedThinking: ["off", "low", "high", "max"] },
+    { provider: "deepseek", id: "deepseek-v4-pro", label: "DeepSeek V4 Pro", api: "openai-completions",
+      reasoning: true, contextWindow: 1000000, maxTokens: 384000, supportedThinking: ["off", "high", "max"] },
+    ...["claude-sonnet-5-5", "claude-opus-5-5"].map(id => ({ provider: "anthropic", id, label: id, api: "anthropic-messages",
+      reasoning: true, contextWindow: 1000000, maxTokens: 128000, supportedThinking: [...PI_THINKING, "max"] })),
+  ];
+  try { extra.push(...piCatalogModels(env)); } catch { /* Invalid private config must not block startup. */ }
+  for (const model of extra) {
+    providers.add(model.provider);
+    const levels = model.reasoning ? ["off", "low", "medium", "high"] : ["off"];
+    models.set(key(model), { defaultThinking: "off", supportedThinking: levels, ...model });
   }
   return { providers: [...providers], models: [...models.values()] };
 }
@@ -250,7 +253,7 @@ export function getRuntimeCatalog(companyConfig = {}, env = process.env, { probe
       defaultModel: ASTRA,
       defaultThinking: "off",
       models: piLoaded.models,
-      supportedThinking: PI_THINKING,
+      supportedThinking: [...PI_THINKING, "max"],
       defaultPermissionMode: "full",
       permissionModes: PI_MODES,
     },
