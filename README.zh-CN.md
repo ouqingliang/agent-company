@@ -45,7 +45,9 @@ node bin/co.mjs delegate sample-engineer "整理一份项目上手清单" --sync
 - **Codex**、**Agy（Antigravity）** 和 **Gemini** 各自登录。Codex 支持设备码。Agy 和 Gemini 按各自卡片里的命令在服务端终端登录。
 - **Pi** 打开「登录与模型设置」，可用 Google AI Ultra 或 OpenAI Codex 账号登录，也可配置 API Key 和自定义模型。使用订阅账号时，先选模型再点「试问一句」。固定试问需本人确认，可能消耗额度。
 
-公司运维项在同页折叠显示。将 `services.json` 的 `mode` 设为 `open` 只启用四个运行时和飞书，设为 `company` 恢复已启用的公司服务。详见[插件配置与撤销](docs/architecture.md#plugins)。
+所有插件在同一网格平铺。所有者可在卡片上点「移除」，确认后面板停止探活并关闭操作入口。软件、进程、凭据和岗位保持原样。在「已移除插件」点「恢复」可回到移除前的状态。历史登记默认未启用，可直接移除或按需启用。受保护的卡片不能移除。
+
+在 `services.json` 中把 `mode` 设为 `open` 可隐藏公司插件，改回 `company` 可重新显示。切换模式会保留移除记录。详见[插件配置与撤销](docs/architecture.md#plugins)。
 
 ## 三端安装与构建
 

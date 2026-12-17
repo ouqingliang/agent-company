@@ -47,7 +47,7 @@ The organization view reads role metrics using the configured company name. Set 
 
 ## Plugins
 
-**系统 → 插件** loads `GET /api/services?plugins=1` on demand. The four runtimes and Lark appear first. Company operations expand below them. The same registry supplies active company entries, checks, permissions and actions. The original `/api/services` lists active company entries under their configured IDs. Both support `refresh=1` and invalidate cached lists when either parsed configuration changes, even for writes with identical timestamps.
+**系统 → 插件** loads `GET /api/services?plugins=1` on demand. Codex, Agy, Gemini, Pi and Lark come first, followed by company plugins in the same grid. The same registry supplies active company entries, checks, permissions and actions. The original `/api/services` lists active company entries under their configured IDs. Both support `refresh=1` and invalidate cached lists when either parsed configuration changes, even for writes with identical timestamps.
 
 Add a service to the company’s `services.json`. This example displays the last result from an existing scheduler check.
 
@@ -62,7 +62,11 @@ Add a service to the company’s `services.json`. This example displays the last
 }
 ```
 
-With no mode, existing entries select company mode and an empty directory selects open mode. Set `mode` to `open` in either file to disable company entries. Restore the previous value and refresh to switch back. A service with `enabled: false` in either file stays out of both lists, probes and actions. To retire a service, remove its entries from both files. Back up both before migration. Restoring those files reverses the change. Switching modes leaves running processes alone.
+With no mode, existing entries select company mode and an empty directory selects open mode. Set `mode` to `open` in either file to disable company entries. Restore the previous value and refresh to switch back. A service with `enabled: false` in either file stays out of both lists, probes and actions. Historical entries with a baseline `lifecycle` and shared authentication metadata indexes start inactive unless the baseline explicitly enables them. Owners can remove these cards directly or enable them. Local overrides cannot enable them.
+
+The owner confirms **移除**, **恢复** or **启用** through `POST /api/services/<id>/registration` with `action` (`remove`, `restore`, `enable`), `confirm: true` and the current `management.revision`. A database transaction checks the revision of both parsed files and the saved choices, then records the change in `scheduler_state` under `plugin_registration`. Pending checks, actions or login and stale revisions return 409. Platform and self-protected entries cannot be removed. Removal stops panel checks and blocks the plugin, its aliases, QR access and any Pi settings entry for the removed Pi plugin. Existing roles, processes, installed software, credentials and configuration files stay intact. Restoration preserves the prior enabled or inactive state.
+
+Keep the original definitions available for restoration. Back up both files before migrating aliases. Rolling back the files leaves owner choices intact. Builds predating registration controls ignore those choices and may resume checks.
 
 The `checks/` and `tools/` contracts still apply. `services.local.json` can override labels and read-only settings or restrict control. It cannot grant commands or change trusted scripts. Reserve `lark`, `codex`, `agy`, `pi` and `gemini` for the core plugins. The panel groups existing `pi_auth` providers and CLI aliases into their respective cards. Configured Pi login endpoints remain available until their entries are removed.
 

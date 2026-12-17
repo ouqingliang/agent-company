@@ -166,17 +166,22 @@ export function addPlugins(entries, control) {
   const grouped = new Set();
   entries.clear();
   for (const [id, name, variants] of plugins) {
+    let protectedGroup = false;
     const options = variants.map(variant => {
       const { provider } = variant;
       const aliases = [...legacy.values()].filter(s => s.id === id ||
         (id === "pi" && (s.id === "pi-" + provider || (s.probe?.type === "pi_auth" && s.probe.provider === provider))) ||
         (id === "gemini" && s.id === provider) || (id === "agy" && [provider, "antigravity"].includes(s.id)));
-      for (const alias of aliases) grouped.add(alias.id);
+      for (const alias of aliases) {
+        grouped.add(alias.id);
+        alias.groupId = id;
+        protectedGroup ||= alias.protected;
+      }
       const readonly = aliases.some(s => control(s) !== "green_pi_login" || s.probe.provider !== provider);
       return { ...variant, readonly, legacyPi: id === "pi" && aliases.length > 0, ...(id !== "lark" && { question }) };
     });
     entries.set(id, {
-      id, name, category: id === "lark" ? "local_tool" : "runtime",
+      id, name, protected: protectedGroup, category: id === "lark" ? "local_tool" : "runtime",
       option: provider => options.find(o => o.provider === (provider ?? (options.length === 1 ? options[0].provider : id))),
       async check(ctx, refresh) {
         const choices = await Promise.all(options.map(async o => {

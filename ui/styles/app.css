@@ -571,9 +571,13 @@ body.resizing { user-select: none; cursor: col-resize; }
 }
 .service-card { display: flex; flex-direction: column; min-width: 0; gap: 7px; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); overflow-wrap: anywhere; }
 .service-head { align-items: baseline; }
-.plugin-card .service-actions { margin-top: auto; }
-.company-plugins, .plugin-card[data-service="lark"] { grid-column: 1 / -1; }
-.company-plugins summary { cursor: pointer; font-size: 13px; padding-block: 8px; }
+.plugin-card .service-actions, [data-inactive] .service-actions { margin-top: auto; }
+.service-actions :is([data-registration="remove"], .plugin-protected) { margin-left: auto; color: var(--muted); }
+.service-actions [data-registration="remove"]:hover { color: #ff8e98; }
+.removed-plugins { margin-top: 20px; font-size: 13px; }
+.removed-plugins h4 { margin: 0 0 8px; }
+.removed-plugins > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--border); padding-block: 8px; }
+.removed-plugins button { flex: none; }
 .plugin-mode, .plugin-owner, .plugin-card details, .plugin-card a { font-size: 12px; line-height: 1.7; }
 .plugin-mode[open] { flex-basis: 100%; order: 1; }
 .plugin-mode summary, .plugin-card summary, .plugin-owner summary { cursor: pointer; color: var(--muted); }
@@ -595,7 +599,11 @@ body.resizing { user-select: none; cursor: col-resize; }
 .service-facts small { font-size: 11px; font-variant-numeric: tabular-nums; }
 .service-card .service-actions { border-top: 1px solid var(--border); padding-top: 10px; min-height: 38px; }
 @media (max-width: 640px) {
+  #servicesSummary { flex-basis: 100%; }
+  .plugin-mode { margin-right: auto; }
   .services-grid { grid-template-columns: 1fr; gap: 8px; }
+  .services-grid .service-actions { gap: 5px; }
+  .services-grid .service-actions button.sm { padding-inline: 5px; }
   .service-card { padding: 12px; gap: 5px; }
 }
 .service-password-login { width: min(390px, calc(100% - 32px)); max-height: calc(100% - 32px); margin: auto; padding: 0; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }

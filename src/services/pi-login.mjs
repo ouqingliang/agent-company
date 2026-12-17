@@ -93,6 +93,11 @@ function keepAlive(session) {
     Math.max(0, Math.min(30_000, session.deadline - Date.now()))).unref();
 }
 
+export function loginBusy(paths) {
+  const session = sessions.get(paths);
+  return live(session) || session?.status === "checking";
+}
+
 export function disposePiLogin(paths) {
   const session = sessions.get(paths);
   if (session) end(session, "cancelled", true);

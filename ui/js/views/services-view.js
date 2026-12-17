@@ -10,15 +10,32 @@ const post = (url, action, signal) => api(url + "/action", { method: "POST", bod
 const SITE_STATUS = { green: "在线", yellow: "待处理", red: "离线" };
 const CATEGORY = { runtime: "AI 引擎", shared_auth: "共享鉴权", cluster: "集群", platform: "平台", local_tool: "本地工具", network: "网络" };
 
+function removeButton(item, owner) {
+  if (!owner) return "";
+  return item.protected ? '<span class="plugin-protected">受保护</span>' :
+    `<button type="button" class="sm" data-registration="remove" data-id="${esc(item.id)}">移除</button>`;
+}
+
+function inactiveCard(item) {
+  return `<article class="service-card" data-service="${esc(item.id)}" data-inactive>
+    <div class="service-head"><h4>${esc(item.name)}</h4><span class="service-status">未启用</span></div>
+    <p>${item.section === "history" ? "历史登记" : "选配插件"} · 当前不探活</p>
+    <div class="service-actions">${item.protected ? "" :
+      `<button type="button" class="sm" data-registration="enable" data-id="${esc(item.id)}">启用</button>`}${removeButton(item, true)}</div>
+  </article>`;
+}
+
 export function renderServiceCard(item, owner = true) {
   if (item.id === "pi" && item.options) {
     const accounts = item.options.filter(o => o.signedIn).map(o => o.label);
+    const manage = !owner ? "<span>登录所有者账号后可管理</span>" : item.options.every(o => o.readonly) ?
+      "<span>仅供查看</span>" : '<button class="sm primary" data-action="manage">登录与模型设置</button>';
     return `<article class="service-card plugin-card" data-service="pi">
       <div class="service-head"><h4>Pi</h4>${accounts.length ? `<span class="service-status" data-status="yellow">${esc(item.ttlText)}</span>` : ""}</div>
       <p class="service-purpose">使用 Google AI Ultra 或 OpenAI Codex 登录。</p>
       <p>支持 DeepSeek、OpenAI、Anthropic、Google 的 API Key 和自定义模型服务。</p>
       ${accounts.length ? `<p>已登录 · ${esc(accounts.join("、"))}</p>` : ""}
-      <div class="service-actions">${owner ? '<button class="sm primary" data-action="manage">登录与模型设置</button>' : "<span>登录所有者账号后可管理</span>"}</div>
+      <div class="service-actions">${manage}${removeButton(item, owner)}</div>
     </article>`;
   }
   if (item.options) return pluginCard(item, item.options[0], owner);
@@ -46,7 +63,7 @@ export function renderServiceCard(item, owner = true) {
     ${sites ? `<ul class="service-sites" aria-label="站点状态">${sites}</ul>` : ""}
     <div class="service-facts">${item.statusLabel !== item.ttlText ? `<strong class="service-ttl">${esc(item.ttlText)}</strong>` : ""}
       <small>${Number.isFinite(probed) ? "最近探活" : "列表刷新"}　${Number.isFinite(date) ? CHECKED.format(date) : "—"}</small></div>
-    ${owner && (actions || !item.hint) ? `<div class="service-actions">${actions || "<span>外部只读</span>"}</div>` : ""}
+    ${owner ? `<div class="service-actions">${actions || "<span>外部只读</span>"}${removeButton(item, owner)}</div>` : ""}
   </article>`;
 }
 
@@ -78,7 +95,8 @@ function pluginCard(item, option, owner, receipt, busy) {
     ${details}
     ${receipt?.probedAt ? `<p role="status">${answer ? `<strong>${esc(answer)}</strong> · ` : ""}本次验证 ${CHECKED.format(Date.parse(receipt.probedAt))}</p>` : ""}
     <div class="service-actions">${busy ? button("cancel", "取消本次验证") :
-      (option.readonly ? "<span>仅供查看</span>" : tryFirst ? trial + authorize : authorize + trial) + next + button("detect", "重新检测")}</div>
+      (option.readonly ? "<span>仅供查看</span>" : tryFirst ? trial + authorize : authorize + trial) + next + button("detect", "重新检测")}
+      ${item.id === "pi" ? "" : removeButton(item, owner)}</div>
   </article>`;
 }
 
@@ -94,13 +112,13 @@ export function renderPublicServices(root, signal, force = false, receipts = new
     <details class="plugin-owner" hidden><summary>当前仅供查看 · 如何启用所有者登录</summary>
       在公司目录的 .env.local 中设置 AGENT_COMPANY_AUTH_TOKEN。由管理员使配置生效，刷新控制台并使用该令牌登录。
       <button class="sm" id="pluginReload">重新进入控制台</button></details>
-    <div class="services-grid"></div>
+    <div class="plugin-list"></div>
   </section>`;
-  const grid = root.querySelector(".services-grid");
+  const grid = root.querySelector(".plugin-list");
   const refresh = root.querySelector("#servicesRefresh");
   const summary = root.querySelector("#servicesSummary");
   root.querySelector("#pluginReload").onclick = () => window.location.reload();
-  let entries = new Map(), acting = false, owner, mode, trial;
+  let entries = new Map(), acting = false, owner, mode, trial, management;
   const clock = setInterval(() => {
     for (const ttl of grid.querySelectorAll(".service-ttl")) {
       const item = entries.get(ttl.closest("[data-service]").dataset.service);
@@ -115,11 +133,11 @@ export function renderPublicServices(root, signal, force = false, receipts = new
     try {
       const response = await api("/api/services?plugins=1" + (force ? "&refresh=1" : ""), { signal });
       if (signal.aborted) return;
-      ({ owner, mode } = response);
+      ({ owner, mode, management } = response);
       root.querySelector(".plugin-owner").hidden = owner;
       if (!owner) receipts.clear();
       entries = new Map(response.services.map(item => [item.id, item]));
-      if (account && owner) managePi(account);
+      if (account && owner && entries.has("pi")) managePi(account);
       else paint();
     } catch (error) {
       if (!signal.aborted) summary.textContent = error.message;
@@ -128,16 +146,21 @@ export function renderPublicServices(root, signal, force = false, receipts = new
 
   function paint() {
     const services = [...entries.values()];
-    summary.textContent = (mode === "company" ? "公司模式" : "开源模式") + " · " + services.length + " 个插件";
-    const company = services.filter(item => !item.options);
-    const expanded = grid.querySelector(".company-plugins")?.open;
-    grid.innerHTML = services.filter(item => item.options).map(item => {
-      if (item.id === "pi") return renderServiceCard(item, owner);
+    const inactive = management?.inactive || [];
+    const removed = inactive.filter(s => s.section === "removed");
+    const paused = inactive.filter(s => s.section !== "removed");
+    summary.textContent = (mode === "company" ? "公司模式" : "开源模式") + " · 已启用 " + services.length +
+      (paused.length ? " · 未启用 " + paused.length : "");
+    const cards = services.map(item => {
+      if (!item.options || item.id === "pi") return renderServiceCard(item, owner);
       const option = item.options[0];
       return pluginCard(item, option, owner, receipts.get(option.provider), trial?.provider === option.provider);
-    }).join("") + (company.length ? `<details class="company-plugins"${expanded ? " open" : ""}>
-      <summary>公司运维 · ${company.length} 项</summary>
-      <div class="services-grid">${company.map(item => renderServiceCard(item, owner)).join("")}</div></details>` : "");
+    });
+    grid.innerHTML = `<div class="services-grid">${cards.join("")}${paused.map(inactiveCard).join("")}</div>`;
+    if (removed.length) grid.insertAdjacentHTML("beforeend", `<section class="removed-plugins">
+      <h4>已移除插件 · ${removed.length}</h4>
+      ${removed.map(item => `<div><span>${esc(item.name)}</span>
+        <button type="button" class="sm" data-registration="restore" data-id="${esc(item.id)}">恢复</button></div>`).join("")}</section>`);
     refresh.disabled = Boolean(trial);
     if (trial) for (const control of grid.querySelectorAll('select, button:not([data-action="cancel"])')) control.disabled = true;
   }
@@ -211,8 +234,31 @@ export function renderPublicServices(root, signal, force = false, receipts = new
     }
   }
 
+  async function register(button) {
+    if (!management || acting) return;
+    const { id, registration: action } = button.dataset;
+    const item = entries.get(id) || management.inactive.find(s => s.id === id);
+    const { revision } = management;
+    acting = true;
+    try {
+      if (!await showConfirm({ title: button.textContent + "「" + item.name + "」",
+        message: action === "remove" ? "移除后面板停止探活和操作。软件、进程、凭据和岗位不变。可从「已移除插件」恢复。" :
+          action === "enable" ? "启用后面板将探活，并按原权限开放操作。" : "恢复移除前的启用或停用状态。",
+        confirmText: button.textContent, danger: action === "remove" }) || signal.aborted) return;
+      await api("/api/services/" + encodeURIComponent(id) + "/registration", {
+        method: "POST", signal, body: JSON.stringify({ action, revision, confirm: true }),
+      });
+      receipts.clear();
+      if (!signal.aborted) await load();
+    } catch (error) {
+      if (!signal.aborted) showToast(error.message, "error");
+    } finally { acting = false; }
+  }
+
   refresh.onclick = () => { receipts.clear(); load(true); };
   grid.onclick = async event => {
+    const registration = event.target.closest("[data-registration]");
+    if (registration) return register(registration);
     const button = event.target.closest("button[data-action]");
     const item = entries.get(button?.closest("[data-service]")?.dataset.service);
     if (!item) return;

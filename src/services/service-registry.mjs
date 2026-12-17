@@ -11,7 +11,7 @@ import { localFileLinkPath } from "../shared/markdown-links.mjs";
 
 import { checkPiProviderAuth } from "../execution/adapters/pi-adapter.mjs";
 import { addPlugins, runPluginAction } from "./plugins.mjs";
-import { cliEnv, getPiLoginState, PI_LOGIN_PROVIDERS, runPiLogin } from "./pi-login.mjs";
+import { cliEnv, getPiLoginState, loginBusy, PI_LOGIN_PROVIDERS, runPiLogin } from "./pi-login.mjs";
 
 const run = promisify(execFile);
 const UNIT = /^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$/;
@@ -66,16 +66,20 @@ export function loadServiceRegistry(ctx, plugins = false, includeInactive = fals
   const opts = { cwd: ctx.paths.companyDir };
   const baselineFile = readJson("services.json", ctx, opts);
   const base = baselineFile.realTarget === path.join(fs.realpathSync(opts.cwd), "services.json") ? baselineFile.data : null;
-  const local = readJson("services.local.json", ctx, opts).data;
+  const localFile = readJson("services.local.json", ctx, opts);
+  const local = localFile.data;
   const entries = new Map();
   const valid = config => (config?.schemaVersion ?? 1) === 1 ? array(config?.services)
     .filter(item => /^[a-z0-9][a-z0-9_-]*$/.test(text(item?.id))) : [];
+  const invalid = (file, config) => file.status !== 404 &&
+    (!file.ok || !config || typeof config !== "object" || Array.isArray(config) ||
+      (config.schemaVersion ?? 1) !== 1 || (config.services !== undefined &&
+        (!Array.isArray(config.services) || valid(config).length !== config.services.length)));
+  entries.invalid = invalid(baselineFile, base) || invalid(localFile, local);
   const overrides = new Map(valid(local).map(item => [item.id, item]));
   const baseline = new Map(valid(base).map(item => [item.id, item]));
   entries.mode = base?.mode === "open" || local?.mode === "open" ? "open" :
     base?.mode === "company" || baseline.size || overrides.size ? "company" : "open";
-  // Both files are already parsed. Rapid rewrites can share inode, mtime and ctime.
-  entries.version = createHash("sha256").update(JSON.stringify([base, local])).digest("hex");
   for (const id of new Set([...baseline.keys(), ...overrides.keys()])) {
     const item = baseline.get(id), local = overrides.get(id);
     if (!includeInactive && (entries.mode === "open" || item?.enabled === false || local?.enabled === false)) continue;
@@ -86,7 +90,11 @@ export function loadServiceRegistry(ctx, plugins = false, includeInactive = fals
       local?.probe === null ? null : { ...item?.probe, ...local?.probe, script: item?.probe?.script, args: item?.probe?.args,
         siteLabels: item?.probe?.siteLabels, detailLabels: item?.probe?.detailLabels };
     entries.set(id, {
-      ...item, ...local, id, probe,
+      ...item, ...local, id, probe, groupId: id,
+      section: item?.lifecycle ? "history" : item?.category === "shared_auth" && item.probe?.type === "cred_meta" ? "optional" :
+        item?.category === "platform" ? "system" : "operations",
+      protected: Boolean(item?.selfProtected || local?.selfProtected || item?.category === "platform" ||
+        [id, item?.systemdUnit, item?.probe?.unit, item?.qrLogin?.systemdUnit].some(unit => PROTECTED.has(unit))),
       controlLevel: local?.controlLevel === "red_readonly" ? "red_readonly" : level,
       _lockedReadonly: item?.selfProtected || item?.category === "cluster" ||
         [item?.systemdUnit, item?.probe?.unit, item?.qrLogin?.systemdUnit].some(unit => PROTECTED.has(unit)) ||
@@ -101,8 +109,36 @@ export function loadServiceRegistry(ctx, plugins = false, includeInactive = fals
       _trustedManagedScript: item?.managedAction?.script, _trustedManagedArgs: item?.managedAction?.args,
     });
   }
-  if (plugins) addPlugins(entries, control);
-  return entries;
+  // File guards still need the complete registry, including disabled QR paths.
+  if (includeInactive) return entries;
+  addPlugins(entries, control);
+  const raw = ctx.db?.getSchedulerState?.("plugin_registration") ?? "{}";
+  let choices;
+  try { choices = JSON.parse(raw); } catch { choices = null; }
+  if (!choices || typeof choices !== "object" || Array.isArray(choices) ||
+      (Object.hasOwn(choices, "items") && (!choices.items || typeof choices.items !== "object" || Array.isArray(choices.items) ||
+        Object.values(choices.items).some(v => !["enabled", "removed", "removed-off"].includes(v))))) {
+    throw Object.assign(new Error("插件登记损坏，已暂停操作"), { status: 409 });
+  }
+  // A rewrite can reuse all file timestamps. The same content revision guards reads and writes.
+  entries.version = createHash("sha256").update(JSON.stringify([base, local, raw])).digest("hex");
+  entries.inactive = [];
+  entries.choices = choices;
+  for (const [id, service] of entries) {
+    const saved = !service.protected && choices.items?.[id];
+    const removed = saved === "removed" || saved === "removed-off";
+    const off = ["history", "optional"].includes(service.section) && baseline.get(id)?.enabled !== true;
+    if (!removed && (!off || saved === "enabled")) continue;
+    entries.inactive.push({ id, name: text(service.name) || id, section: removed ? "removed" : service.section, protected: Boolean(service.protected) });
+    entries.delete(id);
+  }
+  for (const [id, service] of entries.legacy) {
+    if (!entries.has(service.groupId)) entries.legacy.delete(id);
+  }
+  if (plugins) return entries;
+  entries.legacy.version = entries.version;
+  entries.legacy.mode = entries.mode;
+  return entries.legacy;
 }
 
 function control(service) {
@@ -330,16 +366,18 @@ export async function listServices(ctx, refresh = false) {
     (ctx.allowScriptProbe === false ? "readCache" : "cache");
   const registry = loadServiceRegistry(ctx, ctx.plugins);
   ctx.mode = registry.mode;
+  if (ctx.plugins && ctx.allowScriptProbe) ctx.management = { revision: registry.version, inactive: registry.inactive };
   if (rt.version !== registry.version) {
     invalidateLists(ctx);
     rt.version = registry.version;
   }
   if (rt[key]?.pending || (!refresh && rt[key] && now < rt[key].until)) return rt[key].result;
   const cache = rt[key] = { pending: true, until: Infinity };
-  cache.result = Promise.all([...registry.values()].map(async service => {
+  cache.result = withServiceActivity(ctx, () => Promise.all([...registry.values()].map(async service => {
     const controlLevel = control(service);
     const result = await probeService(service, ctx, now, refresh, cache).catch(() => state("red", "探测失败"));
-    return { id: service.id, name: text(service.name) || service.id, ownerRole: text(service.ownerRole),
+    return { ...(ctx.plugins && { section: service.section || "core", protected: Boolean(service.protected) }),
+      id: service.id, name: text(service.name) || service.id, ownerRole: text(service.ownerRole),
       category: text(service.category), purpose: text(service.purpose), controlLevel, ...result,
       statusLabel: typeof service.check === "function" || controlLevel === "green_pi_login" ? result.ttlText : { green: "正常", yellow: "待处理", red: "异常" }[result.status],
       ...(controlLevel === "green_pi_login" && { provider: service.probe.provider }),
@@ -352,12 +390,36 @@ export async function listServices(ctx, refresh = false) {
       canProbe: controlLevel !== "red_readonly" && Boolean(service._trustedProbeScript),
       checkedAt: new Date(now).toISOString(),
       optional: service.optional === true, confirmStopMessage: text(service.confirmStopMessage) };
-  })).finally(() => { cache.pending = false; cache.until = Math.min(cache.until, (ctx.now || Date.now)() + CACHE_MS); });
+  }))).finally(() => { cache.pending = false; cache.until = Math.min(cache.until, (ctx.now || Date.now)() + CACHE_MS); });
   return cache.result;
 }
 
 const QR_TIMEOUT = 30_000;
 const stamp = file => file.ok ? `${file.stat.ino}:${file.stat.mtimeMs}` : null;
+
+// This preference never edits a service definition, a credential or a machine service.
+export function changeRegistration(id, ctx, body) {
+  if (body?.confirm !== true || !["remove", "restore", "enable"].includes(body.action)) return fail(400, "请确认插件操作");
+  return ctx.db.transaction(() => {
+    const entries = loadServiceRegistry(ctx, true);
+    if (entries.invalid || entries.version !== body.revision) return fail(409, "插件列表已变化，请刷新后重试");
+    const active = entries.get(id), inactive = entries.inactive.find(item => item.id === id);
+    if (!active && !inactive) return fail(404, "没有这个插件");
+    if ((active || inactive).protected) return fail(403, "系统或自保护服务不可移除");
+    const removed = inactive?.section === "removed";
+    if (removed !== (body.action === "restore") || (body.action === "enable" && active)) return fail(409, "插件状态已变化");
+    const rt = runtime(ctx);
+    if (rt.inFlight || loginBusy(ctx.paths) ||
+        serviceActionBusy(rt, id) || (rt.qrStarting.has(id) && Date.now() - rt.qrStarting.get(id).at < QR_TIMEOUT)) return fail(409, "检测或操作尚未结束，请稍后重试");
+    const changes = new Map(Object.entries(entries.choices.items || {}));
+    if (body.action === "remove") changes.set(id, active ? "removed" : "removed-off");
+    else if (changes.get(id) === "removed-off") changes.delete(id);
+    else changes.set(id, "enabled");
+    ctx.db.setSchedulerState("plugin_registration", JSON.stringify({ revision: randomUUID(), items: Object.fromEntries(changes) }));
+    invalidateLists(ctx);
+    return { ok: true, status: 200 };
+  });
+}
 
 export function checkServiceAccess(id, endpoint, ctx) {
   const registry = loadServiceRegistry(ctx, true);
@@ -632,7 +694,18 @@ async function runScriptAction(service, action, ctx, body) {
   } finally { if (!rt.actions.get(id)) rt.actions.delete(id); }
 }
 
-export async function runServiceAction(id, action, ctx, body) {
+export async function withServiceActivity(ctx, work) {
+  const rt = runtime(ctx);
+  rt.inFlight = (rt.inFlight || 0) + 1;
+  try { return await work(); }
+  finally { rt.inFlight--; }
+}
+
+export function runServiceAction(id, action, ctx, body) {
+  return withServiceActivity(ctx, () => performServiceAction(id, action, ctx, body));
+}
+
+async function performServiceAction(id, action, ctx, body) {
   const access = checkServiceAccess(id, "action", ctx);
   if (!access.ok) return access;
   const { service, level } = access;

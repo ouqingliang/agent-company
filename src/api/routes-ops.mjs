@@ -15,7 +15,7 @@ import { localFileLinkPath } from "../shared/markdown-links.mjs";
 import { resolveAntigravityBinary } from "../execution/adapters/antigravity-adapter.mjs";
 import { getRuntimeDiagnostics } from "../execution/adapters/index.mjs";
 import { getAllReposStatusAsync, invalidateRepoStatusCache, syncRepo } from "../system/git-sync.mjs";
-import { checkServiceAccess, getServiceQrState, guardServicePrivateReadRequest, guardServiceQrRawRequest, listServices, runServiceAction } from "../services/service-registry.mjs";
+import { changeRegistration, loadServiceRegistry, withServiceActivity, checkServiceAccess, getServiceQrState, guardServicePrivateReadRequest, guardServiceQrRawRequest, listServices, runServiceAction } from "../services/service-registry.mjs";
 import { getCallerRoleId, hasOwnerBearer, isRequestAuthenticated, parseLimitOffset, readJsonBody, sendJson, slimTriggerLog } from "./http-helpers.mjs";
 
 const MAX_READABLE_MD_BYTES = 512 * 1024;
@@ -228,24 +228,34 @@ export async function handleOpsRoutes({
       sendJson(res, 403, { error: "请在当前控制台提交" });
     } else {
       try {
+        const body = req.method === "POST" ? await readJsonBody(req) : null;
+        const companyConfig = configStore.loadConfig();
+        const ctx = { paths, db, companyConfig };
+        const pi = loadServiceRegistry(ctx, true).get("pi");
+        if (!pi) {
+          sendJson(res, 404, { error: "请先恢复 Pi 插件" });
+          return true;
+        }
         let status;
         if (req.method === "POST") {
-          const body = await readJsonBody(req);
+          if (pi.option("google-ai-ultra").readonly && pi.option("openai-codex").readonly) {
+            sendJson(res, 403, { error: "Pi 插件只读" });
+            return true;
+          }
           const probe = { PI_OFFLINE: "1" };
           for (const k of ["PATH", "Path", "SystemRoot", "HOME", "USERPROFILE", "PI_CODING_AGENT_DIR", "AGENT_COMPANY_CODE_DIR"]) {
             if (env[k]) probe[k] = env[k];
           }
           if (body?.action === "default") {
-            const companyConfig = configStore.loadConfig();
-            const account = checkServiceAccess("pi", "action", { paths, companyConfig }).service?.option(body.provider);
+            const account = pi.option(body.provider);
             if (account?.readonly || (!account && !listPiProviders(env).providers.some(p => p.provider === body.provider && !p.readonly))) {
               throw new PiConfigError("请选择可管理的 Pi 账号或服务商");
             }
-            await savePiDefault(env, body, getRuntimeCatalog(companyConfig, env).runtimes.pi.models, dir =>
-              readPiStartupModel(companyConfig.runtimeDefaults?.piBin, { ...probe, PI_CODING_AGENT_DIR: dir }));
+            await withServiceActivity(ctx, () => savePiDefault(env, body, getRuntimeCatalog(companyConfig, env).runtimes.pi.models, dir =>
+              readPiStartupModel(companyConfig.runtimeDefaults?.piBin, { ...probe, PI_CODING_AGENT_DIR: dir })));
           } else savePiProvider(env, body);
           if (["save", "check"].includes(body.action)) {
-            const result = await checkPiProviderAuth(configStore.loadConfig().runtimeDefaults?.piBin, body.provider, probe);
+            const result = await withServiceActivity(ctx, () => checkPiProviderAuth(companyConfig.runtimeDefaults?.piBin, body.provider, probe));
             status = result.missing ? "missing" : result.status;
           }
         }
@@ -259,7 +269,7 @@ export async function handleOpsRoutes({
     }
     return true;
   }
-  const serviceRoute = /^\/api\/services\/([a-z0-9_-]+)\/(action|qr)$/.exec(pathname);
+  const serviceRoute = /^\/api\/services\/([a-z0-9_-]+)\/(action|qr|registration)$/.exec(pathname);
   const serviceList = req.method === "GET" && pathname === "/api/services";
   if (serviceList || (serviceRoute && req.method === (serviceRoute[2] === "qr" ? "GET" : "POST"))) {
     res.setHeader("Cache-Control", "no-store");
@@ -275,7 +285,7 @@ export async function handleOpsRoutes({
       ctx.authToken = masterToken;
       ctx.allowScriptProbe = !req._authRole && Boolean(masterToken && isRequestAuthenticated(req, masterToken));
       const services = await listServices(ctx, url.searchParams.get("refresh") === "1");
-      sendJson(res, 200, { services, ...(ctx.plugins && { mode: ctx.mode, owner: ctx.allowScriptProbe }) });
+      sendJson(res, 200, { services, ...(ctx.plugins && { mode: ctx.mode, owner: ctx.allowScriptProbe, management: ctx.management }) });
     } else {
       const [, id, endpoint] = serviceRoute;
       let result;
@@ -283,8 +293,10 @@ export async function handleOpsRoutes({
         result = { status: 403, error: "仅控制台会话可操作服务或查看登录二维码" };
       } else if (!masterToken || !isRequestAuthenticated(req, masterToken)) {
         result = { status: 401, error: "未配置或未通过控制台访问令牌认证，已拒绝服务控制与扫码访问" };
-      } else if (endpoint === "action" && !hasOwnerBearer(req, masterToken) && !allowsCookieServiceAction(req.headers)) {
+      } else if (endpoint !== "qr" && !hasOwnerBearer(req, masterToken) && !allowsCookieServiceAction(req.headers)) {
         result = { status: 403, error: "请在当前控制台提交服务操作" };
+      } else if (endpoint === "registration") {
+        result = changeRegistration(id, ctx, await readJsonBody(req));
       } else {
         const access = checkServiceAccess(id, endpoint, ctx);
         if (!access.ok) result = access;
@@ -369,7 +381,7 @@ export async function handleOpsRoutes({
     const rawPath = url.searchParams.get("path");
     const companyConfig = configStore.loadConfig();
     const masterToken = String(process.env.AGENT_COMPANY_AUTH_TOKEN || configStore.loadLocalEnv().AGENT_COMPANY_AUTH_TOKEN || "").trim();
-    const qrGuard = guardServiceQrRawRequest(rawPath, { paths, companyConfig }, {
+    const qrGuard = guardServiceQrRawRequest(rawPath, { paths, db, companyConfig }, {
       isWorker: Boolean(req._authRole),
       isOwnerAuth: Boolean(masterToken && isRequestAuthenticated(req, masterToken)),
     });

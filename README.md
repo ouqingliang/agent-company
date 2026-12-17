@@ -45,7 +45,9 @@ Open **系统 → 插件** (System → Plugins). Mock works without installing a
 - **Codex**, **Agy (Antigravity)** and **Gemini** have separate sign-ins. Codex offers a device code. Follow the terminal instructions on the Agy and Gemini cards.
 - **Pi** groups Google AI Ultra and OpenAI Codex sign-in, API keys and custom models under **登录与模型设置**. To try a subscription, select a model, click **试问一句** and confirm the possible quota cost.
 
-Company operations are collapsed on the same panel. Use `"mode": "open"` in `services.json` to show just the four runtimes and Lark. See [configuration and rollback](docs/architecture.md#plugins).
+All plugins share one grid. The console owner can click **移除** on a card to stop panel checks and disable its actions. Installed software, running processes, credentials and roles stay intact. Under **已移除插件**, choose **恢复** to return a card to its prior state. Historical entries start inactive and can be enabled or removed. Protected cards cannot be removed.
+
+Use `"mode": "open"` in `services.json` to hide company plugins. Switching back to company mode preserves removal choices. See [configuration and rollback](docs/architecture.md#plugins).
 
 ## Install the clients
 
