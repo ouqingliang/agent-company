@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { hasSensitiveCredentialSegment } from "../src/core/file-guard.mjs";
 import { createCompanyApp } from "../src/server.mjs";
 import { getRuntimeCatalog } from "../src/execution/runtime-catalog.mjs";
-import { listPiProviders, savePiProvider } from "../src/execution/pi-providers.mjs";
+import { listPiProviders, savePiDefault, savePiProvider } from "../src/execution/pi-providers.mjs";
 import { runPiWorker } from "../src/execution/adapters/pi-adapter.mjs";
 import { piModel } from "../src/execution/pi-runtime.mjs";
 import { applyRuntimeChange, applyProviderChange, getModelOptions, getThinkingOptions } from "../ui/js/role-form-model.js";
@@ -144,6 +144,39 @@ test("Pi rejects command values, unsafe targets, overrides, invalid files and cr
   assert.equal(fs.readFileSync(target, "utf8"), "{}");
 });
 
+test("Pi default requires the native startup pair and an unchanged private profile", async t => {
+  const { dir, env, key, read, write, file } = fixture(t);
+  const initial = { defaultProvider: "openai-codex", defaultModel: "gpt-6.1-terra", retry: { enabled: false } };
+  const wanted = { action: "default", provider: "deepseek", model: "deepseek-v4-pro" };
+  const auth = { deepseek: { type: "api_key", key } };
+  const pi = () => getRuntimeCatalog({}, env).runtimes.pi;
+  const save = probe => savePiDefault(env, wanted, pi().models, probe);
+  assert.equal(pi().hasSavedDefault, false);
+  write("settings", initial);
+  const before = fs.readFileSync(file("settings"));
+  await assert.rejects(save(() => assert.fail()), /先登录.*API Key/);
+  write("auth", auth);
+  for (const result of [undefined, null, { provider: "other", id: wanted.model }, { provider: wanted.provider, id: "other" }]) {
+    await assert.rejects(save(scratch => {
+      assert.equal(path.dirname(scratch), dir);
+      assert.ok(hasSensitiveCredentialSegment(scratch));
+      assert.equal(fs.statSync(scratch).mode & 0o777, 0o700);
+      for (const name of fs.readdirSync(scratch)) assert.equal(fs.statSync(path.join(scratch, name)).mode & 0o777, 0o600);
+      assert.deepEqual(read("settings"), initial);
+      return result;
+    }), /原默认设置未变/);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["auth.json", "settings.json"]);
+    assert.ok(before.equals(fs.readFileSync(file("settings"))));
+    assert.deepEqual(read("auth"), auth);
+  }
+  await assert.rejects(save(() => {
+    write("auth", {});
+    return { provider: wanted.provider, id: wanted.model };
+  }), /配置已变化/);
+  assert.ok(before.equals(fs.readFileSync(file("settings"))));
+  assert.deepEqual(read("auth"), {});
+});
+
 test("owner API checks local readiness, preserves OAuth and rejects anonymous, worker and cross-site changes", async t => {
   const { root, env, key, file, read, write, spec } = fixture(t);
   const owner = randomUUID(), worker = randomUUID();
@@ -153,8 +186,18 @@ test("owner API checks local readiness, preserves OAuth and rejects anonymous, w
   const cli = path.join(root, "test-pi");
   fs.writeFileSync(cli, `#!${process.execPath}
     const args = process.argv.slice(2);
-    if (args.join(" ") !== "auth check --provider deepseek --json --no-refresh" ||
-        process.env.AGENT_COMPANY_AUTH_TOKEN || process.env.PI_OFFLINE !== "1") process.exit(1);
+    if (process.env.AGENT_COMPANY_AUTH_TOKEN || process.env.PI_OFFLINE !== "1") process.exit(1);
+    if (args[0] === "--mode") {
+      const fs = require("node:fs");
+      if (args.join(" ") !== "--mode rpc --no-session --no-extensions --no-context-files --no-tools --no-skills --no-mcp") process.exit(1);
+      const { id, type } = JSON.parse(fs.readFileSync(0, "utf8"));
+      if (type !== "get_state") process.exit(1);
+      const s = JSON.parse(fs.readFileSync(process.env.PI_CODING_AGENT_DIR + "/settings.json"));
+      const model = { provider: s.defaultProvider, id: s.defaultModel === "gpt-6.3-astra" ? "gpt-6.2-sol" : s.defaultModel };
+      console.log(JSON.stringify({ type: "response", command: type, id, success: true, data: { model } }));
+      process.exit(0);
+    }
+    if (args.join(" ") !== "auth check --provider deepseek --json --no-refresh") process.exit(1);
     console.log(JSON.stringify({ status:"ready", detail:"ignored diagnostic" }));`, { mode: 0o700 });
   fs.writeFileSync(path.join(root, "company.json"), JSON.stringify({ runtimeDefaults: { piBin: cli } }));
   const configure = token => fs.writeFileSync(path.join(root, ".env.local"),
@@ -207,6 +250,13 @@ test("owner API checks local readiness, preserves OAuth and rejects anonymous, w
   await call(400, { ...preferred, apiKey: key });
   await call(400, { action: "default", provider: "openai", model: "gpt-6.3-astra" });
   assert.deepEqual(read("settings"), { retry: { enabled: false } });
+  const codex = { action: "default", provider: "openai-codex", model: "gpt-6.1-terra" };
+  await call(200, codex);
+  const saved = fs.readFileSync(file("settings"));
+  assert.match((await call(400, { ...codex, model: "gpt-6.3-astra" })).error, /模型目录/);
+  await call(400, { ...codex, model: "gpt-6.2-sol" });
+  assert.ok(saved.equals(fs.readFileSync(file("settings"))));
+  assert.equal(getRuntimeCatalog({}, env).runtimes.pi.defaultModel, codex.model);
   await call(200, preferred);
   assert.deepEqual(read("settings"), { retry: { enabled: false }, defaultProvider: spec.provider, defaultModel: preferred.model });
   assert.equal(fs.statSync(file("settings")).mode & 0o777, 0o600);
@@ -237,10 +287,14 @@ test("owner API checks local readiness, preserves OAuth and rejects anonymous, w
     process.exitCode = 1;`);
   const check = { action: "check", provider: "deepseek" };
   assert.equal((await call(200, check)).status, "invalid");
+  assert.match((await call(400, preferred)).error, /无法确认/);
+  assert.equal(read("settings").defaultModel, ultra.model);
   fs.unlinkSync(cli);
   configure(owner);
   fs.appendFileSync(path.join(root, ".env.local"), "\nPATH=" + root);
   assert.equal((await call(200, check)).status, "missing");
+  assert.match((await call(400, preferred)).error, /无法确认/);
+  assert.equal(read("settings").defaultModel, ultra.model);
   for (const url of ["/api/pi/providers", "/api/state", "/api/runtime-catalog?refresh=0"]) await call(200, null, undefined, url);
   await call(200, { action:"delete", provider:"deepseek" });
   assert.deepEqual(read("auth"), auth);

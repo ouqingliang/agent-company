@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { selectedModel } from "../shared/model-id.mjs";
 
@@ -56,12 +57,16 @@ function read(dir, name) {
   } finally { fs.closeSync(fd); }
 }
 
-// A single operation touches one file. Use the same lock directory as Pi's auth store.
-function update(dir, name, mutate) {
-  checkDirectory(dir, true);
-  const file = path.join(dir, name), lock = file + ".lock", tmp = file + "." + randomUUID();
+function checkWritableDirectory(dir, create = true) {
+  requireValue(checkDirectory(dir, create), "尚未接入 Pi，请先登录账号或保存 API Key。");
   const stat = fs.statSync(dir);
   requireValue(!process.getuid || (stat.uid === process.getuid() && !(stat.mode & 0o022)), "Pi 目录的归属或权限不安全");
+}
+
+// A single operation touches one file. Use the same lock directory as Pi's auth store.
+function update(dir, name, mutate) {
+  checkWritableDirectory(dir);
+  const file = path.join(dir, name), lock = file + ".lock", tmp = file + "." + randomUUID();
   fs.mkdirSync(lock, { mode: 0o700 });
   try {
     const data = read(dir, name);
@@ -147,12 +152,36 @@ export function piDefaults(env, models) {
   }
 }
 
-export function savePiDefault(env, body, models) {
+export async function savePiDefault(env, body, models, startupModel) {
   const { provider, model } = body;
   requireValue(only(body, ["action", "provider", "model"]) && hasPiModel(models, provider, model), "请选择该服务商目录中的可用模型");
-  update(piAgentDir(env), "settings.json", data => {
-    data.defaultProvider = provider;
-    data.defaultModel = model;
+
+  // Let Pi resolve the candidate without explicit model flags or a temporary change to live settings.
+  const dir = piAgentDir(env);
+  checkWritableDirectory(dir, false);
+  const snapshot = (settings = read(dir, "settings.json")) => ({
+    "settings.json": settings, "auth.json": read(dir, "auth.json"),
+    "models.json": read(dir, "models.json"), "models-store.json": read(dir, "models-store.json"),
+  });
+  const files = snapshot();
+  requireValue(files["auth.json"][provider] || files["models.json"].providers?.[provider]?.apiKey,
+    "此服务商尚未接入。请先登录账号或保存并检查 API Key。原默认设置未变。");
+  const pair = { defaultProvider: provider, defaultModel: model };
+  const scratch = fs.mkdtempSync(path.join(dir, ".pi-credentials-"));
+  try {
+    for (const [name, value] of Object.entries(files)) {
+      const candidate = name === "settings.json" ? { ...value, ...pair } : value;
+      fs.writeFileSync(path.join(scratch, name), JSON.stringify(candidate), { flag: "wx", mode: 0o600 });
+    }
+    const selected = await startupModel(scratch);
+    requireValue(selected !== undefined, "无法确认 Pi 的启动模型。请检查本机 Pi 版本和配置后重试，原默认设置未变。");
+    requireValue(selected?.provider === provider && selected.id === model,
+      "本机 Pi 启动时未选中此模型。请核对 Pi 模型目录和登录状态，或换一个模型。原默认设置未变。");
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+
+  update(dir, "settings.json", data => {
+    requireValue(isDeepStrictEqual(files, snapshot(data)), "检查期间 Pi 配置已变化，请刷新后重试。");
+    Object.assign(data, pair);
   });
 }
 

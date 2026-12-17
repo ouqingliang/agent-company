@@ -1,6 +1,6 @@
 import { getRuntimeCatalog } from "../execution/runtime-catalog.mjs";
 import { listPiProviders, PiConfigError, savePiDefault, savePiProvider } from "../execution/pi-providers.mjs";
-import { checkPiProviderAuth } from "../execution/adapters/pi-adapter.mjs";
+import { checkPiProviderAuth, readPiStartupModel } from "../execution/adapters/pi-adapter.mjs";
 import { createCodexQuotaCache } from "../services/codex-quota.mjs";
 import fs from "node:fs";
 import { execFile } from "node:child_process";
@@ -231,19 +231,20 @@ export async function handleOpsRoutes({
         let status;
         if (req.method === "POST") {
           const body = await readJsonBody(req);
+          const probe = { PI_OFFLINE: "1" };
+          for (const k of ["PATH", "Path", "SystemRoot", "HOME", "USERPROFILE", "PI_CODING_AGENT_DIR", "AGENT_COMPANY_CODE_DIR"]) {
+            if (env[k]) probe[k] = env[k];
+          }
           if (body?.action === "default") {
             const companyConfig = configStore.loadConfig();
             const account = checkServiceAccess("pi", "action", { paths, companyConfig }).service?.option(body.provider);
             if (account?.readonly || (!account && !listPiProviders(env).providers.some(p => p.provider === body.provider && !p.readonly))) {
               throw new PiConfigError("请选择可管理的 Pi 账号或服务商");
             }
-            savePiDefault(env, body, getRuntimeCatalog(companyConfig, env).runtimes.pi.models);
+            await savePiDefault(env, body, getRuntimeCatalog(companyConfig, env).runtimes.pi.models, dir =>
+              readPiStartupModel(companyConfig.runtimeDefaults?.piBin, { ...probe, PI_CODING_AGENT_DIR: dir }));
           } else savePiProvider(env, body);
           if (["save", "check"].includes(body.action)) {
-            const probe = { PI_OFFLINE: "1" };
-            for (const k of ["PATH", "Path", "SystemRoot", "HOME", "USERPROFILE", "PI_CODING_AGENT_DIR", "AGENT_COMPANY_CODE_DIR"]) {
-              if (env[k]) probe[k] = env[k];
-            }
             const result = await checkPiProviderAuth(configStore.loadConfig().runtimeDefaults?.piBin, body.provider, probe);
             status = result.missing ? "missing" : result.status;
           }

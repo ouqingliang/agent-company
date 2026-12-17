@@ -264,6 +264,7 @@ export function getRuntimeCatalog(companyConfig = {}, env = process.env, { probe
       defaultProvider: "openai-codex",
       providers: piLoaded.providers,
       defaultModel: ASTRA,
+      hasSavedDefault: Boolean(piLoaded.defaults),
       ...piLoaded.defaults,
       defaultThinking: "off",
       models: piLoaded.models,

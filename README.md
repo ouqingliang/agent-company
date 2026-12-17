@@ -78,7 +78,7 @@ Use `node bin/co.mjs` as shown above, or `co` if you have linked the project wit
 
 Sign in as the console owner. Open **系统 → 插件 → Pi → 登录与模型设置**. Choose **DeepSeek**, enter the key and click **保存并检查**. A green result confirms that Pi recognizes a local credential. It makes no model request. In a new or existing role, choose **Pi**, **deepseek** and a model such as **deepseek-flash**.
 
-Use **新增自定义** to add a compatible provider. Enter its ID, protocol, trusted Base URL, key and models or start from the OpenAI template. The model picker updates immediately. Leave the key blank to retain it when editing. Changing the endpoint requires re-entering the key. Check affected roles before deleting a provider. Choose **设为 Pi 默认模型** to set the default for Pi and roles switching to Pi. Existing roles keep their choices. Switch the default before removing its model or key. See [Pi credentials and models](docs/architecture.md#pi-credentials-and-models).
+Use **新增自定义** to add a compatible provider. Enter its ID, protocol, trusted Base URL, key and models or start from the OpenAI template. The model picker updates immediately. Leave the key blank to retain it when editing. Changing the endpoint requires re-entering the key. Check affected roles before deleting a provider. Choose **设为 Pi 默认模型** to check Pi’s startup selection offline. Only a matching provider and model become the default for Pi and roles switching to Pi. A mismatch leaves the previous setting intact. Existing roles keep their choices. Switch the default before removing its model or key. See [Pi credentials and models](docs/architecture.md#pi-credentials-and-models).
 
 ## Configure a company
 

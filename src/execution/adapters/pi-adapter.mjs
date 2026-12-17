@@ -338,6 +338,28 @@ export async function runPiWorker({
   });
 }
 
+// An explicit --model can succeed even when a fresh Pi session would silently fall back.
+export function readPiStartupModel(piBin, env) {
+  const command = piCommand(piBin, ["--mode", "rpc", "--no-session", "--no-extensions", "--no-context-files",
+    "--no-tools", "--no-skills", "--no-mcp"], env);
+  return new Promise(resolve => {
+    const child = execFile(...command, { cwd: env.PI_CODING_AGENT_DIR, env, windowsHide: true,
+      timeout: 8000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 }, (error, stdout) => {
+      if (!error) for (const line of stdout.split("\n")) {
+        try {
+          const msg = JSON.parse(line);
+          if (msg.type === "response" && msg.id === "startup" && msg.command === "get_state" && msg.success === true) {
+            return resolve(msg.data?.model ?? null);
+          }
+        } catch { /* Do not forward CLI diagnostics. */ }
+      }
+      resolve();
+    });
+    child.stdin.on("error", () => {}); // The CLI may exit before reading stdin.
+    child.stdin.end('{"id":"startup","type":"get_state"}\n');
+  });
+}
+
 export function checkPiProviderAuth(piBin, provider, env) {
   const command = piCommand(piBin, ["auth", "check", "--provider", provider, "--json", "--no-refresh"], env);
   return new Promise(resolve => {

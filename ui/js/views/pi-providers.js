@@ -42,12 +42,13 @@ export async function openPiProviders(root, signal, { accounts, initial, back, r
   }
   form.oninput = e => { if (!e.target.matches("#piChoice, #piModel")) markEdited(); };
 
+  const isDefault = (provider, model) => runtime.hasSavedDefault && provider === runtime.defaultProvider && model === runtime.defaultModel;
   function showModels(id, readonly) {
     const models = runtime.models.filter(m => m.provider === id && !m.legacy);
     if (!models.length) return;
     fields.insertAdjacentHTML("beforeend", `<div class="pi-choice pi-default">
       <label>模型<select id="piModel">${models.map(m => {
-        const selected = id === runtime.defaultProvider && m.id === runtime.defaultModel;
+        const selected = isDefault(id, m.id);
         const name = m.label === m.id ? m.id : m.label + " · " + m.id;
         return `<option value="${esc(m.id)}"${selected ? " selected" : ""}>${esc(name)}${selected ? "（默认）" : ""}</option>`;
       }).join("")}</select></label>
@@ -62,7 +63,7 @@ export async function openPiProviders(root, signal, { accounts, initial, back, r
         levels.length ? "推理档位 " + levels.join(" / ") : "不支持推理",
         m.contextWindow && "上下文 " + m.contextWindow + " token", m.maxTokens && "输出上限 " + m.maxTokens + " token",
       ].filter(Boolean).join(" · ");
-      if (button) button.disabled = id === runtime.defaultProvider && m.id === runtime.defaultModel;
+      if (button) button.disabled = isDefault(id, m.id);
     };
     select.onchange();
     if (button) button.onclick = () => submit("default");
@@ -84,7 +85,7 @@ export async function openPiProviders(root, signal, { accounts, initial, back, r
         <optgroup label="自定义服务">${data.providers.filter(p => !p.builtin).map(choice).join("")}
           <option value="" ${!current ? "selected" : ""}>新增自定义服务</option></optgroup>
       </select></label><button type="button" data-new>＋ 新增自定义</button></div>
-      <p>当前默认 · ${esc(runtime.defaultProvider)} / ${esc(runtime.defaultModel)}</p>`;
+      <p>${runtime.hasSavedDefault ? "当前默认" : "未设置 Pi 默认模型，岗位预选"} · ${esc(runtime.defaultProvider)} / ${esc(runtime.defaultModel)}</p>`;
     fields.querySelector("#piChoice").onchange = e => paint(e.target.value);
     fields.querySelector("[data-new]").onclick = () => paint("");
     if (current) showModels(id, current.readonly);
@@ -175,6 +176,7 @@ export async function openPiProviders(root, signal, { accounts, initial, back, r
       if (!panel.isConnected) return;
       paint(action === "delete" ? "deepseek" : provider);
       if (action === "default") {
+        if (!isDefault(provider, body.model)) throw new Error("岗位目录与所选模型不一致，请刷新后核对 Pi 默认设置。");
         status.dataset.status = "green";
         status.textContent = "已更新 Pi 默认模型，已有岗位保持原选择。";
         return;
