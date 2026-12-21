@@ -1734,6 +1734,7 @@ button.org-orb {
   color: var(--muted);
 }
 .usage-state h3 { font-size: 15px; color: var(--text); }
+.usage-state-actions { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; }
 .usage-error h3 { color: #fca5a5; }
 .usage-spinner {
   width: 22px;

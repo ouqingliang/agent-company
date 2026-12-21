@@ -489,8 +489,17 @@ test("SQLite incremental rollup matches full aggregateUsage across syncs, runnin
   assert.equal(afterUpdate.meta.cacheMode, "full-rebuild");
   verifyAllParity();
 
-  // Dropping rollup tables and querying again rebuilds idempotently
-  companyDb.db.exec("DROP TABLE usage_hourly_rollup; DROP TABLE usage_rollup_meta; DROP TABLE usage_codex_state; DROP TABLE usage_run_deltas;");
+  // Dropping rollup tables and querying again rebuilds idempotently (and usage_run_deltas must not exist).
+  assert.equal(
+    companyDb.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='usage_run_deltas'").get(),
+    undefined
+  );
+  const legacyStateRow = companyDb.db.prepare("SELECT state_key FROM usage_codex_state WHERE kind='legacy' LIMIT 1").get();
+  assert.ok(legacyStateRow);
+  assert.ok(!legacyStateRow.state_key.includes("\0"));
+  assert.deepEqual(JSON.parse(legacyStateRow.state_key), ["platform-dev", "gpt-6.2-sol"]);
+
+  companyDb.db.exec("DROP TABLE usage_hourly_rollup; DROP TABLE usage_rollup_meta; DROP TABLE usage_codex_state;");
   const afterDrop = companyDb.queryUsage({ roles });
   assert.equal(afterDrop.meta.cacheMode, "full-rebuild");
   verifyAllParity();
@@ -604,4 +613,155 @@ test("incremental rollup warm query is faster than full-table aggregateUsage on 
 
   assert.ok(newAvgMs < oldAvgMs, `Expected warm rollup (${newAvgMs.toFixed(2)}ms) < full scan (${oldAvgMs.toFixed(2)}ms)`);
   assert.ok(newAvgMs < 10, `Expected warm filtered query < 10ms, got ${newAvgMs.toFixed(2)}ms`);
+});
+
+test("half-hour timezone (Asia/Kolkata) splits same UTC hour across local hours and days with 100% parity", (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-company-usage-ist-"));
+  const companyDb = new CompanyDatabase(path.join(tempDir, "ist.db"), { cleanupInterrupted: false });
+  t.after(() => {
+    companyDb.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const insert = companyDb.db.prepare(`
+    INSERT INTO runs (id, role_id, session_id, trigger_type, runtime, model, status, input_tokens, cache_read_tokens, output_tokens, token_accounting, duration_ms, started_at)
+    VALUES (?, 'platform-dev', ?, 'manual', 'antigravity-cli', 'gemini-4-neon-high', 'completed', ?, ?, ?, 'delta', 1000, ?)
+  `);
+  // Same UTC hour (18:xxZ), but Asia/Kolkata (+05:30) crosses both hour and date boundary!
+  insert.run("k1", "sk1", 100, 400, 20, "2026-12-20T18:10:00.000Z"); // 2026-12-20 23:40 IST
+  insert.run("k2", "sk1", 200, 800, 50, "2026-12-20T18:40:00.000Z"); // 2026-12-21 00:10 IST
+
+  const opts = { timeZone: "Asia/Kolkata", from: "2026-12-20", to: "2026-12-21", granularity: "hour" };
+  const actual = companyDb.queryUsage(opts);
+  const expected = aggregateUsage(companyDb.listRunsForUsage(), opts);
+  assertUsageEquivalent(actual, expected, "asia-kolkata-hour-day-split");
+  assert.equal(actual.series[23].bucket, "2026-12-20 23:00");
+  assert.equal(actual.series[23].totalTokens, 520);
+  assert.equal(actual.series[24].bucket, "2026-12-21 00:00");
+  assert.equal(actual.series[24].totalTokens, 1050);
+});
+
+test("non-default timezone preserves exact legacyWindowEnd for legacy Codex rows across day boundary", (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-company-usage-legacy-tz-"));
+  const companyDb = new CompanyDatabase(path.join(tempDir, "legacy-tz.db"), { cleanupInterrupted: false });
+  t.after(() => {
+    companyDb.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  companyDb.db.prepare(`
+    INSERT INTO runs (id, role_id, session_id, trigger_type, runtime, model, status, input_tokens, cache_read_tokens, output_tokens, token_accounting, duration_ms, started_at)
+    VALUES ('l1', 'platform-dev', '', 'manual', 'codex', 'gpt-6.2-sol', 'completed', 1000, 700, 80, 'cumulative', 2000, '2026-12-10T20:00:00.000Z')
+  `).run();
+
+  // In Asia/Shanghai it's 2026-12-11, in UTC it's 2026-12-10!
+  const cst = companyDb.queryUsage({});
+  assert.equal(cst.meta.legacyWindowEnd, "2026-12-11");
+
+  const utc = companyDb.queryUsage({ timeZone: "UTC" });
+  const utcRef = aggregateUsage(companyDb.listRunsForUsage(), { timeZone: "UTC" });
+  assert.equal(utc.meta.legacyWindowEnd, "2026-12-10");
+  assertUsageEquivalent(utc, utcRef, "utc-legacy-window-end");
+});
+
+test("dirty_rebuild race with earliestRunning before watermark rebuilds without nested transaction error or double count", (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-company-usage-race-"));
+  const companyDb = new CompanyDatabase(path.join(tempDir, "race.db"), { cleanupInterrupted: false });
+  t.after(() => {
+    companyDb.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const insert = companyDb.db.prepare(`
+    INSERT INTO runs (id, role_id, session_id, trigger_type, runtime, model, status, input_tokens, cache_read_tokens, output_tokens, token_accounting, duration_ms, started_at)
+    VALUES (?, 'platform-dev', ?, 'manual', 'codex', 'gpt-6.3-astra', ?, ?, ?, ?, 'cumulative', 1000, ?)
+  `);
+  insert.run("c1", "s1", "completed", 1000, 800, 50, "2026-12-20T01:00:00.000Z");
+  insert.run("c2", "s1", "completed", 2000, 1700, 100, "2026-12-20T02:00:00.000Z");
+  insert.run("c3", "s1", "completed", 3000, 2600, 150, "2026-12-20T03:00:00.000Z");
+  companyDb.queryUsage({});
+
+  // Simulate historical settled run flipped back to running while also appending a newer run
+  companyDb.db.prepare("UPDATE runs SET status = 'running', input_tokens = 1200 WHERE id = 'c1'").run();
+  insert.run("c4", "s1", "completed", 3600, 3100, 180, "2026-12-20T04:00:00.000Z");
+  // Must NOT throw "cannot start a transaction within a transaction" and must match exact full calculation!
+  const mid = companyDb.queryUsage({});
+  assert.equal(mid.meta.cacheMode, "full-rebuild");
+  assertUsageEquivalent(mid, aggregateUsage(companyDb.listRunsForUsage()), "dirty-rebuild-with-earliest-running");
+
+  // Now c1 finishes -> settles cleanly with zero double count
+  companyDb.db.prepare("UPDATE runs SET status = 'completed', input_tokens = 1500, cache_read_tokens = 1200, output_tokens = 70 WHERE id = 'c1'").run();
+  const done = companyDb.queryUsage({});
+  assert.equal(done.meta.cacheMode, "incremental-sync");
+  assertUsageEquivalent(done, aggregateUsage(companyDb.listRunsForUsage()), "post-race-finish");
+});
+
+test("watermark_run_id non-max rowid after backfill, delete hole, VACUUM, and new insert stays collision-free", (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-company-usage-vacuum-"));
+  const companyDb = new CompanyDatabase(path.join(tempDir, "vacuum.db"), { cleanupInterrupted: false });
+  t.after(() => {
+    companyDb.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const insert = companyDb.db.prepare(`
+    INSERT INTO runs (id, role_id, session_id, trigger_type, runtime, model, status, input_tokens, cache_read_tokens, output_tokens, token_accounting, duration_ms, started_at)
+    VALUES (?, 'platform-dev', 'sv', 'manual', 'antigravity-cli', 'gemini-helium-high', 'completed', ?, ?, ?, 'delta', 1000, ?)
+  `);
+  insert.run("v-del1", 100, 200, 10, "2026-12-10T01:00:00.000Z");
+  insert.run("v-del2", 100, 200, 10, "2026-12-10T02:00:00.000Z");
+  insert.run("v-wm", 300, 600, 30, "2026-12-15T01:00:00.000Z");
+  companyDb.queryUsage({});
+
+  // Backfill older row so watermark_run_id ('v-wm') is NOT max rowid, create delete hole, VACUUM, insert newer run
+  insert.run("v-backfill", 500, 1000, 50, "2026-12-05T01:00:00.000Z");
+  companyDb.db.prepare("DELETE FROM runs WHERE id IN ('v-del1', 'v-del2')").run();
+  companyDb.db.exec("VACUUM;");
+  insert.run("v-new", 700, 1400, 70, "2026-12-20T01:00:00.000Z");
+
+  const actual = companyDb.queryUsage({});
+  const expected = aggregateUsage(companyDb.listRunsForUsage());
+  assert.equal(actual.summary.runs, 3);
+  assertUsageEquivalent(actual, expected, "vacuum-non-max-watermark-rowid");
+});
+
+test("empty database and running-only database settle cleanly with zero error", (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-company-usage-empty-"));
+  const companyDb = new CompanyDatabase(path.join(tempDir, "empty.db"), { cleanupInterrupted: false });
+  t.after(() => {
+    companyDb.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  // Step 1: Completely empty DB
+  const empty1 = companyDb.queryUsage({ from: "2026-12-21", to: "2026-12-21" });
+  assertUsageEquivalent(empty1, aggregateUsage([], { from: "2026-12-21", to: "2026-12-21" }), "empty-cold");
+  const empty2 = companyDb.queryUsage({ from: "2026-12-21", to: "2026-12-21" });
+  assert.equal(empty2.meta.cacheMode, "incremental-hit");
+  assertUsageEquivalent(empty2, aggregateUsage([], { from: "2026-12-21", to: "2026-12-21" }), "empty-warm");
+
+  // Step 2: Only running row exists (watermark stays NULL)
+  companyDb.db.prepare(`
+    INSERT INTO runs (id, role_id, session_id, trigger_type, runtime, model, status, input_tokens, cache_read_tokens, output_tokens, token_accounting, duration_ms, started_at)
+    VALUES ('only-run', 'platform-dev', 'sr', 'manual', 'antigravity-cli', 'gemini-4-neon-high', 'running', 120, 480, 30, 'delta', 500, '2026-12-21T09:00:00.000Z')
+  `).run();
+  const runningOnly = companyDb.queryUsage({ from: "2026-12-21", to: "2026-12-21" });
+  assert.equal(runningOnly.summary.runs, 1);
+  assert.equal(runningOnly.summary.totalTokens, 630);
+  assertUsageEquivalent(
+    runningOnly,
+    aggregateUsage(companyDb.listRunsForUsage(), { from: "2026-12-21", to: "2026-12-21" }),
+    "running-only"
+  );
+
+  // Step 3: Running row finishes -> settles incrementally with exact parity
+  companyDb.db.prepare("UPDATE runs SET status = 'completed', input_tokens = 200, cache_read_tokens = 800, output_tokens = 50 WHERE id = 'only-run'").run();
+  const settled = companyDb.queryUsage({ from: "2026-12-21", to: "2026-12-21" });
+  assert.equal(settled.meta.cacheMode, "incremental-sync");
+  assert.equal(settled.summary.totalTokens, 1050);
+  assertUsageEquivalent(
+    settled,
+    aggregateUsage(companyDb.listRunsForUsage(), { from: "2026-12-21", to: "2026-12-21" }),
+    "running-only-settled"
+  );
 });

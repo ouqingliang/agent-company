@@ -487,12 +487,19 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
             )} 次），未埋点显示 —。
           </div>`;
 
+    const drillBackBtn = state.drillReturn
+      ? `<button type="button" class="sm usage-drill-back" data-u-action="drillBack">← 返回原范围</button>`
+      : "";
+
     if (summary.runs === 0) {
       content.innerHTML = `${errorBanner}${legacyNote}
         <div class="usage-state">
           <h3>当前筛选条件下暂无记录</h3>
           <p>可以调整日期范围、模型或人员筛选后重试。</p>
-          <button type="button" class="primary sm" data-u-action="reset">重置筛选</button>
+          <div class="usage-state-actions">
+            ${drillBackBtn}
+            <button type="button" class="primary sm" data-u-action="reset">重置筛选</button>
+          </div>
         </div>`;
       return;
     }
@@ -562,9 +569,6 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
       }
       return `${seriesItems[0].date} ~ ${seriesItems.at(-1).date} · 点击任意柱子可下钻当天 24 小时`;
     })();
-    const drillBackBtn = state.drillReturn
-      ? `<button type="button" class="sm usage-drill-back" data-u-action="drillBack">← 返回原范围</button>`
-      : "";
     const seriesNotice =
       meta?.seriesTruncated && meta?.seriesNote
         ? `<div class="usage-chart-notice">${esc(meta.seriesNote)}</div>`
