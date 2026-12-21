@@ -928,30 +928,16 @@ export class CompanyOrchestrator extends EventEmitter {
         taskCache.set(id, row);
         return row;
       };
-      const hasIndependentAncestor = (node) => {
-        let pid = node.parent_id;
-        const seen = new Set([node.id]);
-        for (let h = 0; h < 32 && pid && !seen.has(pid); h++) {
-          seen.add(pid);
-          const p = loadTask(pid);
-          if (!p || isCallbackReviewTask(p)) break;
-          if (isIndependentTask(p)) return true;
-          pid = p.parent_id;
-        }
-        return false;
-      };
       const matchedActive = [];
       for (const t of allActive) {
         if (isCallbackReviewTask(t) || excluded.has(t.id)) continue;
         if (currentTaskId && t.id === currentTaskId) continue;
         if (!includeIndependent && isIndependentTask(t)) continue;
-        if (pruneIndep && hasIndependentAncestor(t)) continue;
         // Walk ancestors (cycle-safe) to determine if t belongs to roleId or currentTaskId
         let cur = t;
         let hit = false;
         const pathSeen = new Set([t.id]);
         for (let hop = 0; hop < 32 && cur; hop++) {
-          if (hop > 0 && pruneIndep && isIndependentTask(cur)) break;
           if (currentTaskId && cur.parent_id === currentTaskId) {
             hit = true;
             break;
@@ -1237,14 +1223,17 @@ export class CompanyOrchestrator extends EventEmitter {
       if (TERMINAL_SUMMARY_PREFIX_RE.test(String(parent.result_summary || "").trim())) return false;
       return true;
     };
-    const isAwaitingDirectCallback = (t) =>
-      Boolean(
-        t &&
-          (isActiveBarrier(t.barrier_id) ||
-            (Number(t.expects_callback) === 1 &&
-              t.created_by === roleId &&
-              isValidCallbackParent(t.parent_id)))
+    const isAwaitingDirectCallback = (t) => {
+      if (!t) return false;
+      if (t.barrier_id) return isActiveBarrier(t.barrier_id);
+      if (t.status === TASK_STATUS.FAILED) return false;
+      if (TERMINAL_SUMMARY_PREFIX_RE.test(String(t.result_summary || "").trim())) return false;
+      return Boolean(
+        Number(t.expects_callback) === 1 &&
+          t.created_by === roleId &&
+          isValidCallbackParent(t.parent_id)
       );
+    };
 
     // Exempt tasks in active barriers, legitimate direct async-callback tasks owned by roleId
     // (even across later turns as long as their parent did not fail/terminate), and active descendants
@@ -1259,6 +1248,9 @@ export class CompanyOrchestrator extends EventEmitter {
         hop++;
         const ancestor = loadTask(curId);
         if (!ancestor || isCallbackReviewTask(ancestor)) break;
+        if (ancestor.status === TASK_STATUS.FAILED) break;
+        if (TERMINAL_SUMMARY_PREFIX_RE.test(String(ancestor.result_summary || "").trim())) break;
+        if (ancestor.barrier_id && !isActiveBarrier(ancestor.barrier_id)) break;
         if (isActiveBarrier(ancestor.barrier_id)) return true;
         if (ACTIVE_TASK_STATUSES.has(ancestor.status) && isAwaitingDirectCallback(ancestor)) return true;
         if (

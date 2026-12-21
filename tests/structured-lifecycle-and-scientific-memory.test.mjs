@@ -18,7 +18,7 @@ import {
   buildRoleSystemPrompt,
   formatActiveSubtasksSection,
 } from "../src/execution/prompt-builder.mjs";
-import { BARRIER_TRIGGER_MODE, TASK_STATUS } from "../src/domain/types.mjs";
+import { BARRIER_STATUS, BARRIER_TRIGGER_MODE, TASK_STATUS } from "../src/domain/types.mjs";
 
 const execFileAsync = promisify(execFile);
 const CO_BIN = path.resolve(import.meta.dirname, "../bin/co.mjs");
@@ -843,4 +843,154 @@ test("7. R2 regressions: currentTaskId auth, independent subtree pruning, abort 
   assert.equal(db.getTask(taskSessB.id).status, TASK_STATUS.RUNNING);
   assert.equal(db.getTask(taskNoSess.id).status, TASK_STATUS.RUNNING);
   for (const x of [taskSessB, taskNoSess]) db.updateTask(x.id, { status: TASK_STATUS.DONE });
+});
+
+test("8. R3 regressions: scheduled/independent tasks manage own subtree while shielded from supervisor; terminal barrier & broken ancestor chains trigger orphan detection", async (t) => {
+  const { app } = await startServerWithRoles(t, [
+    { id: "ceo", name: "CEO", tier: 1, reportsTo: "owner", maxConcurrency: 2 },
+    { id: "ops-lead", name: "运维总监", tier: 2, reportsTo: "ceo", maxConcurrency: 2 },
+    { id: "ops-dev", name: "运维专员", tier: 3, reportsTo: "ops-lead", maxConcurrency: 2 },
+    { id: "ops-sub", name: "运维辅助", tier: 3, reportsTo: "ops-dev", maxConcurrency: 2 },
+  ]);
+  const { orchestrator: orch, db } = app;
+
+  // 8a) Scheduled task `[定时派单]` under supervisor parent P spawns T_child -> T_grand:
+  // (iv) Supervisor aborting P must protect T_sched and its descendants;
+  // (i) T_child executor can abort T_grand;
+  // (ii) T_sched executor can abort T_child & T_grand;
+  // (iii) T_sched closing DONE with unawaited T_child still detects orphan.
+  const supParent = db.createTask({ id: "task-sup-p", title: "CEO父单", description: "p", createdBy: "owner", assignedTo: "ceo" });
+  db.updateTask(supParent.id, { status: TASK_STATUS.RUNNING });
+  const schedTask = db.createTask({
+    id: "task-sched-root", parentId: supParent.id, title: "[定时派单] 巡检集群", description: "sched",
+    createdBy: "scheduler", assignedTo: "ops-lead",
+  });
+  db.updateTask(schedTask.id, { status: TASK_STATUS.RUNNING });
+  const childTask = db.createTask({
+    id: "task-sched-child", parentId: schedTask.id, title: "子巡检", description: "c",
+    createdBy: "ops-lead", assignedTo: "ops-dev", expectsCallback: false,
+  });
+  db.updateTask(childTask.id, { status: TASK_STATUS.RUNNING });
+  const grandTask = db.createTask({
+    id: "task-sched-grand", parentId: childTask.id, title: "孙巡检", description: "g",
+    createdBy: "ops-dev", assignedTo: "ops-sub", expectsCallback: false,
+  });
+  db.updateTask(grandTask.id, { status: TASK_STATUS.RUNNING });
+
+  // (iv) Supervisor (CEO) aborting supParent protects schedTask, childTask, grandTask
+  const supAbort = orch.abortChildTasks({ parentTaskId: supParent.id, requestedBy: "ceo", reason: "停止上级单" });
+  assert.equal(supAbort.abortedCount, 0);
+  assert.deepEqual(supAbort.skippedIndependentTaskIds, [schedTask.id]);
+  assert.equal(db.getTask(schedTask.id).status, TASK_STATUS.RUNNING);
+  assert.equal(db.getTask(childTask.id).status, TASK_STATUS.RUNNING);
+  assert.equal(db.getTask(grandTask.id).status, TASK_STATUS.RUNNING);
+
+  // (i) T_child executor (ops-dev) calls abortChildTasks({ roleId: "ops-dev", currentTaskId: childTask.id }) -> aborts grandTask!
+  const devAbort = orch.abortChildTasks({
+    roleId: "ops-dev",
+    currentTaskId: childTask.id,
+    requestedBy: "ops-dev",
+    reason: "子任务止损孙任务",
+    excludeTaskIds: [childTask.id],
+    excludeRoleId: "ops-dev",
+  });
+  assert.deepEqual(devAbort.abortedTaskIds, [grandTask.id]);
+  assert.equal(db.getTask(grandTask.id).status, TASK_STATUS.FAILED);
+  assert.equal(db.getTask(childTask.id).status, TASK_STATUS.RUNNING);
+
+  // (ii) Re-create grandTask2 under childTask; T_sched executor (ops-lead) aborts BOTH childTask & grandTask2!
+  const grandTask2 = db.createTask({
+    id: "task-sched-grand-2", parentId: childTask.id, title: "孙巡检2", description: "g2",
+    createdBy: "ops-dev", assignedTo: "ops-sub", expectsCallback: false,
+  });
+  db.updateTask(grandTask2.id, { status: TASK_STATUS.RUNNING });
+  const schedAbort = orch.abortChildTasks({
+    roleId: "ops-lead",
+    currentTaskId: schedTask.id,
+    requestedBy: "ops-lead",
+    reason: "定时任务止损名下子树",
+    excludeTaskIds: [schedTask.id],
+    excludeRoleId: "ops-lead",
+  });
+  assert.deepEqual(schedAbort.abortedTaskIds.sort(), [childTask.id, grandTask2.id].sort());
+  assert.equal(db.getTask(childTask.id).status, TASK_STATUS.FAILED);
+  assert.equal(db.getTask(grandTask2.id).status, TASK_STATUS.FAILED);
+  assert.equal(db.getTask(schedTask.id).status, TASK_STATUS.RUNNING);
+
+  // (iii) T_sched closes DONE while an unawaited child is still running -> triggers orphan_subtasks_detected!
+  const orphanEvents = [];
+  orch.on("sse", (ev) => {
+    if (ev.type === "orphan_subtasks_detected") orphanEvents.push(ev.data);
+  });
+  const schedUnawaited = db.createTask({
+    id: "task-sched-unawaited", parentId: schedTask.id, title: "定时单未收口子任务", description: "u",
+    createdBy: "ops-lead", assignedTo: "ops-dev", expectsCallback: false,
+  });
+  db.updateTask(schedUnawaited.id, { status: TASK_STATUS.RUNNING });
+  await orch.executeRoleRun({ roleId: "ops-lead", taskId: schedTask.id, prompt: "定时任务结单" });
+  assert.equal(orphanEvents.length, 1);
+  assert.deepEqual(orphanEvents[0].orphanTaskIds, [schedUnawaited.id]);
+  db.updateTask(schedUnawaited.id, { status: TASK_STATUS.DONE });
+  db.updateTask(supParent.id, { status: TASK_STATUS.DONE });
+
+  // 8b) Terminal barrier & broken/terminated intermediate chains MUST NOT be exempted from orphan detection
+  // Case (i): Terminal barriers (COMPLETED / TRIGGERED / FAILED) with running expects_callback=1 child
+  for (const [idx, barStatus] of [BARRIER_STATUS.COMPLETED, BARRIER_STATUS.TRIGGERED, BARRIER_STATUS.FAILED].entries()) {
+    orphanEvents.length = 0;
+    const bar = db.createBarrier({ id: `bar-term-${idx}`, title: `终态批次-${barStatus}`, callerRole: "ceo" });
+    db.updateBarrier(bar.id, { status: barStatus });
+    const barRunner = db.createTask({
+      id: `task-bar-term-child-${idx}`, barrierId: bar.id, title: "终态批次残留支线", description: "b",
+      createdBy: "ceo", assignedTo: "ops-lead", expectsCallback: true,
+    });
+    db.updateTask(barRunner.id, { status: TASK_STATUS.RUNNING });
+    const closeTurn = db.createTask({ id: `task-close-bar-${idx}`, title: "主线结单", description: "c", createdBy: "owner", assignedTo: "ceo" });
+    await orch.executeRoleRun({ roleId: "ceo", taskId: closeTurn.id, prompt: "收口" });
+    assert.equal(orphanEvents.length, 1, `terminal barrier (${barStatus}) child must be detected as orphan`);
+    assert.deepEqual(orphanEvents[0].orphanTaskIds, [barRunner.id]);
+    db.updateTask(barRunner.id, { status: TASK_STATUS.DONE });
+  }
+
+  // Case (ii): C1 (DONE, awaiting) -> M1 (FAILED) -> G1 (RUNNING, expects_callback=1): broken chain MUST NOT exempt G1
+  orphanEvents.length = 0;
+  const c1Done = db.createTask({
+    id: "task-r3-c1-done", title: "C1完成", description: "c1",
+    createdBy: "ceo", assignedTo: "ops-lead", expectsCallback: true,
+  });
+  db.updateTask(c1Done.id, { status: TASK_STATUS.DONE, resultSummary: "正常完成" });
+  const m1Failed = db.createTask({
+    id: "task-r3-m1-failed", parentId: c1Done.id, title: "M1失败", description: "m1",
+    createdBy: "ops-lead", assignedTo: "ops-dev", expectsCallback: true,
+  });
+  db.updateTask(m1Failed.id, { status: TASK_STATUS.FAILED, resultSummary: "Error: boom" });
+  const g1Broken = db.createTask({
+    id: "task-r3-g1-broken", parentId: m1Failed.id, title: "断链孤儿G1", description: "g1",
+    createdBy: "ops-dev", assignedTo: "ops-sub", expectsCallback: true,
+  });
+  db.updateTask(g1Broken.id, { status: TASK_STATUS.RUNNING });
+  const closeBroken = db.createTask({ id: "task-r3-close-broken", title: "断链结单", description: "cb", createdBy: "owner", assignedTo: "ceo" });
+  await orch.executeRoleRun({ roleId: "ceo", taskId: closeBroken.id, prompt: "结单" });
+  assert.equal(orphanEvents.length, 1);
+  assert.deepEqual(orphanEvents[0].orphanTaskIds, [g1Broken.id]);
+  db.updateTask(g1Broken.id, { status: TASK_STATUS.DONE });
+
+  // Case (iii): P1 (DONE) -> C1 (DONE, result_summary="已中止: ...", expects_callback=1) -> G1 (RUNNING, expects_callback=1): terminated summary MUST NOT exempt G1
+  orphanEvents.length = 0;
+  const p1Term = db.createTask({ id: "task-r3-p1-term", title: "P1", description: "p1", createdBy: "owner", assignedTo: "ceo" });
+  db.updateTask(p1Term.id, { status: TASK_STATUS.DONE, resultSummary: "ok" });
+  const c1TermSummary = db.createTask({
+    id: "task-r3-c1-term-sum", parentId: p1Term.id, title: "C1已中止摘要", description: "c1",
+    createdBy: "ceo", assignedTo: "ops-lead", expectsCallback: true,
+  });
+  db.updateTask(c1TermSummary.id, { status: TASK_STATUS.DONE, resultSummary: "已中止: 人工核销" });
+  const g1Term = db.createTask({
+    id: "task-r3-g1-term", parentId: c1TermSummary.id, title: "中止摘要下残留G1", description: "g1",
+    createdBy: "ops-lead", assignedTo: "ops-dev", expectsCallback: true,
+  });
+  db.updateTask(g1Term.id, { status: TASK_STATUS.RUNNING });
+  const closeTerm = db.createTask({ id: "task-r3-close-term", title: "终结摘要结单", description: "ct", createdBy: "owner", assignedTo: "ceo" });
+  await orch.executeRoleRun({ roleId: "ceo", taskId: closeTerm.id, prompt: "结单" });
+  assert.equal(orphanEvents.length, 1);
+  assert.deepEqual(orphanEvents[0].orphanTaskIds, [g1Term.id]);
+  db.updateTask(g1Term.id, { status: TASK_STATUS.DONE });
 });
