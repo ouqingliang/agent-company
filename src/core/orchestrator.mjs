@@ -33,6 +33,7 @@ import {
   delegateTask,
   handleInlineDelegations,
   startAsyncDelegation,
+  TERMINAL_SUMMARY_PREFIX_RE,
   validateDelegationPermission,
   wakeDelegationCaller,
 } from "./delegation.mjs";
@@ -872,12 +873,14 @@ export class CompanyOrchestrator extends EventEmitter {
     sessionId = null,
     activeOnly = true,
     includeIndependent = true,
+    pruneIndependentChildren = false,
     excludeTaskIds = [],
     excludeAssignedTo = null,
     maxNodes = 500,
   } = {}) {
     const excluded = new Set((Array.isArray(excludeTaskIds) ? excludeTaskIds : []).filter(Boolean));
     const entries = [];
+    const pruneIndep = !includeIndependent || pruneIndependentChildren;
     const matchesFilter = (t) => {
       if (!t || excluded.has(t.id) || isCallbackReviewTask(t)) return false;
       if (activeOnly && !ACTIVE_TASK_STATUSES.has(t.status)) return false;
@@ -891,8 +894,11 @@ export class CompanyOrchestrator extends EventEmitter {
       const walk = (node, depth) => {
         if (!node || entries.length >= maxNodes || visited.has(node.id) || isCallbackReviewTask(node)) return;
         visited.add(node.id);
+        const indep = isIndependentTask(node);
+        if (indep && !includeIndependent) return;
         const include = matchesFilter(node);
         if (include) entries.push({ task: node, treeDepth: depth });
+        if (indep && pruneIndep) return;
         const nextDepth = include ? depth + 1 : depth;
         for (const child of this.db.listChildTasks(node.id)) {
           if (entries.length >= maxNodes) break;
@@ -922,21 +928,36 @@ export class CompanyOrchestrator extends EventEmitter {
         taskCache.set(id, row);
         return row;
       };
+      const hasIndependentAncestor = (node) => {
+        let pid = node.parent_id;
+        const seen = new Set([node.id]);
+        for (let h = 0; h < 32 && pid && !seen.has(pid); h++) {
+          seen.add(pid);
+          const p = loadTask(pid);
+          if (!p || isCallbackReviewTask(p)) break;
+          if (isIndependentTask(p)) return true;
+          pid = p.parent_id;
+        }
+        return false;
+      };
       const matchedActive = [];
       for (const t of allActive) {
         if (isCallbackReviewTask(t) || excluded.has(t.id)) continue;
         if (currentTaskId && t.id === currentTaskId) continue;
+        if (!includeIndependent && isIndependentTask(t)) continue;
+        if (pruneIndep && hasIndependentAncestor(t)) continue;
         // Walk ancestors (cycle-safe) to determine if t belongs to roleId or currentTaskId
         let cur = t;
         let hit = false;
         const pathSeen = new Set([t.id]);
         for (let hop = 0; hop < 32 && cur; hop++) {
+          if (hop > 0 && pruneIndep && isIndependentTask(cur)) break;
           if (currentTaskId && cur.parent_id === currentTaskId) {
             hit = true;
             break;
           }
           if (cur.created_by === roleId && cur.assigned_to !== roleId && !isCallbackReviewTask(cur)) {
-            if (!sessionId || !cur.caller_session_id || cur.caller_session_id === sessionId) {
+            if (!sessionId || cur.caller_session_id === sessionId) {
               hit = true;
               break;
             }
@@ -946,6 +967,7 @@ export class CompanyOrchestrator extends EventEmitter {
           pathSeen.add(pid);
           const parent = loadTask(pid);
           if (!parent || isCallbackReviewTask(parent)) break;
+          if (pruneIndep && isIndependentTask(parent)) break;
           cur = parent;
         }
         if (hit && matchesFilter(t)) matchedActive.push(t);
@@ -1002,8 +1024,11 @@ export class CompanyOrchestrator extends EventEmitter {
     const walk = (node, depth) => {
       if (!node || entries.length >= maxNodes || visited.has(node.id) || isCallbackReviewTask(node)) return;
       visited.add(node.id);
+      const indep = isIndependentTask(node);
+      if (indep && !includeIndependent) return;
       const include = matchesFilter(node);
       if (include) entries.push({ task: node, treeDepth: depth });
+      if (indep && pruneIndep) return;
       const nextDepth = include ? depth + 1 : depth;
       for (const child of this.db.listChildTasks(node.id)) {
         if (entries.length >= maxNodes) break;
@@ -1012,7 +1037,7 @@ export class CompanyOrchestrator extends EventEmitter {
     };
     for (const root of seedRoots) {
       if (entries.length >= maxNodes) break;
-      if (sessionId && root.caller_session_id && root.caller_session_id !== sessionId) continue;
+      if (sessionId && root.caller_session_id !== sessionId) continue;
       walk(root, 0);
     }
     return this._enrichTaskTreeItems(entries);
@@ -1031,6 +1056,27 @@ export class CompanyOrchestrator extends EventEmitter {
     });
   }
 
+  _withdrawQueuedTask(roleId, taskId, { sessionId = null, requestedBy = "owner", reason = "手动中止当前任务" } = {}) {
+    const q = this.roleQueues.get(roleId);
+    const item = q?.pending.find((i) => i.taskIds.includes(taskId) && (sessionId == null || i.roleSessionId === sessionId));
+    if (!item) return null;
+    const error = createAbortError(`${reason} (by ${requestedBy})`);
+    error.cancelledBy = requestedBy;
+    const fresh = this.db.getTask(taskId);
+    const updated = fresh && ACTIVE_TASK_STATUSES.has(fresh.status) &&
+      this.db.updateTask(taskId, { status: TASK_STATUS.FAILED, resultSummary: `已撤回排队任务: ${error.message}` });
+    const index = item.waiters.findIndex((w) => w.taskId === taskId);
+    if (index >= 0) {
+      const [withdrawn] = item.waiters.splice(index, 1);
+      if (item.waiters.length) this._refreshMergedItem(q, item);
+      else q.pending.splice(q.pending.indexOf(item), 1);
+      withdrawn.reject(error);
+    }
+    if (updated) this.broadcast("task_updated", updated);
+    this._pumpRoleQueue(roleId);
+    return { sessionId: item.roleSessionId };
+  }
+
   _abortSingleTask(task, { requestedBy = "owner", reason = "级联止损子任务", cascadeReason = false } = {}) {
     if (!task || !ACTIVE_TASK_STATUSES.has(task.status)) return { aborted: false };
     if (this._abortingTaskIds.has(task.id)) return { aborted: false, raced: true };
@@ -1043,32 +1089,19 @@ export class CompanyOrchestrator extends EventEmitter {
           entry.controller.abort(`${reason} (by ${requestedBy})`);
           return { aborted: true, queued: false, taskId: task.id, roleId: targetRoleId };
         }
-        return { aborted: false };
+        return { aborted: false, raced: true, taskId: task.id, roleId: targetRoleId };
       }
 
-      const q = this.roleQueues.get(targetRoleId);
-      const queuedItem = q?.pending.find((i) => i.taskIds.includes(task.id));
-      if (queuedItem) {
-        const error = createAbortError(`${reason} (by ${requestedBy})`);
-        error.cancelledBy = requestedBy;
-        const fresh = this.db.getTask(task.id);
-        const updated = fresh && ACTIVE_TASK_STATUSES.has(fresh.status) &&
-          this.db.updateTask(task.id, { status: TASK_STATUS.FAILED, resultSummary: `已撤回排队任务: ${error.message}` });
-        const idx = queuedItem.waiters.findIndex((w) => w.taskId === task.id);
-        if (idx >= 0) {
-          const [withdrawn] = queuedItem.waiters.splice(idx, 1);
-          if (queuedItem.waiters.length) this._refreshMergedItem(q, queuedItem);
-          else q.pending.splice(q.pending.indexOf(queuedItem), 1);
-          withdrawn.reject(error);
-        }
-        if (updated) this.broadcast("task_updated", updated);
-        this._pumpRoleQueue(targetRoleId);
-        return { aborted: true, queued: true, taskId: task.id, roleId: targetRoleId, sessionId: queuedItem.roleSessionId };
+      const withdrawn = this._withdrawQueuedTask(targetRoleId, task.id, { requestedBy, reason });
+      if (withdrawn) {
+        return { aborted: true, queued: true, taskId: task.id, roleId: targetRoleId, sessionId: withdrawn.sessionId };
       }
 
+      let matchedActiveRun = false;
       let abortedRun = false;
       for (const [, run] of this.activeAbortControllers) {
         if (run.roleId !== targetRoleId || run.taskId !== task.id) continue;
+        matchedActiveRun = true;
         if (!run.controller.signal.aborted) {
           run.cancelledBy = requestedBy;
           run.controller.abort(`${reason} (by ${requestedBy})`);
@@ -1077,6 +1110,9 @@ export class CompanyOrchestrator extends EventEmitter {
       }
       if (abortedRun) {
         return { aborted: true, queued: false, taskId: task.id, roleId: targetRoleId };
+      }
+      if (matchedActiveRun) {
+        return { aborted: false, raced: true, taskId: task.id, roleId: targetRoleId };
       }
 
       const fresh = this.db.getTask(task.id);
@@ -1118,6 +1154,7 @@ export class CompanyOrchestrator extends EventEmitter {
       sessionId,
       activeOnly: true,
       includeIndependent: true,
+      pruneIndependentChildren: true,
       excludeTaskIds: [...excludeSet],
     });
 
@@ -1184,22 +1221,54 @@ export class CompanyOrchestrator extends EventEmitter {
       return barrierStatusCache.get(barrierId);
     };
 
-    const byId = new Map(activeChildren.map((c) => [c.id, c]));
-    const awaitingIds = new Set();
-    for (const c of activeChildren) {
-      if (isActiveBarrier(c.barrier_id) || (c.parent_id === taskId && c.expectsCallback)) {
-        awaitingIds.add(c.id);
-      }
-    }
-    // Descendants of a legitimate awaitingCallback task are also part of that active async handoff.
+    const taskCache = new Map(activeChildren.map((c) => [c.id, c]));
+    const loadTask = (id) => {
+      if (!id) return null;
+      if (taskCache.has(id)) return taskCache.get(id);
+      const row = this.db.getTask(id) || null;
+      taskCache.set(id, row);
+      return row;
+    };
+    const isValidCallbackParent = (parentId) => {
+      if (!parentId) return true;
+      const parent = loadTask(parentId);
+      if (!parent) return true;
+      if (parent.status === TASK_STATUS.FAILED) return false;
+      if (TERMINAL_SUMMARY_PREFIX_RE.test(String(parent.result_summary || "").trim())) return false;
+      return true;
+    };
+    const isAwaitingDirectCallback = (t) =>
+      Boolean(
+        t &&
+          (isActiveBarrier(t.barrier_id) ||
+            (Number(t.expects_callback) === 1 &&
+              t.created_by === roleId &&
+              isValidCallbackParent(t.parent_id)))
+      );
+
+    // Exempt tasks in active barriers, legitimate direct async-callback tasks owned by roleId
+    // (even across later turns as long as their parent did not fail/terminate), and active descendants
+    // of awaiting tasks (including multi-tier async chains crossing done intermediate nodes).
     const isUnderAwaiting = (c) => {
-      if (awaitingIds.has(c.id)) return true;
-      let cur = c.parent_id;
+      if (isAwaitingDirectCallback(c)) return true;
+      let curId = c.parent_id;
       const seen = new Set([c.id]);
-      while (cur && !seen.has(cur)) {
-        seen.add(cur);
-        if (awaitingIds.has(cur)) return true;
-        cur = byId.get(cur)?.parent_id || null;
+      let hop = 0;
+      while (curId && !seen.has(curId) && hop < 32) {
+        seen.add(curId);
+        hop++;
+        const ancestor = loadTask(curId);
+        if (!ancestor || isCallbackReviewTask(ancestor)) break;
+        if (isActiveBarrier(ancestor.barrier_id)) return true;
+        if (ACTIVE_TASK_STATUSES.has(ancestor.status) && isAwaitingDirectCallback(ancestor)) return true;
+        if (
+          ancestor.status === TASK_STATUS.DONE &&
+          Number(c.expects_callback) === 1 &&
+          isAwaitingDirectCallback(ancestor)
+        ) {
+          return true;
+        }
+        curId = ancestor.parent_id || null;
       }
       return false;
     };
@@ -1291,22 +1360,8 @@ export class CompanyOrchestrator extends EventEmitter {
     // A run selector can never match an unstarted task. A role-wide stop
     // and the primary-only interrupt used by steer keep their active-only scope.
     if (taskId && runId == null && !primaryOnly) {
-      const q = this.roleQueues.get(roleId);
-      const item = q?.pending.find(i => i.taskIds.includes(taskId) &&
-        (sessionId == null || i.roleSessionId === sessionId));
-      if (item) {
-        const error = createAbortError(reason + " (by " + requestedBy + ")");
-        error.cancelledBy = requestedBy;
-        const task = this.db.getTask(taskId);
-        const updated = task && [TASK_STATUS.QUEUED, TASK_STATUS.RUNNING].includes(task.status) &&
-          this.db.updateTask(taskId, { status: TASK_STATUS.FAILED, resultSummary: "已撤回排队任务: " + error.message });
-        const index = item.waiters.findIndex(w => w.taskId === taskId);
-        const [withdrawn] = item.waiters.splice(index, 1);
-        if (item.waiters.length) this._refreshMergedItem(q, item);
-        else q.pending.splice(q.pending.indexOf(item), 1);
-        withdrawn.reject(error);
-        if (updated) this.broadcast("task_updated", updated);
-        this._pumpRoleQueue(roleId);
+      const withdrawn = this._withdrawQueuedTask(roleId, taskId, { sessionId, requestedBy, reason });
+      if (withdrawn) {
         const childRes = cascade
           ? this.abortChildTasks({
               parentTaskId: taskId,
@@ -1328,18 +1383,20 @@ export class CompanyOrchestrator extends EventEmitter {
           queued: true,
           roleId,
           taskId,
-          sessionId: item.roleSessionId,
+          sessionId: withdrawn.sessionId,
           requestedBy,
           reason,
         };
       }
     }
+    let matchedActiveRun = false;
     let primaryCount = 0;
     const primaryTaskIds = [];
     for (const [id, run] of this.activeAbortControllers) {
       if (run.roleId !== roleId || (runId != null && id !== runId) || (taskId != null && run.taskId !== taskId)) continue;
       if (sessionId != null && run.roleSessionId !== sessionId) continue;
       if (primaryOnly && !run.primary) continue;
+      matchedActiveRun = true;
       if (!run.controller.signal.aborted) {
         if (!primaryOnly && (taskId || runId || sessionId)) run.cancelledBy = requestedBy;
         run.controller.abort(`${reason} (by ${requestedBy})`);
@@ -1373,8 +1430,8 @@ export class CompanyOrchestrator extends EventEmitter {
             excludeTaskIds: [...visited],
             visited,
           }));
-        } else if (runId == null) {
-          // Handle active DB-only task assigned to roleId (e.g. before enqueue or external runner)
+        } else if (runId == null && !matchedActiveRun) {
+          // Handle active DB-only task assigned to roleId only when no active controller exists
           const dbTask = this.db.getTask(taskId);
           if (
             dbTask &&

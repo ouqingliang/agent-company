@@ -671,6 +671,7 @@ try {
     if (flags.children) {
       if (pos.length > 1) throw new Error('用法: co abort --children [roleId] [--task <parentTaskId>] [--reason "止损原因"]');
       if (flags.task !== undefined && !flags.task.trim()) throw new Error("--task 需要指定父任务 ID");
+      if (flags.role !== undefined && !flags.role.trim()) throw new Error("--role 需要指定岗位 ID");
       const out = await req("POST", "/api/tasks/abort-children", {
         requestedBy: CALLER,
         parentTaskId: flags.task || null,

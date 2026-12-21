@@ -720,7 +720,7 @@ const TERMINAL_BARRIER_STATUSES = new Set([
   BARRIER_STATUS.COMPLETED,
   BARRIER_STATUS.FAILED,
 ]);
-const TERMINAL_SUMMARY_PREFIX_RE = /^(?:已中止|已取消|已核销|已被批次最终聚合汇报覆盖|已被上级新方向打断覆盖)(?:[:：\s]|$)/;
+export const TERMINAL_SUMMARY_PREFIX_RE = /^(?:已中止|已取消|已核销|已被批次最终聚合汇报覆盖|已被上级新方向打断覆盖)(?:[:：\s]|$)/;
 
 function findStaleCallbackReason(orch, { task, callerRoleId, sourceCallerRole, toRole }) {
   const latestTask = task?.id ? orch.db.getTask(task.id) : null;

@@ -67,6 +67,31 @@ function parseDelegationOptions(body, defaults) {
   }
 }
 
+function authorizeChildTreeScope({ db, orchestrator, caller, parentTaskId, requestedRoleId, currentTaskId, actionLabel }) {
+  if (parentTaskId) {
+    const parentTask = db.getTask(parentTaskId);
+    if (!parentTask) return { ok: false, status: 404, error: `任务不存在: ${parentTaskId}` };
+    if (!orchestrator.canControlTask(caller, parentTask)) {
+      return { ok: false, status: 403, error: `越权拦截：${caller} 无权${actionLabel}任务 ${parentTaskId} 的子任务树` };
+    }
+  } else if (requestedRoleId && requestedRoleId !== caller && !orchestrator.canInspectRoleTasks(caller, requestedRoleId)) {
+    return { ok: false, status: 403, error: `越权拦截：${caller} 无权${actionLabel}岗位 ${requestedRoleId} 的子任务树` };
+  }
+  if (currentTaskId) {
+    const curTask = db.getTask(currentTaskId);
+    if (!curTask) return { ok: false, status: 404, error: `任务不存在: ${currentTaskId}` };
+    if (!orchestrator.canControlTask(caller, curTask)) {
+      return { ok: false, status: 403, error: `越权拦截：${caller} 无权${actionLabel}任务 ${currentTaskId} 的子任务树` };
+    }
+  }
+  const targetRoleId = parentTaskId ? null : (requestedRoleId || caller);
+  return {
+    ok: true,
+    targetRoleId,
+    scopedCurrentTaskId: !parentTaskId && targetRoleId === caller ? currentTaskId : null,
+  };
+}
+
 export async function handleCollabRoutes({
   req,
   res,
@@ -94,29 +119,21 @@ export async function handleCollabRoutes({
     const currentTaskId = (url.searchParams.get("currentTaskId") || "").trim() || null;
     const all = url.searchParams.get("all") === "1" || url.searchParams.get("all") === "true";
 
-    if (parentTaskId) {
-      const parentTask = db.getTask(parentTaskId);
-      if (!parentTask) {
-        sendJson(res, 404, { error: `任务不存在: ${parentTaskId}` });
-        return true;
-      }
-      if (!orchestrator.canControlTask(caller, parentTask)) {
-        sendJson(res, 403, { error: `越权拦截：${caller} 无权查看任务 ${parentTaskId} 的子任务树` });
-        return true;
-      }
-    } else if (requestedRoleId && requestedRoleId !== caller && !orchestrator.canInspectRoleTasks(caller, requestedRoleId)) {
-      sendJson(res, 403, { error: `越权拦截：${caller} 无权查看岗位 ${requestedRoleId} 的子任务树` });
+    const auth = authorizeChildTreeScope({
+      db, orchestrator, caller, parentTaskId, requestedRoleId, currentTaskId, actionLabel: "查看",
+    });
+    if (!auth.ok) {
+      sendJson(res, auth.status, { error: auth.error });
       return true;
     }
 
-    const targetRoleId = parentTaskId ? null : (requestedRoleId || caller);
     const rawTasks = orchestrator.getChildTaskTree({
       parentTaskId,
-      roleId: targetRoleId,
-      currentTaskId: !parentTaskId && targetRoleId === caller ? currentTaskId : null,
+      roleId: auth.targetRoleId,
+      currentTaskId: auth.scopedCurrentTaskId,
       activeOnly: !all,
       includeIndependent: true,
-      excludeAssignedTo: !parentTaskId && targetRoleId === caller ? caller : null,
+      excludeAssignedTo: !parentTaskId && auth.targetRoleId === caller ? caller : null,
     });
     const tasks = rawTasks.map((item) => {
       const { treeDepth, independent, expectsCallback, elapsedMs, elapsedSec, assignedTo, ...row } = item;
@@ -126,7 +143,7 @@ export async function handleCollabRoutes({
     const activeCount = tasks.filter((t) => t.status === "queued" || t.status === "running").length;
     sendJson(res, 200, {
       ok: true,
-      scope: { parentId: parentTaskId, roleId: targetRoleId, all },
+      scope: { parentId: parentTaskId, roleId: auth.targetRoleId, all },
       count: tasks.length,
       activeCount,
       tasks,
@@ -150,33 +167,30 @@ export async function handleCollabRoutes({
       sendJson(res, 400, { error: "roleId 必须为非空字符串" });
       return true;
     }
+    const rawCurrent = body.currentTaskId;
+    if (rawCurrent !== undefined && rawCurrent !== null && (typeof rawCurrent !== "string" || !rawCurrent.trim())) {
+      sendJson(res, 400, { error: "currentTaskId 必须为非空字符串" });
+      return true;
+    }
     const parentTaskId = rawParent ? rawParent.trim() : null;
     const requestedRoleId = rawRole ? rawRole.trim() : null;
-    const currentTaskId = typeof body.currentTaskId === "string" && body.currentTaskId.trim() ? body.currentTaskId.trim() : null;
+    const currentTaskId = rawCurrent ? rawCurrent.trim() : null;
 
-    if (parentTaskId) {
-      const parentTask = db.getTask(parentTaskId);
-      if (!parentTask) {
-        sendJson(res, 404, { error: `任务不存在: ${parentTaskId}` });
-        return true;
-      }
-      if (!orchestrator.canControlTask(caller, parentTask)) {
-        sendJson(res, 403, { error: `越权拦截：${caller} 无权中止任务 ${parentTaskId} 的子任务树` });
-        return true;
-      }
-    } else if (requestedRoleId && requestedRoleId !== caller && !orchestrator.canInspectRoleTasks(caller, requestedRoleId)) {
-      sendJson(res, 403, { error: `越权拦截：${caller} 无权中止岗位 ${requestedRoleId} 的子任务树` });
+    const auth = authorizeChildTreeScope({
+      db, orchestrator, caller, parentTaskId, requestedRoleId, currentTaskId, actionLabel: "中止",
+    });
+    if (!auth.ok) {
+      sendJson(res, auth.status, { error: auth.error });
       return true;
     }
 
-    const targetRoleId = parentTaskId ? null : (requestedRoleId || caller);
     const result = orchestrator.abortChildTasks({
       parentTaskId,
-      roleId: targetRoleId,
-      currentTaskId: !parentTaskId && targetRoleId === caller ? currentTaskId : null,
+      roleId: auth.targetRoleId,
+      currentTaskId: auth.scopedCurrentTaskId,
       requestedBy: caller,
       reason: String(body.reason || "").trim() || `由 ${caller} 一键级联止损名下子任务`,
-      excludeTaskIds: [currentTaskId, parentTaskId].filter(Boolean),
+      excludeTaskIds: [auth.scopedCurrentTaskId, parentTaskId].filter(Boolean),
       excludeRoleId: caller,
     });
     sendJson(res, 200, result);

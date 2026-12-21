@@ -42,7 +42,7 @@ export function parseMemoryFrontmatter(raw) {
   if (!openMatch) return defaults;
   const bodyStart = openMatch[0].length;
   const rest = head.slice(bodyStart);
-  const closeMatch = rest.match(/\r?\n---[ \t]*(?:\r?\n|$)/);
+  const closeMatch = rest.match(/(?:^|\r?\n)---[ \t]*(?:\r?\n|$)/);
   if (!closeMatch) return defaults;
   const block = rest.slice(0, closeMatch.index);
   let status = "active";
@@ -370,7 +370,6 @@ export class MemoryStore {
         -f.rank AS bm25_relevance,
         instr(highlight(memory_fts, 5, ?, ''), ?) - 1 AS token_offset,
         COALESCE(m.access_count, 0) AS access_count,
-        m.last_accessed_at AS last_accessed_at,
         COALESCE(m.importance, 1.0) AS importance,
         COALESCE(m.status, 'active') AS status,
         COALESCE(m.superseded_by, '') AS superseded_by
@@ -392,7 +391,6 @@ export class MemoryStore {
       const seen = new Set(results.map(hit => hit.path));
       const partialRows = db.prepare(`SELECT f.path, f.scope, f.mtime_ms, f.raw_content,
           COALESCE(m.access_count, 0) AS access_count,
-          m.last_accessed_at AS last_accessed_at,
           COALESCE(m.importance, 1.0) AS importance,
           COALESCE(m.status, 'active') AS status,
           COALESCE(m.superseded_by, '') AS superseded_by

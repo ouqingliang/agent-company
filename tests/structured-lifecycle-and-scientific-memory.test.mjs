@@ -630,3 +630,217 @@ process.stdin.once("data", () => {
     assert.equal(capturedArgs[modelIdx + 1], "gemini-helium-high");
   }
 });
+
+test("7. R2 regressions: currentTaskId auth, independent subtree pruning, abort race guard, DONE async exemption, strict sessionId & CLI/frontmatter", async (t) => {
+  const { app, api, cli } = await startServerWithRoles(t, [
+    { id: "ceo", name: "CEO", tier: 1, reportsTo: "owner", maxConcurrency: 2 },
+    { id: "platform-lead", name: "平台总监", tier: 2, reportsTo: "ceo", maxConcurrency: 2 },
+    { id: "platform-dev", name: "平台研发", tier: 3, reportsTo: "platform-lead", maxConcurrency: 2 },
+    { id: "ops-lead", name: "运维总监", tier: 2, reportsTo: "ceo", maxConcurrency: 2 },
+    { id: "ops-dev", name: "运维专员", tier: 3, reportsTo: "ops-lead", maxConcurrency: 2 },
+  ]);
+  const { orchestrator: orch, db } = app;
+
+  // R2-Minor-3: empty frontmatter must close immediately and never scan body horizontal rules
+  assert.deepEqual(
+    parseMemoryFrontmatter("---\n---\n\n正文段落\nstatus: superseded\nsuperseded_by: fake.md\n---\n"),
+    { status: "active", supersededBy: "", importance: 1.0 }
+  );
+
+  // R2-Minor-1: `co abort --children --role ""` rejected instead of silently falling back
+  await assert.rejects(
+    () => cli(["abort", "--children", "--role", ""], { caller: "ceo" }),
+    /--role 需要指定岗位 ID/
+  );
+
+  // R2-P1-1: `currentTaskId` must be strictly authorized on both GET /api/tasks/children & POST /api/tasks/abort-children
+  const ceoSecretRoot = db.createTask({ id: "task-ceo-secret", title: "CEO机密主单", description: "s", createdBy: "owner", assignedTo: "ceo" });
+  db.updateTask(ceoSecretRoot.id, { status: TASK_STATUS.RUNNING });
+  const ceoSecretChild = db.createTask({
+    id: "task-ceo-secret-child", parentId: ceoSecretRoot.id, title: "CEO机密子单", description: "sc",
+    createdBy: "ceo", assignedTo: "ops-lead",
+  });
+  db.updateTask(ceoSecretChild.id, { status: TASK_STATUS.RUNNING });
+
+  for (const query of [
+    `/api/tasks/children?currentTaskId=${ceoSecretRoot.id}`,
+    `/api/tasks/children?role=platform-dev&currentTaskId=${ceoSecretRoot.id}`,
+  ]) {
+    const res = await api("GET", query, undefined, "platform-dev");
+    assert.equal(res.status, 403, query);
+    const body = await res.json();
+    assert.equal(body.tasks, undefined);
+  }
+  const abortBypassRes = await api("POST", "/api/tasks/abort-children", {
+    currentTaskId: ceoSecretRoot.id,
+  }, "platform-dev");
+  assert.equal(abortBypassRes.status, 403);
+  const abortBypassBody = await abortBypassRes.json();
+  assert.equal(abortBypassBody.skippedPermissionTaskIds, undefined);
+  assert.equal(abortBypassBody.skippedIndependentTaskIds, undefined);
+
+  // Missing currentTaskId -> 404; blank currentTaskId on POST -> 400
+  assert.equal((await api("GET", "/api/tasks/children?currentTaskId=task-does-not-exist", undefined, "platform-dev")).status, 404);
+  assert.equal((await api("POST", "/api/tasks/abort-children", { currentTaskId: "   " }, "platform-dev")).status, 400);
+  db.updateTask(ceoSecretChild.id, { status: TASK_STATUS.DONE });
+  db.updateTask(ceoSecretRoot.id, { status: TASK_STATUS.DONE });
+
+  // R2-P1-2: Independent node protection must prune its entire descendant subtree (abort & DONE orphan check & DFS)
+  const parentP = db.createTask({ id: "task-p-indep-root", title: "父任务P", description: "p", createdBy: "owner", assignedTo: "ceo" });
+  db.updateTask(parentP.id, { status: TASK_STATUS.RUNNING });
+  const indepI = db.createTask({
+    id: "task-i-indep", parentId: parentP.id, title: "独立监控I", description: "i",
+    createdBy: "ceo", assignedTo: "ops-lead", independent: true,
+  });
+  db.updateTask(indepI.id, { status: TASK_STATUS.RUNNING });
+  const subS = db.createTask({
+    id: "task-s-under-indep", parentId: indepI.id, title: "独立子任务S", description: "s",
+    createdBy: "ops-lead", assignedTo: "ops-dev",
+  });
+  db.updateTask(subS.id, { status: TASK_STATUS.RUNNING });
+  const normalChildN = db.createTask({
+    id: "task-n-normal", parentId: parentP.id, title: "普通子任务N", description: "n",
+    createdBy: "ceo", assignedTo: "platform-lead",
+  });
+  db.updateTask(normalChildN.id, { status: TASK_STATUS.RUNNING });
+
+  // includeIndependent: false prunes BOTH I and S across all tree modes
+  assert.deepEqual(
+    orch.getChildTaskTree({ parentTaskId: parentP.id, includeIndependent: false }).map((x) => x.id),
+    [normalChildN.id]
+  );
+  assert.deepEqual(
+    orch.getChildTaskTree({ roleId: "ceo", activeOnly: true, includeIndependent: false }).map((x) => x.id),
+    [normalChildN.id]
+  );
+  const allNonIndep = orch.getChildTaskTree({ roleId: "ceo", activeOnly: false, includeIndependent: false }).map((x) => x.id);
+  assert.ok(allNonIndep.includes(normalChildN.id));
+  assert.ok(!allNonIndep.includes(indepI.id) && !allNonIndep.includes(subS.id));
+
+  // Cascade abort on parentP aborts N, skips I, and MUST NOT touch S!
+  const abortIndepRes = orch.abortChildTasks({ parentTaskId: parentP.id, requestedBy: "ceo", reason: "测试独立子树保护" });
+  assert.deepEqual(abortIndepRes.abortedTaskIds, [normalChildN.id]);
+  assert.deepEqual(abortIndepRes.skippedIndependentTaskIds, [indepI.id]);
+  assert.equal(db.getTask(normalChildN.id).status, TASK_STATUS.FAILED);
+  assert.equal(db.getTask(indepI.id).status, TASK_STATUS.RUNNING);
+  assert.equal(db.getTask(subS.id).status, TASK_STATUS.RUNNING);
+
+  // Also test when I is DONE while S is still running -> roleId cascade & DONE orphan check still protect S
+  db.updateTask(indepI.id, { status: TASK_STATUS.DONE });
+  const roleAbortRes = orch.abortChildTasks({ roleId: "ceo", requestedBy: "ceo", reason: "二次级联检查" });
+  assert.equal(roleAbortRes.abortedCount, 0);
+  assert.equal(db.getTask(subS.id).status, TASK_STATUS.RUNNING);
+
+  const orphanEvents = [];
+  orch.on("sse", (ev) => {
+    if (ev.type === "orphan_subtasks_detected") orphanEvents.push(ev.data);
+  });
+  await orch.executeRoleRun({ roleId: "ceo", taskId: parentP.id, prompt: "主线正常结单" });
+  assert.equal(orphanEvents.length, 0, "descendant of independent task must not trigger orphan alert on P DONE");
+  db.updateTask(subS.id, { status: TASK_STATUS.DONE });
+
+  // R2-P1-3: Duplicate abort while active controller is already aborted must NOT fall through to dbOnly
+  const raceTask = db.createTask({ id: "task-abort-race", title: "竞态中止任务", description: "r", createdBy: "ceo", assignedTo: "platform-dev" });
+  db.updateTask(raceTask.id, { status: TASK_STATUS.RUNNING });
+  const raceCtrl = new AbortController();
+  orch.activeAbortControllers.set("run-race-1", {
+    runId: "run-race-1",
+    roleId: "platform-dev",
+    roleSessionId: "sess-default-platform-dev",
+    taskId: raceTask.id,
+    originSessionId: null,
+    controller: raceCtrl,
+    primary: true,
+  });
+  let taskUpdatedCount = 0;
+  const onSse = (ev) => {
+    if (ev.type === "task_updated" && ev.data?.id === raceTask.id) taskUpdatedCount++;
+  };
+  orch.on("sse", onSse);
+  try {
+    // 1st abort triggers controller.abort() (does not touch DB synchronously)
+    const first = orch.abortRoleRun("platform-dev", { taskId: raceTask.id, requestedBy: "ceo", reason: "首次中止" });
+    assert.equal(first.aborted, true);
+    assert.equal(first.primaryCount, 1);
+    assert.equal(raceCtrl.signal.aborted, true);
+    assert.equal(db.getTask(raceTask.id).status, TASK_STATUS.RUNNING);
+
+    // 2nd abort while worker is still exiting (controller still in map with signal.aborted=true)
+    const second = orch.abortRoleRun("platform-dev", { taskId: raceTask.id, requestedBy: "ceo", reason: "重复中止" });
+    assert.equal(second.aborted, false);
+    assert.equal(second.abortedCount, 0);
+    assert.equal(db.getTask(raceTask.id).status, TASK_STATUS.RUNNING, "must not prematurely overwrite DB via dbOnly");
+    assert.equal(taskUpdatedCount, 0, "must not emit duplicate task_updated while controller is tearing down");
+
+    // Direct _abortSingleTask also respects matchedActiveRun race guard
+    const singleSecond = orch._abortSingleTask(db.getTask(raceTask.id), { requestedBy: "ceo", reason: "重复单点" });
+    assert.equal(singleSecond.aborted, false);
+    assert.equal(singleSecond.raced, true);
+    assert.equal(db.getTask(raceTask.id).status, TASK_STATUS.RUNNING);
+  } finally {
+    orch.off("sse", onSse);
+    orch.activeAbortControllers.delete("run-race-1");
+    db.updateTask(raceTask.id, { status: TASK_STATUS.FAILED });
+  }
+
+  // R2-P1-4: DONE orphan detection exempts legitimate expects_callback=1 async tasks across later turns & done intermediates
+  const turnP1 = db.createTask({ id: "task-p1-spawn", title: "P1派单", description: "p1", createdBy: "owner", assignedTo: "ceo" });
+  db.updateTask(turnP1.id, { status: TASK_STATUS.DONE, resultSummary: "已异步派出" });
+  const asyncC1 = db.createTask({
+    id: "task-c1-valid-async", parentId: turnP1.id, title: "合法在途回调单", description: "c1",
+    createdBy: "ceo", assignedTo: "platform-lead", expectsCallback: true,
+  });
+  db.updateTask(asyncC1.id, { status: TASK_STATUS.RUNNING });
+
+  // Later unrelated turn P2 closes DONE while C1 is still running -> must NOT false-positive as orphan!
+  const turnP2 = db.createTask({ id: "task-p2-other", title: "P2新回合", description: "p2", createdBy: "owner", assignedTo: "ceo" });
+  await orch.executeRoleRun({ roleId: "ceo", taskId: turnP2.id, prompt: "处理另一件小事" });
+  assert.equal(orphanEvents.length, 0, "valid expects_callback=1 child from P1 must not false-positive when P2 closes DONE");
+
+  // Multi-tier async chain crossing a DONE intermediate node: C1 finishes DONE after handing off to G1 (expectsCallback=1)
+  db.updateTask(asyncC1.id, { status: TASK_STATUS.DONE, resultSummary: "已交棒给研发" });
+  const grandG1 = db.createTask({
+    id: "task-g1-valid-chain", parentId: asyncC1.id, title: "研发在途回调单", description: "g1",
+    createdBy: "platform-lead", assignedTo: "platform-dev", expectsCallback: true,
+  });
+  db.updateTask(grandG1.id, { status: TASK_STATUS.RUNNING });
+  const turnP3 = db.createTask({ id: "task-p3-chain", title: "P3回合", description: "p3", createdBy: "owner", assignedTo: "ceo" });
+  await orch.executeRoleRun({ roleId: "ceo", taskId: turnP3.id, prompt: "继续处理" });
+  assert.equal(orphanEvents.length, 0, "multi-tier async callback crossing done intermediate must not false-positive");
+  db.updateTask(grandG1.id, { status: TASK_STATUS.DONE });
+
+  // Contrast: a child under a FAILED parent (even with expectsCallback=1) IS still flagged as orphan!
+  const failedParent = db.createTask({ id: "task-p-failed-for-orphan", title: "失败父单", description: "f", createdBy: "owner", assignedTo: "ceo" });
+  db.updateTask(failedParent.id, { status: TASK_STATUS.FAILED, resultSummary: "已中止: 取消" });
+  const staleChild = db.createTask({
+    id: "task-c-under-failed", parentId: failedParent.id, title: "失败父单残留子单", description: "stale",
+    createdBy: "ceo", assignedTo: "ops-lead", expectsCallback: true,
+  });
+  db.updateTask(staleChild.id, { status: TASK_STATUS.RUNNING });
+  const turnP4 = db.createTask({ id: "task-p4-detect", title: "P4检测", description: "p4", createdBy: "owner", assignedTo: "ceo" });
+  await orch.executeRoleRun({ roleId: "ceo", taskId: turnP4.id, prompt: "收口" });
+  assert.equal(orphanEvents.length, 1);
+  assert.deepEqual(orphanEvents[0].orphanTaskIds, [staleChild.id]);
+  db.updateTask(staleChild.id, { status: TASK_STATUS.DONE });
+
+  // R2-Minor-2: Explicit sessionId strictly matches caller_session_id (never touches other sessions or null-session tasks)
+  const sessA = orch.createRoleTopicSession("ceo", { title: "话题A" }).id;
+  const sessB = orch.createRoleTopicSession("ceo", { title: "话题B" }).id;
+  const taskSessA = db.createTask({
+    id: "task-sess-a", title: "A子任务", description: "a", createdBy: "ceo", assignedTo: "ops-lead", callerSessionId: sessA,
+  });
+  const taskSessB = db.createTask({
+    id: "task-sess-b", title: "B子任务", description: "b", createdBy: "ceo", assignedTo: "ops-lead", callerSessionId: sessB,
+  });
+  const taskNoSess = db.createTask({
+    id: "task-no-sess", title: "无会话任务", description: "n", createdBy: "ceo", assignedTo: "ops-lead", callerSessionId: null,
+  });
+  for (const x of [taskSessA, taskSessB, taskNoSess]) db.updateTask(x.id, { status: TASK_STATUS.RUNNING });
+
+  const sessAbort = orch.abortRoleRun("ceo", { sessionId: sessA, requestedBy: "owner", reason: "仅中止话题A" });
+  assert.deepEqual(sessAbort.cascadedTaskIds, [taskSessA.id]);
+  assert.equal(db.getTask(taskSessA.id).status, TASK_STATUS.FAILED);
+  assert.equal(db.getTask(taskSessB.id).status, TASK_STATUS.RUNNING);
+  assert.equal(db.getTask(taskNoSess.id).status, TASK_STATUS.RUNNING);
+  for (const x of [taskSessB, taskNoSess]) db.updateTask(x.id, { status: TASK_STATUS.DONE });
+});
