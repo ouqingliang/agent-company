@@ -993,4 +993,47 @@ test("8. R3 regressions: scheduled/independent tasks manage own subtree while sh
   assert.equal(orphanEvents.length, 1);
   assert.deepEqual(orphanEvents[0].orphanTaskIds, [g1Term.id]);
   db.updateTask(g1Term.id, { status: TASK_STATUS.DONE });
+
+  // Case (iv) [R4]: Terminal-barrier branch `c` whose `parent_id` points to a valid awaiting task `P` MUST still be flagged as orphan
+  orphanEvents.length = 0;
+  const barDoneForChild = db.createBarrier({ id: "bar-r4-done-child", title: "终态批次R4-1", callerRole: "ceo" });
+  db.updateBarrier(barDoneForChild.id, { status: BARRIER_STATUS.COMPLETED });
+  const awaitingParentP = db.createTask({
+    id: "task-r4-awaiting-p", title: "合法等待父任务P", description: "p",
+    createdBy: "ceo", assignedTo: "ops-lead", expectsCallback: true,
+  });
+  db.updateTask(awaitingParentP.id, { status: TASK_STATUS.RUNNING });
+  const termBarBranchUnderP = db.createTask({
+    id: "task-r4-term-bar-under-p", parentId: awaitingParentP.id, barrierId: barDoneForChild.id,
+    title: "挂在合法父任务下的终态批次残留支线", description: "c",
+    createdBy: "ops-lead", assignedTo: "ops-dev", expectsCallback: true,
+  });
+  db.updateTask(termBarBranchUnderP.id, { status: TASK_STATUS.RUNNING });
+  const closeR4a = db.createTask({ id: "task-r4-close-a", title: "R4结单A", description: "a", createdBy: "owner", assignedTo: "ceo" });
+  await orch.executeRoleRun({ roleId: "ceo", taskId: closeR4a.id, prompt: "结单" });
+  assert.equal(orphanEvents.length, 1);
+  assert.deepEqual(orphanEvents[0].orphanTaskIds, [termBarBranchUnderP.id]);
+  db.updateTask(termBarBranchUnderP.id, { status: TASK_STATUS.DONE });
+  db.updateTask(awaitingParentP.id, { status: TASK_STATUS.DONE });
+
+  // Case (v) [R4]: Direct async child (`barrier_id=null, expects_callback=1`) whose parent belongs to a terminal barrier MUST still be flagged as orphan
+  orphanEvents.length = 0;
+  const barDoneForParent = db.createBarrier({ id: "bar-r4-done-parent", title: "终态批次R4-2", callerRole: "ceo" });
+  db.updateBarrier(barDoneForParent.id, { status: BARRIER_STATUS.COMPLETED });
+  const termBarParentP = db.createTask({
+    id: "task-r4-term-bar-parent", barrierId: barDoneForParent.id, title: "终态批次父任务P", description: "p",
+    createdBy: "ceo", assignedTo: "ops-lead", expectsCallback: true,
+  });
+  db.updateTask(termBarParentP.id, { status: TASK_STATUS.DONE, resultSummary: "批次已结" });
+  const directChildUnderTermBarParent = db.createTask({
+    id: "task-r4-direct-child-under-term-bar", parentId: termBarParentP.id, barrierId: null,
+    title: "终态批次父单下直派异步子单", description: "c",
+    createdBy: "ceo", assignedTo: "ops-dev", expectsCallback: true,
+  });
+  db.updateTask(directChildUnderTermBarParent.id, { status: TASK_STATUS.RUNNING });
+  const closeR4b = db.createTask({ id: "task-r4-close-b", title: "R4结单B", description: "b", createdBy: "owner", assignedTo: "ceo" });
+  await orch.executeRoleRun({ roleId: "ceo", taskId: closeR4b.id, prompt: "结单" });
+  assert.equal(orphanEvents.length, 1);
+  assert.deepEqual(orphanEvents[0].orphanTaskIds, [directChildUnderTermBarParent.id]);
+  db.updateTask(directChildUnderTermBarParent.id, { status: TASK_STATUS.DONE });
 });

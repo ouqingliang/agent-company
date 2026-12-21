@@ -1219,15 +1219,16 @@ export class CompanyOrchestrator extends EventEmitter {
       if (!parentId) return true;
       const parent = loadTask(parentId);
       if (!parent) return true;
+      if (parent.barrier_id && !isActiveBarrier(parent.barrier_id)) return false;
       if (parent.status === TASK_STATUS.FAILED) return false;
       if (TERMINAL_SUMMARY_PREFIX_RE.test(String(parent.result_summary || "").trim())) return false;
       return true;
     };
     const isAwaitingDirectCallback = (t) => {
       if (!t) return false;
-      if (t.barrier_id) return isActiveBarrier(t.barrier_id);
       if (t.status === TASK_STATUS.FAILED) return false;
       if (TERMINAL_SUMMARY_PREFIX_RE.test(String(t.result_summary || "").trim())) return false;
+      if (t.barrier_id) return isActiveBarrier(t.barrier_id);
       return Boolean(
         Number(t.expects_callback) === 1 &&
           t.created_by === roleId &&
@@ -1239,6 +1240,9 @@ export class CompanyOrchestrator extends EventEmitter {
     // (even across later turns as long as their parent did not fail/terminate), and active descendants
     // of awaiting tasks (including multi-tier async chains crossing done intermediate nodes).
     const isUnderAwaiting = (c) => {
+      if ((c.barrier_id && !isActiveBarrier(c.barrier_id)) || TERMINAL_SUMMARY_PREFIX_RE.test(String(c.result_summary || "").trim())) {
+        return false;
+      }
       if (isAwaitingDirectCallback(c)) return true;
       let curId = c.parent_id;
       const seen = new Set([c.id]);
