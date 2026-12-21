@@ -639,11 +639,11 @@ export function aggregateUsage(rows, options = {}) {
 
 // --- SQLite Incremental Materialized Pre-Aggregation (Asia/Shanghai) ---
 
-export function ensureUsageRollupSchema(sqliteDb) {
+function ensureUsageRollupSchemaInTx(sqliteDb) {
   let needsReset = false;
   try {
     const existing = sqliteDb.prepare("SELECT schema_version FROM usage_rollup_meta WHERE id = 1").get();
-    if (existing && Number(existing.schema_version) !== USAGE_ROLLUP_SCHEMA_VERSION) needsReset = true;
+    if (!existing || Number(existing.schema_version) !== USAGE_ROLLUP_SCHEMA_VERSION) needsReset = true;
   } catch (err) {
     if (!isRollupSchemaError(err)) throw err;
     needsReset = true;
@@ -754,6 +754,10 @@ export function ensureUsageRollupSchema(sqliteDb) {
       UPDATE usage_rollup_meta SET dirty_rebuild = 1 WHERE id = 1;
     END;
   `);
+}
+
+export function ensureUsageRollupSchema(sqliteDb) {
+  return runInTx(sqliteDb, "BEGIN IMMEDIATE", () => ensureUsageRollupSchemaInTx(sqliteDb));
 }
 
 function isRollupSchemaError(err) {
@@ -985,15 +989,17 @@ function rebuildUsageRollupInTx(sqliteDb) {
 }
 
 export function rebuildUsageRollup(sqliteDb) {
-  ensureUsageRollupSchema(sqliteDb);
-  return runInTx(sqliteDb, "BEGIN IMMEDIATE", () => rebuildUsageRollupInTx(sqliteDb));
+  return runInTx(sqliteDb, "BEGIN IMMEDIATE", () => {
+    ensureUsageRollupSchemaInTx(sqliteDb);
+    return rebuildUsageRollupInTx(sqliteDb);
+  });
 }
 
 function syncRollupWrite(sqliteDb) {
   return runInTx(sqliteDb, "BEGIN IMMEDIATE", () => {
     const freshMeta = sqliteDb.prepare("SELECT * FROM usage_rollup_meta WHERE id = 1").get();
-    if (freshMeta && Number(freshMeta.schema_version) !== USAGE_ROLLUP_SCHEMA_VERSION) {
-      throw new Error(`usage rollup schema mismatch: ${freshMeta.schema_version}`);
+    if (!freshMeta || Number(freshMeta.schema_version) !== USAGE_ROLLUP_SCHEMA_VERSION) {
+      throw new Error("usage rollup schema mismatch");
     }
     const freshEarliest = getEarliestRunning(sqliteDb);
     if (needsFullRebuild(sqliteDb, freshMeta, freshEarliest)) {
@@ -1051,7 +1057,7 @@ export function queryUsageFromDb(sqliteDb, options = {}) {
     try {
       snapshot = runInTx(sqliteDb, "BEGIN", () => {
         const meta = sqliteDb.prepare("SELECT * FROM usage_rollup_meta WHERE id = 1").get();
-        if (meta && Number(meta.schema_version) !== USAGE_ROLLUP_SCHEMA_VERSION) {
+        if (!meta || Number(meta.schema_version) !== USAGE_ROLLUP_SCHEMA_VERSION) {
           needSchemaInit = true;
           return null;
         }
