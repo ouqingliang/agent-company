@@ -57,6 +57,10 @@ const FALLBACK_AGY_MODELS = [
   ["gemini-pro-orchestrator-neon", "Orchestrator (Neon)"],
   ["gemini-pro-orchestrator", "Orchestrator (Carbon)"],
   ["gemini-pro-orchestrator-argon", "Orchestrator (Argon)"],
+  ["gemini-helium-xhigh", "Gemini Helium (XHigh)"],
+  ["gemini-helium-high", "Gemini Helium (High)"],
+  ["gemini-helium-medium", "Gemini Helium (Medium)"],
+  ["gemini-helium-low", "Gemini Helium (Low)"],
   ["gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"],
   ["gemini-4-neon-high", "Gemini 4 Neon (High)"],
   ["gemini-4-neon-medium", "Gemini 4 Neon (Medium)"],
@@ -79,6 +83,7 @@ const FALLBACK_AGY_MODELS = [
 }));
 
 const AGY_CACHE_TTL_MS = 5 * 60 * 1000;
+export const AGY_MODELS_TIMEOUT_MS = 10_000;
 let agyModelsCache = { ts: 0, bin: null, models: null };
 let agyRefreshInFlight = null;
 
@@ -155,7 +160,7 @@ export function refreshAntigravityModelsAsync(companyConfig = {}, env = process.
   }
   if (agyRefreshInFlight) return agyRefreshInFlight;
   agyRefreshInFlight = new Promise((resolve) => {
-    execFile(bin, ["models"], { encoding: "utf8", env: { ...process.env, ...(env || {}) }, windowsHide: true, timeout: 3500 }, (err, stdout) => {
+    execFile(bin, ["models"], { encoding: "utf8", env: { ...process.env, ...(env || {}) }, windowsHide: true, timeout: AGY_MODELS_TIMEOUT_MS }, (err, stdout) => {
       agyRefreshInFlight = null;
       const parsed = !err && stdout ? parseAgyModelsOutput(stdout) : [];
       if (parsed.length > 0) {

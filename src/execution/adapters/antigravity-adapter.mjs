@@ -111,7 +111,21 @@ export async function runAntigravityWorker({
     const lastResultTotals = { in: 0, out: 0, cacheRead: 0 };
     const usageByStep = new Map();
     const closed = waitForChildClose(child);
-    const turnQueue = [{ resolve, reject, isPrimary: true, taskId: env?.AGENT_COMPANY_TASK_ID || null }];
+    const turnQueue = [{ resolve, reject, isPrimary: true, taskId: env?.AGENT_COMPANY_TASK_ID || null, startedAt: Date.now(), execStartedAt: null }];
+
+    const collectPartialStepUsage = () => {
+      if (!usageByStep.size) return null;
+      const steps = [...usageByStep.values()];
+      const inTok = steps.reduce((sum, step) => sum + Number(step?.input_tokens || 0), 0);
+      const outTok = steps.reduce((sum, step) => sum + Number(step?.output_tokens || 0), 0);
+      const cacheTok = steps.reduce((sum, step) => {
+        const v = step?.cache_read_tokens;
+        const n = v != null && Number.isFinite(Number(v)) ? Number(v) : null;
+        return n === null ? sum : (sum ?? 0) + n;
+      }, null);
+      if (inTok === 0 && outTok === 0 && cacheTok === null) return null;
+      return { inputTokens: inTok, outputTokens: outTok, cacheReadTokens: cacheTok, usageCumulative: false };
+    };
 
     const cleanupProcess = async (err) => {
       if (processSettled) return;
@@ -119,6 +133,8 @@ export async function runAntigravityWorker({
       ending = true;
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
+      const partialUsage = err ? collectPartialStepUsage() : null;
+      if (err && partialUsage && !err.partialUsage) err.partialUsage = partialUsage;
       try {
         onLiveChannel?.(null);
       } catch {}
@@ -192,12 +208,15 @@ export async function runAntigravityWorker({
           if (result?.conversation_id) {
             lastSessionId = result.conversation_id;
           }
+          const execStart = turn.execStartedAt || turn.startedAt || Date.now();
           const payload = {
             text: workerOutputText(result?.response || lastAssistantText || "", triggerType),
             sessionId: result?.conversation_id || lastSessionId || null,
             inputTokens,
             outputTokens,
             cacheReadTokens,
+            startedAt: execStart,
+            durationMs: Math.max(0, Date.now() - execStart),
           };
 
           lastAssistantText = "";
@@ -207,6 +226,7 @@ export async function runAntigravityWorker({
           if (turnQueue.length > 0 && (ok || !turn.isPrimary)) {
             if (ok) turn.resolve(payload);
             else turn.reject(providerFailure(result?.error?.message || result?.error || "Antigravity injected turn failed", turnMayHaveActed, result?.error?.code, result?.error?.status));
+            if (turnQueue[0] && !turnQueue[0].startedAt) turnQueue[0].startedAt = Date.now();
             turnMayHaveActed = false;
             turnStarted = false;
             result = null;
@@ -222,6 +242,7 @@ export async function runAntigravityWorker({
         const step = event.step_update;
         if (step) {
           turnStarted = true;
+          if (turnQueue[0] && !turnQueue[0].execStartedAt) turnQueue[0].execStartedAt = Date.now();
           // A THINKING step can carry text and usage. Tool, command or unknown payloads keep replay blocked.
           turnMayHaveActed ||= step.type !== "THINKING" ||
             Object.entries(step).some(([key, value]) => value != null && !thinkingFields.has(key));
@@ -288,7 +309,7 @@ export async function runAntigravityWorker({
           }
           let entry = null;
           const promise = new Promise((res, rej) => {
-            entry = { resolve: res, reject: rej, isPrimary: false, taskId: injectTaskId || null, ownerDirect };
+            entry = { resolve: res, reject: rej, isPrimary: false, taskId: injectTaskId || null, ownerDirect, startedAt: null, execStartedAt: null };
             turnQueue.push(entry);
           });
           try {

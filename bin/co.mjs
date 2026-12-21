@@ -88,6 +88,9 @@ const BOOL_FLAGS = new Set([
   "--interject",
   "--all",
   "--progress",
+  "--wait",
+  "--cancel",
+  "--include-archive",
 ]);
 
 const VAL_FLAGS = new Set([
@@ -162,6 +165,9 @@ export function parseFlags(args, { jsonOutput = false } = {}) {
     else if (a === "--allow-long") flags.allowLong = true;
     else if (a === "--all") flags.all = true;
     else if (a === "--progress") flags.progress = true;
+    else if (a === "--wait") flags.wait = true;
+    else if (a === "--cancel") flags.cancel = true;
+    else if (a === "--include-archive") flags.includeArchive = true;
     else if (a === "--json" && jsonOutput) flags.json = true;
     else if (VAL_FLAGS.has(a)) {
       const next = args[i + 1];
@@ -229,7 +235,7 @@ ${meetingUsage}
   ${docLintUsage}  对外共享稿加 --external 校验内网 IP 与公司脱敏规则
   co role hire '<json>' | update <id> '<json>' | delete <id> | reset <id>
   co sync [code|company] [--push] [--msg "<commit>"]           双仓 Git/GitHub 同步
-  co self-upgrade [--commit "<msg>"] [--force] [--dry-run]     RSI 平台代码安全自升级
+  co self-upgrade [--wait] [--status|--cancel] [--commit "<msg>"] [--force] [--dry-run]  RSI 平台代码安全自升级（支持 0-Token 等空闲队列）
   co <扩展命令> [...]                                           自动发现并执行 <companyDir>/tools/co-<扩展命令>.mjs`);
 }
 
@@ -828,6 +834,7 @@ try {
     const params = new URLSearchParams({ q: pos.slice(1).join(" ") });
     if (flags.scope !== undefined) params.set("scope", flags.scope);
     if (flags.limit !== undefined) params.set("limit", flags.limit);
+    if (flags.includeArchive) params.set("includeArchive", "1");
     const out = await req("GET", `/api/memory/search?${params}`);
     if (flags.json) console.log(JSON.stringify(out));
     else if (!out.results.length) console.log("没有找到匹配记录。");
@@ -880,11 +887,25 @@ try {
   }
 
   if (cmd === "self-upgrade") {
+    if (pos[0] === "status" || "status" in flags) {
+      const out = await req("GET", "/api/system/upgrade");
+      console.log(JSON.stringify(out, null, 2));
+      process.exit(0);
+    }
+    if (pos[0] === "cancel" || flags.cancel) {
+      const out = await req("POST", "/api/system/upgrade", {
+        requestedBy: CALLER,
+        cancel: true,
+      });
+      console.log(JSON.stringify(out, null, 2));
+      process.exit(0);
+    }
     const out = await req("POST", "/api/system/upgrade", {
       requestedBy: CALLER,
       commitMessage: flags.commit || flags.msg || `RSI self-upgrade by ${CALLER}`,
       force: Boolean(flags.force),
       dryRun: Boolean(flags.dryRun),
+      waitForIdle: Boolean(flags.wait),
     });
     console.log(JSON.stringify(out, null, 2));
     process.exit(0);

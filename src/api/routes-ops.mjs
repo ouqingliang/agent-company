@@ -464,8 +464,12 @@ export async function handleOpsRoutes({
   }
   if (req.method === "GET" && pathname === "/api/memory/search") {
     const { searchParams } = url;
+    const rawArchive = searchParams.get("includeArchive");
+    const includeArchive = rawArchive === "1" || rawArchive === "true";
     const results = memoryStore.search(searchParams.get("q"), {
-      limit: searchParams.get("limit") ?? 10, scope: searchParams.get("scope") ?? "all",
+      limit: searchParams.get("limit") ?? 10,
+      scope: searchParams.get("scope") ?? "all",
+      includeArchive,
     });
     sendJson(res, 200, { results });
     return true;
@@ -473,6 +477,31 @@ export async function handleOpsRoutes({
   if (req.method === "POST" && pathname === "/api/memory/journal") {
     const body = await readJsonBody(req);
     sendJson(res, 200, memoryStore.appendJournal({ roleId: body.roleId || "system", text: body.text }));
+    return true;
+  }
+
+  if (req.method === "GET" && pathname === "/api/system/upgrade") {
+    sendJson(res, 200, {
+      ok: true,
+      draining: orchestrator.isDraining(),
+      drainState: orchestrator.getDrainState(),
+      pendingUpgrade: orchestrator.getPendingUpgrade(),
+      lastPendingUpgradeError: orchestrator.lastPendingUpgradeError || null,
+      underWatchdog: isUnderWatchdog(),
+    });
+    return true;
+  }
+
+  if (req.method === "DELETE" && pathname === "/api/system/upgrade") {
+    const caller = getCallerRoleId(req, url, {});
+    if (caller !== "owner" && caller !== "ceo") {
+      const r = registry.get(caller);
+      if (!r || Number(r.tier) > 2) {
+        sendJson(res, 403, { error: "权限不足：仅老板、CEO 或 Tier 2 架构负责人可取消 self-upgrade 队列" });
+        return true;
+      }
+    }
+    sendJson(res, 200, orchestrator.cancelPendingUpgrade({ requestedBy: caller }));
     return true;
   }
 
@@ -486,8 +515,13 @@ export async function handleOpsRoutes({
         return true;
       }
     }
+    if (body.cancel) {
+      sendJson(res, 200, orchestrator.cancelPendingUpgrade({ requestedBy: caller }));
+      return true;
+    }
     const dryRun = Boolean(body.dryRun);
     const force = Boolean(body.force);
+    const waitForIdle = Boolean(body.waitForIdle || body.wait);
     const underWatchdog = isUnderWatchdog();
 
     if (orchestrator.isDraining() && !dryRun) {
@@ -501,13 +535,42 @@ export async function handleOpsRoutes({
       return true;
     }
 
-    if (!dryRun && !force && caller !== "owner") {
+    if (!dryRun && !force) {
       const active = orchestrator.getActiveWork();
       const otherRoles = active.roles.filter(role => role !== caller);
-      if (otherRoles.length) {
+      const shouldWaitIdle = waitForIdle && (otherRoles.length > 0 || (caller === "owner" && active.count > 0));
+      if (shouldWaitIdle) {
+        const queued = orchestrator.queueIdleUpgrade({
+          requestedBy: caller,
+          commitMessage: body.commitMessage,
+          onIdle: () => {
+            const gate = upgradeGateFn({
+              rootDir: paths.codeDir,
+              requestedBy: caller,
+              commitMessage: body.commitMessage,
+              dryRun: false,
+              bootCommit,
+            });
+            if (!gate.ok) {
+              throw new Error(gate.error || "升级门禁校验未通过");
+            }
+            if (!isUnderWatchdog()) return gate;
+            const drainState = orchestrator.beginDrain({ requestedBy: caller, reason: "system_upgrade" });
+            if (drainState.activeCount === 0) {
+              scheduleUpgradeExit({ force: false });
+            } else {
+              orchestrator.waitForDrain().then(() => scheduleUpgradeExit({ force: false }));
+            }
+            return gate;
+          },
+        });
+        sendJson(res, 200, { ok: true, underWatchdog, ...queued });
+        return true;
+      }
+      if (caller !== "owner" && otherRoles.length) {
         sendJson(res, 409, {
           ok: false, stage: "blocked_by_active_work",
-          error: `其他岗位仍有在途任务（${otherRoles.join("、")}），已阻断热升级排空；请待其闲置后再升级，或确认安全后使用 --force`,
+          error: `其他岗位仍有在途任务（${otherRoles.join("、")}），已阻断热升级排空；可使用 --wait 登记 0-Token 等空闲自动升级，待其闲置后再升级，或确认安全后使用 --force`,
           activeCount: active.count, activeRoles: active.roles, otherActiveRoles: otherRoles, activeTaskIds: active.taskIds,
         });
         return true;

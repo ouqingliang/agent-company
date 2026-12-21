@@ -17,6 +17,7 @@ import {
   TASK_STATUS,
 } from "../domain/types.mjs";
 import { canSwitchQuotaModel, holdQuotaRecovery, holdWorkerRecovery, runRoleWorker } from "./model-quota-recovery.mjs";
+import { computeCodexUsageDelta } from "../execution/adapters/codex-adapter.mjs";
 import { parseCompanyActions, stripCompanyActionBlocks } from "../execution/action-parser.mjs";
 import { audienceRule, buildResumeRoleAnchor, buildRoleSystemPrompt, computeContextHash, isCwdCoveredByRoleAgents, loadCompanyPromptPolicy, sessionSummary } from "../execution/prompt-builder.mjs";
 import { fingerprintWorkspaceRules } from "../execution/workspace-rules.mjs";
@@ -142,6 +143,8 @@ export class CompanyOrchestrator extends EventEmitter {
       reason: null,
     };
     this.drainWaiters = [];
+    this.pendingUpgrade = null;
+    this.lastPendingUpgradeError = null;
 
     this.syncStatesFromRegistry();
     this.registry.on("reloaded", () => {
@@ -907,6 +910,7 @@ export class CompanyOrchestrator extends EventEmitter {
     const next = { ...cur, ...patch };
     this.employeeStates.set(roleId, next);
     this.broadcast("employee_state", next);
+    if (this.pendingUpgrade || this.drainWaiters.length > 0) this._checkDrainResolved();
     return next;
   }
 
@@ -1306,6 +1310,7 @@ export class CompanyOrchestrator extends EventEmitter {
 
   dispose() {
     this.disposed = true;
+    this.pendingUpgrade = null;
     for (const id of this.activeMeetingControllers.keys()) this.abortMeeting(id, { reason: "服务正在关闭" });
     for (const { controller } of this.activeReviewControllers.values()) controller.abort("服务正在关闭");
     this.activeReviewControllers.clear();
@@ -1359,6 +1364,69 @@ export class CompanyOrchestrator extends EventEmitter {
     return Boolean(this.drainingState.draining);
   }
 
+  getPendingUpgrade() {
+    if (!this.pendingUpgrade) return null;
+    const active = this.getActiveWork();
+    return {
+      queued: true,
+      stage: "waiting_for_idle",
+      requestedBy: this.pendingUpgrade.requestedBy,
+      commitMessage: this.pendingUpgrade.commitMessage,
+      queuedAt: this.pendingUpgrade.queuedAt,
+      activeCount: active.count,
+      activeRoles: active.roles,
+      activeTaskIds: active.taskIds,
+    };
+  }
+
+  queueIdleUpgrade({ requestedBy = "owner", commitMessage = "", onIdle }) {
+    if (this.pendingUpgrade) {
+      return { alreadyQueued: true, ...this.getPendingUpgrade() };
+    }
+    this.lastPendingUpgradeError = null;
+    this.pendingUpgrade = {
+      requestedBy,
+      commitMessage,
+      queuedAt: new Date().toISOString(),
+      onIdle,
+      triggering: false,
+    };
+    const snapshot = this.getPendingUpgrade();
+    this.broadcast("system_upgrade_queued", snapshot);
+    this._checkIdleUpgrade();
+    return { alreadyQueued: false, ...snapshot };
+  }
+
+  cancelPendingUpgrade({ requestedBy = "owner" } = {}) {
+    if (!this.pendingUpgrade) {
+      return { ok: true, cancelled: false, message: "当前没有等待空闲的升级任务" };
+    }
+    const prev = this.getPendingUpgrade();
+    this.pendingUpgrade = null;
+    this.broadcast("system_upgrade_cancelled", { requestedBy, previous: prev });
+    return { ok: true, cancelled: true, requestedBy, previous: prev };
+  }
+
+  _checkIdleUpgrade() {
+    if (!this.pendingUpgrade || this.pendingUpgrade.triggering || this.isDraining() || this.disposed) return;
+    if (this.getActiveWork().count !== 0) return;
+    const pending = this.pendingUpgrade;
+    pending.triggering = true;
+    this.pendingUpgrade = null;
+    queueMicrotask(() => {
+      if (this.disposed) return;
+      Promise.resolve()
+        .then(() => pending.onIdle?.(pending))
+        .catch((err) => {
+          this.lastPendingUpgradeError = err?.message || String(err);
+          this.broadcast("system_upgrade_failed", {
+            requestedBy: pending.requestedBy,
+            error: this.lastPendingUpgradeError,
+          });
+        });
+    });
+  }
+
   getDrainState() {
     const active = this.getActiveWork();
     return {
@@ -1370,10 +1438,12 @@ export class CompanyOrchestrator extends EventEmitter {
       activeRoles: active.roles,
       activeTaskIds: active.taskIds,
       activeReviews: Array.from(this.activeReviewControllers.values(), ({ execId, callerRole, title }) => ({ taskId: execId, callerRole, title })),
+      pendingUpgrade: this.getPendingUpgrade(),
     };
   }
 
   beginDrain({ requestedBy = "owner", reason = "system_upgrade" } = {}) {
+    this.pendingUpgrade = null;
     if (!this.drainingState.draining) {
       this.drainingState = {
         draining: true,
@@ -1389,11 +1459,13 @@ export class CompanyOrchestrator extends EventEmitter {
   }
 
   _checkDrainResolved() {
-    if (this.drainWaiters.length === 0) return;
     if (this.getActiveWork().count === 0) {
-      const waiters = this.drainWaiters.splice(0);
-      const snapshot = this.getDrainState();
-      for (const resolve of waiters) resolve(snapshot);
+      if (this.drainWaiters.length > 0) {
+        const waiters = this.drainWaiters.splice(0);
+        const snapshot = this.getDrainState();
+        for (const resolve of waiters) resolve(snapshot);
+      }
+      this._checkIdleUpgrade();
     }
   }
 
@@ -1599,12 +1671,17 @@ export class CompanyOrchestrator extends EventEmitter {
               const hostRun = this.db.getRun(live.runId);
               if (hostRun?.runtime === "antigravity-cli") {
                 const id = uid("run");
+                const execDurationMs = Number.isFinite(res?.durationMs)
+                  ? Math.max(0, res.durationMs)
+                  : Number.isFinite(res?.startedAt)
+                  ? Math.max(0, Date.now() - res.startedAt)
+                  : Math.max(0, Date.now() - acceptedAt);
                 this.db.transaction(() => {
                   this.db.createRun({ id, roleId: role.id, taskId: opts.taskId, sessionId: platformSessionId, triggerType,
                     runtime: hostRun.runtime, model: hostRun.model, promptPreview: runOpts.prompt });
                   this.db.finishRun(id, { status: "completed", outputText: res.text, activity: "软注入完成",
                     inputTokens: res.inputTokens, outputTokens: res.outputTokens,
-                    cacheReadTokens: res.cacheReadTokens ?? null, durationMs: Date.now() - acceptedAt });
+                    cacheReadTokens: res.cacheReadTokens ?? null, durationMs: execDurationMs });
                 });
               }
               if (opts.taskId && !opts.skipMarkTaskDone) {
@@ -1744,7 +1821,7 @@ export class CompanyOrchestrator extends EventEmitter {
       coalesceKey = "";
     }
     if (coalesceKey) {
-      coalesceKey = JSON.stringify([coalesceKey, platformSessionId, runOpts.cwd || null, cwdKey(this._roleCwd(role, runOpts.cwd))]);
+      coalesceKey = JSON.stringify([coalesceKey, platformSessionId, cwdKey(this._roleCwd(role, runOpts.cwd))]);
     }
 
     const queueLabel =
@@ -1879,7 +1956,8 @@ export class CompanyOrchestrator extends EventEmitter {
     this.companyConfig = liveConfig;
     const runId = uid("run");
     if (lockHolder) lockHolder.runId = runId;
-    const runStartedIso = new Date().toISOString();
+    const runStartedMs = Date.now();
+    const runStartedIso = new Date(runStartedMs).toISOString();
     this.db.createRun({
       id: runId,
       roleId,
@@ -1935,9 +2013,45 @@ export class CompanyOrchestrator extends EventEmitter {
     let getLiveTurn;
     let workerToken;
     let providerSession, announcedSessionId;
+    let observedUsage = null;
+
+    const settleRunUsage = (rawUsage, { resolvedSessionId = null, sessionRecreated = false } = {}) => {
+      if (!rawUsage) return { inputTokens: 0, outputTokens: 0, cacheReadTokens: null };
+      const isCumulativeCodex = Boolean(rawUsage.usageCumulative);
+      if (isCumulativeCodex) {
+        const targetProviderId = resolvedSessionId || rawUsage.sessionId || announcedSessionId || sessionIdToUse || null;
+        const reused = Boolean(
+          sessionIdToUse && !stateless && !sessionRecreated && targetProviderId && targetProviderId === sessionIdToUse
+        );
+        const prev = reused ? this.db.getCodexSessionUsageBaseline(targetProviderId, platformSessionId) : null;
+        const delta = computeCodexUsageDelta(rawUsage, prev);
+        if (
+          !stateless &&
+          targetProviderId &&
+          (Number(rawUsage.inputTokens || 0) > 0 || Number(rawUsage.outputTokens || 0) > 0 || rawUsage.cacheReadTokens != null)
+        ) {
+          this.db.saveCodexSessionUsageBaseline(targetProviderId, rawUsage);
+        }
+        return delta;
+      }
+      return {
+        inputTokens: Math.max(0, Number(rawUsage.inputTokens || 0)),
+        outputTokens: Math.max(0, Number(rawUsage.outputTokens || 0)),
+        cacheReadTokens: rawUsage.cacheReadTokens == null ? null : Math.max(0, Number(rawUsage.cacheReadTokens)),
+      };
+    };
 
     const emitEvent = ({ sessionId, ...ev }) => {
       if (sessionClosed) return;
+      if (ev.type === "usage" && ev.payload && typeof ev.payload === "object") {
+        observedUsage = {
+          inputTokens: Number(ev.payload.inputTokens || 0),
+          outputTokens: Number(ev.payload.outputTokens || 0),
+          cacheReadTokens: ev.payload.cacheReadTokens ?? null,
+          usageCumulative: Boolean(ev.payload.usageCumulative),
+          sessionId: ev.payload.sessionId || sessionId || announcedSessionId || sessionIdToUse || null,
+        };
+      }
       if (sessionId && !stateless && sessionId !== sessionIdToUse && sessionId !== announcedSessionId &&
           this._getSessionEpoch(roleId, platformSessionId) === startSessionEpoch) {
         this.db.upsertRoleSessionProvider({ ...providerSession, providerSessionId: sessionId });
@@ -2225,13 +2339,17 @@ export class CompanyOrchestrator extends EventEmitter {
         }
       }
 
+      const settledUsage = settleRunUsage(res, {
+        resolvedSessionId: res.sessionId,
+        sessionRecreated: Boolean(res.sessionRecreated),
+      });
       this.db.finishRun(runId, {
         status: "completed",
         outputText: res.text,
-        inputTokens: res.inputTokens,
-        outputTokens: res.outputTokens,
-        cacheReadTokens: res.cacheReadTokens ?? null,
-        durationMs: res.durationMs,
+        inputTokens: settledUsage.inputTokens,
+        outputTokens: settledUsage.outputTokens,
+        cacheReadTokens: settledUsage.cacheReadTokens,
+        durationMs: Number.isFinite(res.durationMs) ? Math.max(0, res.durationMs) : Math.max(0, Date.now() - runStartedMs),
         activity: "任务完成",
       });
 
@@ -2284,13 +2402,26 @@ export class CompanyOrchestrator extends EventEmitter {
         if (conclusions.length) evidence.push("阶段结论: " + conclusions.map(e =>
           `[event_id=${e.id} ${e.event_type}] ${excerpt(e.summary, 240)}`).join(" ; "));
         if (tail.length) evidence.push("末尾事件: " + tail.map(e => excerpt(`${e.event_type}:${e.summary}`, 45)).join(" -> "));
-        err = Object.assign(new Error(evidence.join(" | ")), { code: "HARD_TIMEOUT" });
+        err = Object.assign(new Error(evidence.join(" | ")), { code: "HARD_TIMEOUT", partialUsage: err?.partialUsage });
       }
+
+      const elapsedMs = Math.max(0, Date.now() - runStartedMs);
+      const partialUsage = settleRunUsage(err?.partialUsage || observedUsage, {
+        resolvedSessionId: err?.partialUsage?.sessionId || observedUsage?.sessionId || announcedSessionId || sessionIdToUse || null,
+      });
 
       if (err?.code === "ABORTED" || err?.code === "INVALID_CWD") {
         const invalidCwd = err.code === "INVALID_CWD";
         const activity = invalidCwd ? "工作目录失效" : "已手动中止";
-        this.db.finishRun(runId, { status: invalidCwd ? "failed" : "aborted", errorText: err.message, activity });
+        this.db.finishRun(runId, {
+          status: invalidCwd ? "failed" : "aborted",
+          errorText: err.message,
+          inputTokens: invalidCwd ? 0 : partialUsage.inputTokens,
+          outputTokens: invalidCwd ? 0 : partialUsage.outputTokens,
+          cacheReadTokens: invalidCwd ? null : partialUsage.cacheReadTokens,
+          durationMs: elapsedMs,
+          activity,
+        });
         this.db.addRunEvent(runId, roleId, invalidCwd ? "error" : "aborted", err.message);
         const entry = this.activeAbortControllers.get(runId);
         if (entry?.cancelledBy && !invalidCwd) err.cancelledBy = entry.cancelledBy;
@@ -2319,6 +2450,10 @@ export class CompanyOrchestrator extends EventEmitter {
       this.db.finishRun(runId, {
         status: "failed",
         errorText: err.message,
+        inputTokens: partialUsage.inputTokens,
+        outputTokens: partialUsage.outputTokens,
+        cacheReadTokens: partialUsage.cacheReadTokens,
+        durationMs: elapsedMs,
         activity: fail.tripped ? "触发非 Token 熔断" : failureActivity,
       });
       this.db.addRunEvent(runId, roleId, hardTimedOut ? "hard_timeout" : "error", err.message);

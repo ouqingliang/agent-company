@@ -197,12 +197,14 @@ test("T2 launch and Codex resume follow live duties, pauses, hires and removal",
   for (const text of await render(true)) assert.doesNotMatch(text, /实时组织视图/);
   const before = hash();
   const dev = save({ id: "dev", name: "开发", title: "运行回归", temporary: true });
-  for (const text of await render()) {
+  const [coldWithDev, resumedWithDev] = await render();
+  for (const text of [coldWithDev, resumedWithDev]) {
     assert.match(text, /dev（开发，Tier 3，在岗，临时） 运行回归/);
     assert.equal(text.match(/运行回归/g).length, 1);
-    assert.match(text, /统筹.*在岗直属 T3/);
-    assert.ok(text.indexOf("运行回归") < text.indexOf("实际业务负责岗依原件撰写"));
   }
+  assert.match(coldWithDev, /统筹.*在岗直属 T3/);
+  assert.ok(coldWithDev.indexOf("运行回归") < coldWithDev.indexOf("实际业务负责岗依原件撰写"));
+  assert.match(resumedWithDev, /co delegate.*co steer/);
   const hired = hash();
   assert.notEqual(hired, before);
   save({ ...dev, enabled: false, title: "检验回执" });
@@ -213,7 +215,9 @@ test("T2 launch and Codex resume follow live duties, pauses, hires and removal",
   }
   assert.notEqual(hash(), hired);
   save({ id: "qa", title: "核对日志" });
-  for (const text of await render()) assert.match(text, /核对日志[\s\S]*暂停岗位不可派[\s\S]*co steer/);
+  const [coldWithQa, resumedWithQa] = await render();
+  assert.match(coldWithQa, /核对日志[\s\S]*暂停岗位不可派[\s\S]*co steer/);
+  assert.match(resumedWithQa, /核对日志[\s\S]*co steer/);
   app.registry.deleteRole("qa");
   app.registry.deleteRole("dev");
   for (const text of await render()) {
@@ -440,39 +444,47 @@ test("T12-5. T2 co delegate defaults to async+wake (--sync still sync), T2-with-
   const args = { cwd: dir, companyConfig: { name: "总部" }, paths: { codeDir: dir, companyDir: dir },
     pendingDecisions: [{ id: "schedule", title: "确认排期" }] };
   const address = "统一称呼「老板」";
-  for (const build of [buildResumeRoleAnchor, buildRoleSystemPrompt]) {
-    const prompt = (role, directReports) => build({ ...args, role, directReports });
-    const withT3 = prompt(role, reports);
-    const ceoPrompts = [prompt(ceo, [role]), prompt(ceo, [])];
-    for (const text of [withT3, ...ceoPrompts]) {
-      assert.ok(!text.includes(address));
-      assert.match(text, /本轮为内部工作/);
-      assert.match(text, /一次闭环授权，只给目标、边界与验收/);
-      assert.doesNotMatch(text, /董事长|包办多步调研、排查或改代码/);
-    }
-    for (const text of ceoPrompts) assert.match(text, /轻量收尾可直接就地闭环/);
-    assert.doesNotMatch(withT3, /轻量收尾可直接就地闭环/);
-    const writingPrompts = [withT3, ...ceoPrompts, prompt(role, [])];
-    if (build === buildRoleSystemPrompt) writingPrompts.push(prompt(reports[0], []));
-    for (const text of writingPrompts) {
-      assert.match(text, /实际业务负责岗依原件撰写.*讲清因果、差异与结论.*co doc-lint.*勿为写稿唤醒无关部门/);
-      assert.doesNotMatch(text, /严禁让 Codex 写给人看的文档或回复|T2 Neon 亲自写/);
-    }
-    for (const phrase of ["co schedule", "invoke_subagent", "原单回调足够时不再派回检", "偏题或卡死时止损", "勿重复指派"]) {
-      assert.ok(withT3.includes(phrase), phrase);
-    }
-    assert.match(withT3, /统筹.*对上级负责.*在岗直属 T3.*权限.*默认由专员动手.*交付/);
-    assert.match(withT3, /仅在.*实质阻塞或偏差.*原单.*合并纠偏/);
-    assert.match(withT3, /抽查.*原件.*不重复施工/);
-    assert.doesNotMatch(withT3, /通用 T3 做传话|职能拆分或硬核并行|<300s|>=600s/);
-    for (const text of [prompt(role, []), prompt(role, [{ id: "lead", tier: 2 }])]) {
-      assert.match(text, /暂停岗位不可派.*授权范围内自行完成/);
-      assert.doesNotMatch(text, /co delegate|co steer|通用 T3 做传话|董事长|让 Codex 写给人看的|<300s/);
-    }
-    for (const text of [...ceoPrompts, prompt(reports[0], [])]) {
-      assert.doesNotMatch(text, /在岗直属 T3|合并纠偏|授权范围内自行完成|董事长|让 Codex 写给人看的|通用 T3 做传话|<300s/);
-    }
+  const prompt = (roleArg, directReports) => buildRoleSystemPrompt({ ...args, role: roleArg, directReports });
+  const withT3 = prompt(role, reports);
+  const ceoPrompts = [prompt(ceo, [role]), prompt(ceo, [])];
+  for (const text of [withT3, ...ceoPrompts]) {
+    assert.ok(!text.includes(address));
+    assert.match(text, /本轮为内部工作/);
+    assert.match(text, /一次闭环授权，只给目标、边界与验收/);
+    assert.doesNotMatch(text, /董事长|包办多步调研、排查或改代码/);
   }
+  for (const text of ceoPrompts) assert.match(text, /轻量收尾可直接就地闭环/);
+  assert.doesNotMatch(withT3, /轻量收尾可直接就地闭环/);
+  for (const text of [withT3, ...ceoPrompts, prompt(role, []), prompt(reports[0], [])]) {
+    assert.match(text, /实际业务负责岗依原件撰写.*讲清因果、差异与结论.*co doc-lint.*勿为写稿唤醒无关部门/);
+    assert.doesNotMatch(text, /严禁让 Codex 写给人看的文档或回复|T2 Neon 亲自写/);
+  }
+  for (const phrase of ["co schedule", "invoke_subagent", "原单回调足够时不再派回检", "偏题或卡死时止损", "勿重复指派"]) {
+    assert.ok(withT3.includes(phrase), phrase);
+  }
+  assert.match(withT3, /统筹.*对上级负责.*在岗直属 T3.*权限.*默认由专员动手.*交付/);
+  assert.match(withT3, /仅在.*实质阻塞或偏差.*原单.*合并纠偏/);
+  assert.match(withT3, /抽查.*原件.*不重复施工/);
+  assert.doesNotMatch(withT3, /通用 T3 做传话|职能拆分或硬核并行|<300s|>=600s/);
+  for (const text of [prompt(role, []), prompt(role, [{ id: "lead", tier: 2 }])]) {
+    assert.match(text, /暂停岗位不可派.*授权范围内自行完成/);
+    assert.doesNotMatch(text, /co delegate|co steer|通用 T3 做传话|董事长|让 Codex 写给人看的|<300s/);
+  }
+  for (const text of [...ceoPrompts, prompt(reports[0], [])]) {
+    assert.doesNotMatch(text, /在岗直属 T3|合并纠偏|授权范围内自行完成|董事长|让 Codex 写给人看的|通用 T3 做传话|<300s/);
+  }
+  // Resumed anchor stays slim when !contextDelta (no static policy walls) while preserving core guards & live org view.
+  const resumeWithT3 = buildResumeRoleAnchor({ ...args, role, directReports: reports });
+  const resumeCeo = buildResumeRoleAnchor({ ...args, role: ceo, directReports: [role] });
+  const resumeNoT3 = buildResumeRoleAnchor({ ...args, role, directReports: [] });
+  for (const text of [resumeWithT3, resumeCeo]) {
+    assert.match(text, /本轮为内部工作/);
+    assert.match(text, /invoke_subagent/);
+    assert.match(text, /co delegate/);
+    assert.doesNotMatch(text, /实际业务负责岗依原件撰写|🟢 绿灯自主闭环到底/);
+  }
+  assert.match(resumeNoT3, /暂停岗位不可派.*授权范围内自行完成/);
+  assert.doesNotMatch(resumeNoT3, /co delegate|co steer/);
   const ceoSystem = buildRoleSystemPrompt({ ...args, role: ceo, directReports: [role] });
   for (const phrase of [
     "汇报对象：老板",
@@ -485,14 +497,21 @@ test("T12-5. T2 co delegate defaults to async+wake (--sync still sync), T2-with-
   }
 
   for (const manager of [ceo, role]) {
-    const prompt = buildRoleSystemPrompt({ ...args, role: manager, directReports: [] });
-    assert.match(prompt, manager === ceo ? /CEO 全局自治/ : /仅限自主增删改直属 Tier 3 岗位/);
-    assert.match(prompt, /三色自主权边界[\s\S]*🟢.*严禁发 co decide.*明确 Bug 修复、更新特性分支、本地测试验证.*🟡.*重大架构方向取舍、重大流程与核心交互变更、或合入主干\/生产发布前走 co decide.*🔴.*严禁擅动/);
-    assert.doesNotMatch(prompt, /🟡.*组织编制/);
+    const sysPrompt = buildRoleSystemPrompt({ ...args, role: manager, directReports: [] });
+    assert.match(sysPrompt, manager === ceo ? /CEO 全局自治/ : /仅限自主增删改直属 Tier 3 岗位/);
+    assert.match(sysPrompt, /三色自主权边界[\s\S]*🟢.*严禁发 co decide.*明确 Bug 修复、更新特性分支、本地测试验证.*🟡.*重大架构方向取舍、重大流程与核心交互变更、或合入主干\/生产发布前走 co decide.*🔴.*严禁擅动/);
+    assert.doesNotMatch(sysPrompt, /🟡.*组织编制/);
     for (const directReports of [[], reports]) {
-      const anchor = buildResumeRoleAnchor({ ...args, role: manager, directReports });
-      assert.match(anchor, /🟢.*自主.*明确 Bug 修复.*🟡.*重大架构方向取舍、重大流程与核心交互变更、或合入主干\/生产发布前走 co decide.*🔴.*严禁擅动/);
-      assert.doesNotMatch(anchor, /🟡.*组织编制/);
+      const steadyAnchor = buildResumeRoleAnchor({ ...args, role: manager, directReports });
+      assert.doesNotMatch(steadyAnchor, /🟢.*自主|🟡.*组织编制/);
+      const deltaAnchor = buildResumeRoleAnchor({
+        ...args,
+        role: manager,
+        directReports,
+        contextDelta: { prevHash: "aaaa11112222", nextHash: "bbbb33334444" },
+      });
+      assert.match(deltaAnchor, /🟢.*自主.*明确 Bug 修复.*🟡.*重大架构方向取舍、重大流程与核心交互变更、或合入主干\/生产发布前走 co decide.*🔴.*严禁擅动/);
+      assert.doesNotMatch(deltaAnchor, /🟡.*组织编制/);
     }
   }
   assert.doesNotMatch(buildRoleSystemPrompt({ ...args, role: reports[0], directReports: [] }), /三色自主权边界/);
@@ -639,7 +658,7 @@ test("Domain references round-trip through the role editor and reach fresh and r
   assert.doesNotMatch(fresh + resumed, /PRIVATE_REFERENCE_BODY/);
 });
 
-test("T12-7. Workspaces RCA search indexes task-top .md (<=200KB), excludes evidence/AGENTS/sensitive/oversized, ranks below topics/journal, and prompt carries discipline", async (t) => {
+test("T12-7. Workspaces search indexes depth 2-4 SUMMARY.md (<=200KB), ignores plain drafts, retires >14d docs from default search, and ranks below topics/journal", async (t) => {
   const { dir, write } = company(t);
   const token = "ws-search-token";
   write(".env.local", "AGENT_COMPANY_AUTH_TOKEN=" + token);
@@ -653,32 +672,46 @@ test("T12-7. Workspaces RCA search indexes task-top .md (<=200KB), excludes evid
       env: { ...process.env, AGENT_COMPANY_URL: base, AGENT_COMPANY_AUTH_TOKEN: token },
     });
 
-  // 1) Valid task-top RCA under workspaces/<role>/<task>/*.md -> indexed
-  const rcaRel = "workspaces/ops-lead/task-4p-drop/cold-ratio-double-rca.md";
-  write(rcaRel, "# Cold Ratio Double RCA\n\ncoldRatioDoubleUnique 根因：prefix cache cold ratio 翻倍导致吞吐掉点。\n");
+  // 1) Depth 2, 3, 4 SUMMARY.md under workspaces/ -> indexed
+  const depth2Rel = "workspaces/ops-lead/SUMMARY.md";
+  const depth3Rel = "workspaces/ops-lead/task-4p-drop/SUMMARY.md";
+  const depth4Rel = "workspaces/ops-lead/task-4p-drop/phase-a/SUMMARY.md";
+  write(depth2Rel, "# Role Summary\ndepthTwoSummaryUnique 岗位汇总。\n");
+  write(depth3Rel, "# Cold Ratio Double RCA\n\ncoldRatioDoubleUnique 根因：prefix cache cold ratio 翻倍导致吞吐掉点。\n");
+  write(depth4Rel, "# Phase A Summary\ndepthFourSummaryUnique 四层交付总结。\n");
 
-  // 2) Excluded files: evidence/logs subdirs (both 3-level & 4-level), AGENTS.md (both 2-level & 3-level), >200KB giant file, sensitive name, symlink
-  write("workspaces/ops-lead/task-4p-drop/evidence/raw-log.md", "excludedEvidenceToken 原始证据不应入索引\n");
-  write("workspaces/ceo/evidence/note.md", "excludedTopEvidenceToken 顶层evidence目录不应入索引\n");
-  write("workspaces/ceo/logs/note.md", "excludedTopLogsToken 顶层logs目录不应入索引\n");
+  // 2) Excluded files: plain draft .md, depth-5 SUMMARY.md, evidence/logs subdirs, AGENTS.md, >200KB giant file, sensitive path, symlink
+  write("workspaces/ops-lead/task-4p-drop/cold-ratio-draft.md", "excludedPlainDraftToken 普通过程草稿不应入索引\n");
+  write("workspaces/ops-lead/task-4p-drop/a/b/SUMMARY.md", "excludedDepthFiveToken 超过4层不应入索引\n");
+  write("workspaces/ops-lead/task-4p-drop/evidence/SUMMARY.md", "excludedEvidenceToken 原始证据不应入索引\n");
+  write("workspaces/ceo/evidence/SUMMARY.md", "excludedTopEvidenceToken 顶层evidence目录不应入索引\n");
+  write("workspaces/ceo/logs/SUMMARY.md", "excludedTopLogsToken 顶层logs目录不应入索引\n");
   write("workspaces/ops-lead/AGENTS.md", "excludedAgentsToken 岗位说明书不应入索引\n");
   write("workspaces/ceo/task/AGENTS.md", "excludedTaskAgentsToken 任务目录AGENTS不应入索引\n");
-  write("workspaces/ops-lead/task-4p-drop/giant-dump.md", "excludedGiantToken " + "x".repeat(205 * 1024));
-  write("workspaces/ops-lead/task-4p-drop/secret-notes.md", "excludedSecretToken 凭据不应入索引\n");
+  write("workspaces/ops-lead/giant-task/SUMMARY.md", "excludedGiantToken " + "x".repeat(205 * 1024));
+  write("workspaces/ops-lead/secret-task/SUMMARY.md", "excludedSecretToken 凭据不应入索引\n");
   const outsideFile = write("outside-rca.md", "excludedSymlinkToken 软链不应入索引\n");
-  fs.symlinkSync(outsideFile, path.join(dir, "workspaces/ops-lead/task-4p-drop/linked.md"));
+  fs.symlinkSync(outsideFile, path.join(dir, "workspaces/ops-lead/task-4p-drop/SUMMARY-link.md"));
 
-  // Default scope=all & explicit scope=workspaces both find the RCA via CLI
-  const cliAll = JSON.parse((await cli("coldRatioDoubleUnique", "--json")).stdout);
-  assert.equal(cliAll.results.length, 1);
-  assert.equal(cliAll.results[0].path, rcaRel);
-  assert.equal(cliAll.results[0].scope, "workspaces");
+  // Default scope=all & explicit scope=workspaces both find depth 2/3/4 SUMMARY.md via CLI
+  for (const [tokenStr, expectedRel] of [
+    ["depthTwoSummaryUnique", depth2Rel],
+    ["coldRatioDoubleUnique", depth3Rel],
+    ["depthFourSummaryUnique", depth4Rel],
+  ]) {
+    const cliAll = JSON.parse((await cli(tokenStr, "--json")).stdout);
+    assert.equal(cliAll.results.length, 1, tokenStr);
+    assert.equal(cliAll.results[0].path, expectedRel);
+    assert.equal(cliAll.results[0].scope, "workspaces");
 
-  const cliWs = JSON.parse((await cli("coldRatioDoubleUnique", "--scope", "workspaces", "--json")).stdout);
-  assert.equal(cliWs.results.length, 1);
-  assert.equal(cliWs.results[0].path, rcaRel);
+    const cliWs = JSON.parse((await cli(tokenStr, "--scope", "workspaces", "--json")).stdout);
+    assert.equal(cliWs.results.length, 1, tokenStr);
+    assert.equal(cliWs.results[0].path, expectedRel);
+  }
 
   for (const excluded of [
+    "excludedPlainDraftToken",
+    "excludedDepthFiveToken",
     "excludedEvidenceToken",
     "excludedTopEvidenceToken",
     "excludedTopLogsToken",
@@ -692,12 +725,21 @@ test("T12-7. Workspaces RCA search indexes task-top .md (<=200KB), excludes evid
     assert.deepEqual(app.memoryStore.search(excluded, { scope: "workspaces" }), [], `${excluded} must not be indexed in workspaces`);
   }
 
-  // 3) Ranking: topics (1.2) > journal (1.05/0.95) > workspaces (0.85) > archive (0.5)
+  // 3) >14d workspaces SUMMARY.md exits default search, but remains recallable via includeArchive or archive/workspaces scope
+  const stalePath = write("workspaces/ops-lead/old-task/SUMMARY.md", "staleWorkspaceSummaryUnique 超过14天的历史工作区摘要\n");
+  const oldTime = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(stalePath, oldTime, oldTime);
+  assert.deepEqual(app.memoryStore.search("staleWorkspaceSummaryUnique"), []);
+  assert.equal(app.memoryStore.search("staleWorkspaceSummaryUnique", { includeArchive: true }).length, 1);
+  assert.equal(app.memoryStore.search("staleWorkspaceSummaryUnique", { scope: "archive" }).length, 1);
+  assert.equal(app.memoryStore.search("staleWorkspaceSummaryUnique", { scope: "workspaces" }).length, 1);
+
+  // 4) Ranking: topics (1.2) > journal (1.05/0.95) > workspaces (0.85) > archive (0.5)
   const probe = "wsrankprobe " + "filler ".repeat(20);
   const today = new Date().toISOString().slice(0, 10);
   write("memory/topics/rca-topic.md", `topic ${probe}`);
   write(`memory/journal/${today}.md`, `journal ${probe}`);
-  write("workspaces/ops-lead/task-rank/rca.md", `workspace ${probe}`);
+  write("workspaces/ops-lead/task-rank/SUMMARY.md", `workspace ${probe}`);
   write("archive/old/rca-archive.md", `archive ${probe}`);
   const ranked = app.memoryStore.search("wsrankprobe", { includeArchive: true });
   assert.deepEqual(
@@ -705,7 +747,7 @@ test("T12-7. Workspaces RCA search indexes task-top .md (<=200KB), excludes evid
     ["topics", "journal", "workspaces", "archive"]
   );
 
-  // 4) Prompt discipline present in both cold system prompt and resumed anchor for managers/delegators
+  // 5) Prompt discipline present in cold system prompt; resumed anchor stays slim without repeating static policy blocks
   const ceo = { id: "ceo", name: "CEO", tier: 1, reportsTo: "owner" };
   const reports = [{ id: "ops-lead", name: "Ops Lead", tier: 2 }];
   const cold = buildRoleSystemPrompt({
@@ -721,10 +763,11 @@ test("T12-7. Workspaces RCA search indexes task-top .md (<=200KB), excludes evid
     paths: { codeDir: "/code", companyDir: dir },
     cwd: dir,
   });
-  for (const text of [cold, resumed]) {
-    assert.match(text, /co mem search 查历史根因/);
-    assert.match(text, /co schedule --when-file --notify/);
-    assert.match(text, /2 分钟内结束回合回复分工/);
-    assert.match(text, /先发 co report --progress 短回执再继续/);
-  }
+  assert.match(cold, /co mem search 查历史根因/);
+  assert.match(cold, /co schedule --when-file --notify/);
+  assert.match(cold, /2 分钟内结束回合回复分工/);
+  assert.match(cold, /先发 co report --progress 短回执再继续/);
+  assert.match(resumed, /invoke_subagent/);
+  assert.match(resumed, /实时组织视图/);
+  assert.ok(resumed.length < cold.length / 2);
 });

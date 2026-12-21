@@ -120,6 +120,7 @@ export class CompanyDatabase {
         input_tokens INTEGER DEFAULT 0,
         cache_read_tokens INTEGER,
         output_tokens INTEGER DEFAULT 0,
+        token_accounting TEXT NOT NULL DEFAULT 'delta',
         duration_ms INTEGER DEFAULT 0,
         started_at TEXT NOT NULL,
         ended_at TEXT
@@ -262,6 +263,10 @@ export class CompanyDatabase {
     const runColumns = new Set(this.db.prepare("PRAGMA table_info(runs)").all().map(col => col.name));
     for (const [col, type] of [["cache_read_tokens", "INTEGER"], ["provider", "TEXT"], ["session_id", "TEXT"]]) {
       if (!runColumns.has(col)) this.db.exec(`ALTER TABLE runs ADD COLUMN ${col} ${type}`);
+    }
+    if (!runColumns.has("token_accounting")) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN token_accounting TEXT NOT NULL DEFAULT 'delta'");
+      this.db.exec("UPDATE runs SET token_accounting = 'cumulative' WHERE runtime = 'codex'");
     }
     const schedCols = new Set(this.db.prepare("PRAGMA table_info(scheduler_jobs)").all().map(col => col.name));
     for (const [col, type] of [
@@ -479,6 +484,13 @@ export class CompanyDatabase {
     return this.db
       .prepare("SELECT * FROM tasks WHERE barrier_id = ? ORDER BY created_at ASC, id ASC")
       .all(barrierId);
+  }
+
+  listChildTasks(parentId) {
+    if (!parentId) return [];
+    return this.db
+      .prepare("SELECT * FROM tasks WHERE parent_id = ? ORDER BY created_at ASC, id ASC")
+      .all(parentId);
   }
 
   hasActiveOrRecentChildTask(parentTaskId, sinceIso) {
@@ -1499,13 +1511,103 @@ export class CompanyDatabase {
     return this.db.prepare("SELECT * FROM meeting_entries WHERE meeting_id=? ORDER BY id").all(id);
   }
 
+  getCodexSessionUsageBaseline(providerSessionId, platformSessionId = null) {
+    const cleanId = String(providerSessionId || "").trim();
+    if (cleanId) {
+      const raw = this.getSchedulerState(`codex_usage:${cleanId}`);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object") return parsed;
+        } catch {}
+      }
+      const cached = this.db
+        .prepare("SELECT uncached_input_tokens, cache_read_tokens, output_tokens FROM session_metrics_cache WHERE runtime = 'codex' AND session_id = ?")
+        .get(cleanId);
+      if (cached && (cached.uncached_input_tokens > 0 || cached.cache_read_tokens > 0 || cached.output_tokens > 0)) {
+        return {
+          inputTokens: Number(cached.uncached_input_tokens || 0) + Number(cached.cache_read_tokens || 0),
+          outputTokens: Number(cached.output_tokens || 0),
+          cacheReadTokens: Number(cached.cache_read_tokens || 0),
+        };
+      }
+    }
+    const cleanPlatform = String(platformSessionId || "").trim();
+    if (cleanPlatform) {
+      const legacy = this.db
+        .prepare(
+          `SELECT input_tokens, output_tokens, cache_read_tokens FROM runs
+           WHERE runtime = 'codex' AND session_id = ? AND token_accounting = 'cumulative'
+             AND (input_tokens > 0 OR output_tokens > 0)
+           ORDER BY started_at DESC, rowid DESC LIMIT 1`
+        )
+        .get(cleanPlatform);
+      if (legacy) {
+        return {
+          inputTokens: Number(legacy.input_tokens || 0),
+          outputTokens: Number(legacy.output_tokens || 0),
+          cacheReadTokens: legacy.cache_read_tokens == null ? null : Number(legacy.cache_read_tokens),
+        };
+      }
+    }
+    return null;
+  }
+
+  saveCodexSessionUsageBaseline(providerSessionId, usage) {
+    const cleanId = String(providerSessionId || "").trim();
+    if (!cleanId || !usage) return;
+    this.setSchedulerState(
+      `codex_usage:${cleanId}`,
+      JSON.stringify({
+        inputTokens: Math.max(0, Number(usage.inputTokens || 0)),
+        outputTokens: Math.max(0, Number(usage.outputTokens || 0)),
+        cacheReadTokens: usage.cacheReadTokens == null ? null : Math.max(0, Number(usage.cacheReadTokens)),
+      })
+    );
+  }
+
   getStats() {
     const skipped = this.db
       .prepare("SELECT COALESCE(SUM(sample_count), 0) as count, COALESCE(SUM(tokens_saved_estimate), 0) as saved FROM trigger_logs WHERE outcome = 'skipped_0token'")
       .get();
     const woken = this.db.prepare("SELECT COUNT(*) as count FROM trigger_logs WHERE outcome = 'triggered'").get();
     const runs = this.db
-      .prepare("SELECT COUNT(*) as count, COALESCE(SUM(input_tokens), 0) as inTok, COALESCE(SUM(output_tokens), 0) as outTok FROM runs")
+      .prepare(`
+        WITH cumulative_codex AS (
+          SELECT
+            input_tokens,
+            output_tokens,
+            LAG(input_tokens) OVER (
+              PARTITION BY COALESCE(NULLIF(session_id, ''), id)
+              ORDER BY started_at, rowid
+            ) AS prev_in,
+            LAG(output_tokens) OVER (
+              PARTITION BY COALESCE(NULLIF(session_id, ''), id)
+              ORDER BY started_at, rowid
+            ) AS prev_out
+          FROM runs
+          WHERE runtime = 'codex' AND token_accounting = 'cumulative'
+            AND (input_tokens > 0 OR output_tokens > 0)
+        ),
+        delta_runs AS (
+          SELECT
+            COALESCE(SUM(input_tokens), 0) AS inTok,
+            COALESCE(SUM(output_tokens), 0) AS outTok
+          FROM runs
+          WHERE NOT (runtime = 'codex' AND token_accounting = 'cumulative')
+        ),
+        dedup_codex AS (
+          SELECT
+            COALESCE(SUM(CASE WHEN prev_in IS NULL OR input_tokens < prev_in THEN input_tokens ELSE input_tokens - prev_in END), 0) AS inTok,
+            COALESCE(SUM(CASE WHEN prev_out IS NULL OR output_tokens < prev_out THEN output_tokens ELSE output_tokens - prev_out END), 0) AS outTok
+          FROM cumulative_codex
+        )
+        SELECT
+          (SELECT COUNT(*) FROM runs) AS count,
+          delta_runs.inTok + dedup_codex.inTok AS inTok,
+          delta_runs.outTok + dedup_codex.outTok AS outTok
+        FROM delta_runs, dedup_codex
+      `)
       .get();
     const unreadInbox = this.db.prepare("SELECT COUNT(*) as count FROM ceo_inbox WHERE status = 'unread'").get();
 

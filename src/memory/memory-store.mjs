@@ -7,6 +7,7 @@ import { assertSafeWorkspaceWrite, hasSensitiveCredentialSegment } from "../core
 
 const scopes = ["topics", "journal", "archive", "skills", "experiments", "projects", "workspaces"];
 const MAX_WORKSPACE_DOC_BYTES = 200 * 1024;
+const WORKSPACE_ACTIVE_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const allCjk = new RegExp(cjk, "gu");
 const tokenize = text => text.replace(allCjk, " $& ");
@@ -97,17 +98,24 @@ export class MemoryStore {
     return fs.readFileSync(full, "utf8");
   }
 
-  checkedWritePath(file, role) {
-    const checked = assertSafeWorkspaceWrite(file, { paths: { companyDir: this.companyDir }, companyConfig: this.companyConfig, role });
+  checkedWritePath(file, role, { bytes = null } = {}) {
+    const checked = assertSafeWorkspaceWrite(file, {
+      paths: { companyDir: this.companyDir },
+      companyConfig: this.companyConfig,
+      role,
+      ...(bytes !== null ? { bytes } : {}),
+    });
     if (!checked.ok) throw Object.assign(new Error(checked.error), { status: checked.status });
     return file;
   }
 
   writeFile(relPath, content, { role } = {}) {
-    const full = this.checkedWritePath(this.resolveSafePath(relPath), role);
+    const text = String(content ?? "");
+    const bytes = Buffer.byteLength(text, "utf8");
+    const full = this.checkedWritePath(this.resolveSafePath(relPath), role, { bytes });
     fs.mkdirSync(path.dirname(full), { recursive: true });
-    fs.writeFileSync(full, String(content ?? ""), "utf8");
-    return { relPath, bytes: Buffer.byteLength(String(content ?? ""), "utf8") };
+    fs.writeFileSync(full, text, "utf8");
+    return { relPath, bytes };
   }
 
   appendJournal({ roleId = "system", text }) {
@@ -141,7 +149,9 @@ export class MemoryStore {
       ["archive", path.join(this.companyDir, "archive"), "**/*.md"], ["skills", path.join(this.companyDir, "skills"), "*/SKILL.md"],
       ["experiments", path.join(this.companyDir, "projects"), "*/experiments.jsonl"],
       ["projects", path.join(this.companyDir, "projects"), "*/README.md"],
-      ["workspaces", path.join(this.companyDir, "workspaces"), "*/*/*.md"],
+      ["workspaces", path.join(this.companyDir, "workspaces"), "*/SUMMARY.md"],
+      ["workspaces", path.join(this.companyDir, "workspaces"), "*/*/SUMMARY.md"],
+      ["workspaces", path.join(this.companyDir, "workspaces"), "*/*/*/SUMMARY.md"],
     ];
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -197,8 +207,9 @@ export class MemoryStore {
     const db = this._syncSearchIndex();
     const terms = [...new Set(q.toLowerCase().split(/\s+/))];
     const match = terms.map(term => '"' + tokenize(term).replaceAll('"', '""') + '"').join(" ");
-    const scopeFilter = "(scope = $scope OR ($scope = 'all' AND (scope != 'archive' OR $archive)))";
-    const filters = { scope, archive: Number(includeArchive) };
+    const wsCutoff = Date.now() - WORKSPACE_ACTIVE_WINDOW_MS;
+    const scopeFilter = "(scope = $scope OR ($scope = 'archive' AND scope = 'workspaces' AND mtime_ms < $wsCutoff) OR ($scope = 'all' AND (scope != 'archive' OR $archive) AND (scope != 'workspaces' OR $archive OR mtime_ms >= $wsCutoff)))";
+    const filters = { scope, archive: Number(includeArchive), wsCutoff };
     const weight = `CASE scope WHEN 'skills' THEN 1.5 WHEN 'journal' THEN
       CASE WHEN coalesce(date(substr(path, -13, 10)), date(mtime_ms / 1000, 'unixepoch')) BETWEEN date('now', '-6 days') AND date('now')
         THEN 1.05 ELSE 0.95 END WHEN 'experiments' THEN 0.9 WHEN 'workspaces' THEN 0.85 WHEN 'archive' THEN 0.5 ELSE 1.2 END`;

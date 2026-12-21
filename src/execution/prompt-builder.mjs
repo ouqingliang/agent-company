@@ -51,6 +51,7 @@ const ASK_RULE = "co ask --async 也会建任务。无需回复的同步写回�
 const T2_DELEGATION = "你像 CEO 一样统筹本部门，对上级负责。按职责选合适的在岗直属 T3，明确权限，默认由专员动手、自测并交付。暂停岗位不可派，无合适人选时在授权内自办。仅在遇到实质阻塞或偏差时沿原单合并纠偏。抽查交付原件，复用已核实的结果，不重复施工。";
 const CEO_DELEGATION = "决策者直接交办时，凡读长码、改代码逻辑或跑验证一律派单并在 2 分钟内结束回合回复分工，不把决策者晾在单回合闷头干活；仅已核清的几行确定性小改或轻量收尾可直接就地闭环，确需亲自核查超 1~2 分钟先发 co report --progress 短回执再继续。";
 const STEER_RULE = '纠偏用 co steer <岗位> "<指令>"，默认立即打断并保会话续跑，仅在需要等本轮跑完时加 --queue。先核原单和会话，换会话不会迁移排队任务，勿重复指派。';
+const RESUME_DELEGATION_SHORT = "禁用内置 invoke_subagent / define_subagent / swarm；派单用 co delegate / co batch，纠偏用 co steer，按首轮规范执行。";
 
 const textOrEmpty = (v) => (typeof v === "string" ? v.trim() : "");
 
@@ -151,27 +152,32 @@ export function buildResumeRoleAnchor({
   role, directReports = [], cwd = "", contextDelta = null, paths, companyConfig = null, otherSessions = [],
   ownerFacing = false, policy = loadCompanyPromptPolicy({ companyConfig, paths }),
 }) {
-  const { manager, brief, delegation } = management(role, directReports);
+  const { manager, delegation } = management(role, directReports);
+  const t2NoT3 = role.id !== "ceo" && Number(role.tier) === 2 &&
+    !directReports.some(r => Number(r.tier) === 3 && r.enabled !== false);
   const docs = roleDocs(role);
   const refs = role.domainRefs?.map(({ label, path: p }) => `${label}(${p})`).join(" | ");
   const siblingSection = formatSiblingSessionsSection(otherSessions, Math.max(role?.maxConcurrency || 1, 4));
   return [
     `[当前身份: ${role.id} (${role.name}, T${role.tier}) | 当前目录: ${cwd}]`,
-    audienceRule(ownerFacing, policy.ownerTitle), brief, rootRule(paths),
-    manager && policy.writingRule, manager && policy.autonomyRule, manager && decisionRule,
-    policy.filePolicy && `## 公司补充规范\n${policy.filePolicy}`,
-    policy.extraAll,
-    manager && policy.extraManager,
-    role.id === "ceo" && policy.extraCeo,
+    audienceRule(ownerFacing, policy.ownerTitle),
+    orgView(directReports),
+    t2NoT3 && "当前没有在岗直属 T3，暂停岗位不可派。请在授权范围内自行完成。",
+    rootRule(paths),
     paths && role.id !== "ceo" && ASK_RULE,
-    !brief && orgView(directReports),
-    delegation,
-    delegation && STEER_RULE,
+    delegation && RESUME_DELEGATION_SHORT,
     refs && `[部门核心参考: ${refs}]`,
     siblingSection,
     contextDelta && [
       `[上下文变更提示] 岗位规则或知识指纹由 ${contextDelta.prevHash} 变为 ${contextDelta.nextHash}（仅变化当轮提示一次）。`,
       docs.trim() && `当前岗位说明 (AGENTS.md)：\n${docs}`,
+      manager && policy.writingRule,
+      manager && policy.autonomyRule,
+      manager && decisionRule,
+      policy.filePolicy && `## 公司补充规范\n${policy.filePolicy}`,
+      policy.extraAll,
+      manager && policy.extraManager,
+      role.id === "ceo" && policy.extraCeo,
       `以上述当前规则为准。按需查阅 ${contextDelta.indexPath || "memory/INDEX.md"} 或用 \`co mem search "<关键词>"\` 检索。`,
     ].filter(Boolean).join("\n"),
   ].filter(Boolean).join("\n");

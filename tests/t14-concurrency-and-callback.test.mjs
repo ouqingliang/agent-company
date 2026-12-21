@@ -175,9 +175,11 @@ test("T14-4. Role editing preserves the slot limit and fresh/resumed leads see t
   app.registry.saveRole({ ...edited, maxConcurrency: 1 });
   assert.ok(!("maxConcurrency" in readRole("dev")));
   const opts = { role: lead, directReports: [role], paths: app.paths, companyConfig: app.configStore.loadConfig() };
-  for (const text of [buildRoleSystemPrompt(opts), buildResumeRoleAnchor(opts)]) {
-    assert.match(text, /立即释放回合.*5 分钟.*co schedule/);
-  }
+  assert.match(buildRoleSystemPrompt(opts), /立即释放回合.*5 分钟.*co schedule/);
+  const resumed = buildResumeRoleAnchor(opts);
+  assert.match(resumed, /invoke_subagent/);
+  assert.match(resumed, /co delegate/);
+  assert.doesNotMatch(resumed, /立即释放回合.*5 分钟/);
 });
 
 test("T14-5. A pending steer resumes the primary conversation while an independent session/stateless job uses a free slot", async t => {

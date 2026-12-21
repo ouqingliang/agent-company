@@ -699,6 +699,66 @@ export function startAsyncDelegation(
   });
 }
 
+const TERMINAL_BARRIER_STATUSES = new Set([
+  BARRIER_STATUS.TRIGGERED,
+  BARRIER_STATUS.COMPLETED,
+  BARRIER_STATUS.FAILED,
+]);
+
+function findStaleCallbackReason(orch, { task, callerRoleId, sourceCallerRole, toRole }) {
+  const latestTask = task?.id ? orch.db.getTask(task.id) : null;
+  const sameCaller = !sourceCallerRole || sourceCallerRole === callerRoleId;
+
+  if (latestTask?.id) {
+    const existingReview = orch.db
+      .listChildTasks(latestTask.id)
+      .find((t) => t.assigned_to === callerRoleId && t.status === TASK_STATUS.DONE && String(t.title || "").startsWith("[异步回推审阅]"));
+    if (existingReview) {
+      return `任务 ${latestTask.id} 已有已完成的异步回推审阅 (${existingReview.id})`;
+    }
+  }
+
+  let cursorId = latestTask?.parent_id || task?.parent_id || null;
+  const visited = new Set();
+  let level = 0;
+  while (cursorId && !visited.has(cursorId) && visited.size < 32) {
+    visited.add(cursorId);
+    const ancestor = orch.db.getTask(cursorId);
+    if (!ancestor) break;
+
+    if (ancestor.status === TASK_STATUS.FAILED) {
+      const cancelled = /已中止|已取消|ABORTED/i.test(String(ancestor.result_summary || ""));
+      return `父任务 ${ancestor.id} 已进入终态 (${cancelled ? "已中止取消" : "failed"})`;
+    }
+    if (ancestor.barrier_id) {
+      const barrier = orch.db.getBarrier(ancestor.barrier_id);
+      if (barrier && TERMINAL_BARRIER_STATUSES.has(barrier.status)) {
+        return `父任务所属批次 ${ancestor.barrier_id} 已进入终态 (${barrier.status})`;
+      }
+    }
+    if (ancestor.status === TASK_STATUS.DONE) {
+      const explicitClose = /已中止|已取消|已核销|已覆盖/.test(String(ancestor.result_summary || ""));
+      if (explicitClose) {
+        return `父任务 ${ancestor.id} 已标记终结 (${String(ancestor.result_summary || "").slice(0, 40)})`;
+      }
+      if (level === 0) {
+        const isNotifyFromSubordinate = !sameCaller && ancestor.assigned_to === toRole;
+        if (!isNotifyFromSubordinate) {
+          const completedBeforeChild = Boolean(
+            latestTask?.created_at && ancestor.updated_at && ancestor.updated_at < latestTask.created_at
+          );
+          if (ancestor.assigned_to !== callerRoleId || completedBeforeChild) {
+            return `父任务 ${ancestor.id} 已进入终态 (done)`;
+          }
+        }
+      }
+    }
+    cursorId = ancestor.parent_id || null;
+    level += 1;
+  }
+  return null;
+}
+
 export async function wakeDelegationCaller(
   orch,
   { callerRoleId, sourceCallerRole = null, notifySessionId = null, toRole, task, cwd, depth, status, summary, inboxItemId, sourceError }
@@ -707,6 +767,42 @@ export async function wakeDelegationCaller(
   try {
     // Keep 's skip receipt when the original task itself could not start.
     if (sourceError?.code === "INVALID_CWD") throw sourceError;
+    const staleReason = findStaleCallbackReason(orch, { task, callerRoleId, sourceCallerRole, toRole });
+    if (staleReason) {
+      const note = `拦截过时异步回推（未唤醒 ${callerRoleId}）：${staleReason}`;
+      const [run] = task?.id ? orch.db.listRunsByTask(task.id) : [];
+      if (run) {
+        orch.db.addRunEvent(run.id, toRole, "callback_skipped", note, {
+          callerRoleId,
+          taskId: task?.id || null,
+          parentId: task?.parent_id || null,
+          reason: staleReason,
+        });
+      } else if (task?.id) {
+        const latest = orch.db.getTask(task.id);
+        if (latest) {
+          const updated = orch.db.updateTask(task.id, {
+            resultSummary: [latest.result_summary, note].filter(Boolean).join("\n").slice(0, 1200),
+          });
+          if (updated) orch.broadcast("task_updated", updated);
+        }
+      }
+      recordActivity(orch, {
+        action: "callback_skipped",
+        sender: toRole,
+        recipient: callerRoleId,
+        fromSession: task?.target_session_id,
+        parentId: task?.id || null,
+        taskId: task?.id || null,
+        content: note,
+      });
+      if (inboxItemId) {
+        orch.db.markCeoInboxProcessed([inboxItemId]);
+        orch.broadcast("ceo_inbox_updated", { processedCount: 1 });
+      }
+      orch.broadcast("stats_updated", orch.getCombinedStats());
+      return { skippedStale: true, reason: staleReason };
+    }
     const triggerType = "async_delegate_callback";
     const workingDir = cwd == null ? { cwd, promptPrefix: "" }
       : orch._resolveRunWorkingDir(orch.registry.get(callerRoleId), cwd, triggerType);

@@ -5,7 +5,7 @@ import { createAbortError } from "../execution/adapters/process-utils.mjs";
 const fallback = Object.freeze({ runtime: "codex", provider: "openai-codex", model: ASTRA, thinking: "xhigh" });
 
 export function canSwitchQuotaModel(role) {
-  return role.id === "ceo" && role.runtime === "antigravity-cli" && /^gemini-4-neon-(low|medium|high|xhigh)$/.test(role.model);
+  return role.id === "ceo" && role.runtime === "antigravity-cli" && /^gemini-(?:4-neon|helium)-(low|medium|high|xhigh)$/.test(role.model);
 }
 
 export function holdQuotaRecovery(orch, runId, { roleId, taskId, triggerType, ownerDirect }, error, reason = "无备用路线") {

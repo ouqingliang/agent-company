@@ -5,8 +5,36 @@ import { EMPLOYEE_STATUS, TASK_STATUS } from "../domain/types.mjs";
 import { defaultRoleSessionId } from "../storage/database.mjs";
 import { buildCompanyEnv, resolveCompanyWorkDir } from "../config/company-config.mjs";
 import { hasSensitiveCredentialSegment } from "../core/file-guard.mjs";
-import { dailyWindow } from "../execution/circuit-breaker.mjs";
+import { dailyWindow, DEFAULT_MAX_IDLE_SELF_POLLS } from "../execution/circuit-breaker.mjs";
 import { bindPrecheckDb, ensureCompanyChecksFresh, hasPendingLessonDelta, runPrecheck } from "./prechecks.mjs";
+
+const NO_PROGRESS_SUMMARY_RE = /(?:仍在运行|仍有在途|未空闲|等待空闲|暂无新进展|暂无进展|无新变化|无变化|继续等待|继续轮询|稍后重试|尚未完成|仍在进行|still running|no new changes|waiting for idle|no progress)/i;
+const SUBSTANTIVE_TOOL_RE = /(?:修改文件:|write_file|edit_file|co\s+report|co\s+decide)/i;
+
+export function buildSelfPollKey(job) {
+  const role = String(job?.from_role || job?.to_role || "").trim();
+  const sess = String(job?.target_session_id || job?.caller_session_id || "default").trim();
+  const normTitle = String(job?.title || "")
+    .replace(/^\[定时派单\]\s*/g, "")
+    .replace(/\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?\b/g, "")
+    .replace(/(?:第\s*\d+\s*[次轮]|#\d+|\b\d+\b)/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase()
+    .slice(0, 64);
+  return `${role}:${sess}:${normTitle || job?.id || "poll"}`;
+}
+
+function normalizeSelfPollSummary(text) {
+  return String(text || "")
+    .replace(/\[sess=[^\]]+\]/g, "[sess]")
+    .replace(/\b(?:task|run|sess|sched)-[a-z0-9-]+\b/gi, "<id>")
+    .replace(/\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?\b/g, "<ts>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase()
+    .slice(0, 400);
+}
 
 export function formatLocalDate(date = new Date()) {
   const d = date instanceof Date ? date : new Date(date);
@@ -166,6 +194,114 @@ export class AutonomyScheduler {
     this.lastBriefingAttemptAt = 0;
     this.briefingInFlight = false;
     this.firingJobIds = new Set();
+    this.pendingSelfPollTasks = new Map();
+    this.lastSelfPollTaskByKey = new Map();
+    this._onSseEvent = (packet) => {
+      if (packet?.type === "task_completed" && packet.data?.taskId) {
+        this._handleSelfPollTaskSettled(packet.data.taskId);
+      }
+    };
+    this.orchestrator?.on?.("sse", this._onSseEvent);
+  }
+
+  _maxIdleSelfPolls() {
+    const cfg = this.orchestrator?.configStore?.loadConfig?.() || this.companyConfig || {};
+    const n = Number(cfg.maxIdleSelfPolls);
+    return Number.isInteger(n) && n >= 1 ? n : DEFAULT_MAX_IDLE_SELF_POLLS;
+  }
+
+  _evaluateSelfPollTask(taskId, prevFingerprint = "") {
+    if (!taskId) return { ready: false };
+    const task = this.db.getTask(taskId);
+    if (!task || task.status === TASK_STATUS.QUEUED || task.status === TASK_STATUS.RUNNING) {
+      return { ready: false };
+    }
+    const fingerprint = normalizeSelfPollSummary(task.result_summary);
+    if (task.status === TASK_STATUS.FAILED) {
+      return { ready: true, hadOutput: false, fingerprint };
+    }
+    const childTasks = this.db.listChildTasks(taskId);
+    const spawnedSubWork = childTasks.some(
+      (c) => c.assigned_to !== task.assigned_to || !String(c.title || "").startsWith("[定时派单]")
+    );
+    if (spawnedSubWork) return { ready: true, hadOutput: true, fingerprint };
+
+    const runs = this.db.listRunsByTask(taskId);
+    for (const r of runs) {
+      const events = this.db.listRunTraceEvents(r.id, 60);
+      if (events.some((ev) => ev.event_type === "action" || SUBSTANTIVE_TOOL_RE.test(String(ev.summary || "")))) {
+        return { ready: true, hadOutput: true, fingerprint };
+      }
+    }
+    if (!fingerprint) return { ready: true, hadOutput: false, fingerprint };
+    if (NO_PROGRESS_SUMMARY_RE.test(task.result_summary || "")) {
+      return { ready: true, hadOutput: false, fingerprint };
+    }
+    if (prevFingerprint && fingerprint === prevFingerprint) {
+      return { ready: true, hadOutput: false, fingerprint };
+    }
+    return { ready: true, hadOutput: true, fingerprint };
+  }
+
+  _tripSelfPollStopLoss(job, pollKey, streak, maxIdlePolls) {
+    const reason = `同目标自轮询连续 ${streak}/${maxIdlePolls} 次无实质新产出，已自动停止/取消该自轮询任务（请改用事件驱动 --when-file 或等空闲升级队列 co self-upgrade --wait）`;
+    const cancelledIds = [];
+    const cancelOne = (targetJob) => {
+      if (!targetJob || targetJob.status === "cancelled") return null;
+      const updated = this.db.updateScheduledJob(targetJob.id, {
+        status: "cancelled",
+        lastError: reason,
+      });
+      if (updated) {
+        cancelledIds.push(updated.id);
+        this.orchestrator.broadcast("schedule_updated", updated);
+      }
+      return updated;
+    };
+    const updatedJob = cancelOne(job) || this.db.getScheduledJob(job.id);
+    for (const pending of this.db.listScheduledJobs({ status: "pending", limit: 200 })) {
+      if (pending.id === job.id) continue;
+      if (pending.from_role === pending.to_role && !String(pending.watch_file || "").trim() && buildSelfPollKey(pending) === pollKey) {
+        cancelOne(pending);
+      }
+    }
+    this.db.addTriggerLog(job.to_role, `schedule:${job.id}`, "stopped_self_poll", reason, 4000);
+    const role = this.registry.get(job.to_role);
+    const supervisor = role?.reportsTo && role.reportsTo !== "owner" && role.reportsTo !== job.to_role ? role.reportsTo : null;
+    const noticeMsg = `⏹ [自轮询止损] 岗位 ${job.to_role} 的定时自查「${job.title}」(${job.id}) ${reason}`;
+    this.orchestrator.broadcast("role_notice", noticeMsg, job.to_role);
+    if (supervisor) this.orchestrator.broadcast("role_notice", noticeMsg, supervisor);
+    const inboxItem = this.db.addCeoInboxItem({
+      fromRole: job.to_role,
+      priority: "routine",
+      title: `⏹ 自轮询自动止损: ${job.title}`,
+      summary: `${noticeMsg}\n- 已停止任务：${cancelledIds.join(", ") || job.id}`,
+    });
+    this.orchestrator.broadcast("ceo_inbox_updated", inboxItem);
+    this.orchestrator.broadcast("stats_updated", this.orchestrator.getCombinedStats());
+    return { jobId: job.id, outcome: "stopped_self_poll", reason, streak, cancelledIds, job: updatedJob };
+  }
+
+  _handleSelfPollTaskSettled(taskId) {
+    const meta = this.pendingSelfPollTasks.get(taskId);
+    if (!meta) return null;
+    this.pendingSelfPollTasks.delete(taskId);
+    const { jobId, pollKey } = meta;
+    const prev = this.circuitBreaker.getSelfPollState(pollKey);
+    const evalRes = this._evaluateSelfPollTask(taskId, prev.lastFingerprint);
+    if (!evalRes.ready) return null;
+    const maxIdlePolls = this._maxIdleSelfPolls();
+    const recorded = this.circuitBreaker.recordSelfPollOutcome(pollKey, {
+      hadOutput: evalRes.hadOutput,
+      fingerprint: evalRes.fingerprint,
+      taskId,
+      maxIdlePolls,
+    });
+    if (!recorded.duplicate && recorded.tripped) {
+      const job = this.db.getScheduledJob(jobId);
+      if (job) return this._tripSelfPollStopLoss(job, pollKey, recorded.streak, maxIdlePolls);
+    }
+    return recorded;
   }
 
   setEnabled(flag) {
@@ -186,6 +322,9 @@ export class AutonomyScheduler {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this._onSseEvent) {
+      this.orchestrator?.off?.("sse", this._onSseEvent);
     }
   }
 
@@ -317,6 +456,32 @@ export class AutonomyScheduler {
 
       this.firingJobIds.add(job.id);
 
+      const isSelfPoll = job.from_role === job.to_role && !watchFile;
+      const pollKey = isSelfPoll ? buildSelfPollKey(job) : null;
+      if (isSelfPoll && pollKey) {
+        const maxIdlePolls = this._maxIdleSelfPolls();
+        let pollState = this.circuitBreaker.getSelfPollState(pollKey);
+        const prevTaskId = job.last_task_id || this.lastSelfPollTaskByKey.get(pollKey) || null;
+        if (prevTaskId && prevTaskId !== pollState.lastTaskId) {
+          const evalRes = this._evaluateSelfPollTask(prevTaskId, pollState.lastFingerprint);
+          if (evalRes.ready) {
+            pollState = this.circuitBreaker.recordSelfPollOutcome(pollKey, {
+              hadOutput: evalRes.hadOutput,
+              fingerprint: evalRes.fingerprint,
+              taskId: prevTaskId,
+              maxIdlePolls,
+            });
+            this.pendingSelfPollTasks.delete(prevTaskId);
+          }
+        }
+        if (pollState.tripped || pollState.streak >= maxIdlePolls) {
+          const stopped = this._tripSelfPollStopLoss(job, pollKey, pollState.streak, maxIdlePolls);
+          results.push(stopped);
+          this.firingJobIds.delete(job.id);
+          continue;
+        }
+      }
+
       const isOnce = job.schedule_type === "once";
       const nextStatus = isOnce ? "fired" : "pending";
       const computeNextRun = () => {
@@ -384,6 +549,14 @@ export class AutonomyScheduler {
           status: nextStatus,
           runAt: nextRunAt,
         });
+        if (isSelfPoll && pollKey && delRes.taskId) {
+          this.lastSelfPollTaskByKey.set(pollKey, delRes.taskId);
+          this.pendingSelfPollTasks.set(delRes.taskId, { jobId: job.id, pollKey });
+          const settledNow = this.db.getTask(delRes.taskId);
+          if (settledNow && settledNow.status !== TASK_STATUS.QUEUED && settledNow.status !== TASK_STATUS.RUNNING) {
+            this._handleSelfPollTaskSettled(delRes.taskId);
+          }
+        }
         const triggerReason =
           watchTrigger === "file_ready"
             ? `产物就绪提前触发：${job.from_role} -> ${job.to_role} (${delRes.taskId})`

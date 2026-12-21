@@ -4,6 +4,7 @@ import { inspectKnownMounts, resolveCompanyWorkDir } from "../config/company-con
 import { isPlatformAdminRole } from "../domain/types.mjs";
 
 export const MAX_READABLE_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_WORKSPACE_WRITE_BYTES = 10 * 1024 * 1024;
 const IMAGE_MIME_TYPES = Object.freeze({
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -37,7 +38,10 @@ export function sharedAgentsPath(paths) {
   return paths?.companyDir ? path.join(path.dirname(resolveWriteTarget(path.resolve(paths.companyDir))), "AGENTS.md") : null;
 }
 
-export function assertSafeWorkspaceWrite(rawPath, { role, paths, companyConfig, cwd = process.cwd() } = {}) {
+export function assertSafeWorkspaceWrite(
+  rawPath,
+  { role, paths, companyConfig, cwd = process.cwd(), bytes = null, contentBytes = null, maxBytes = MAX_WORKSPACE_WRITE_BYTES } = {}
+) {
   if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) {
     return { ok: false, status: 400, error: "非法或空的写入路径" };
   }
@@ -51,6 +55,45 @@ export function assertSafeWorkspaceWrite(rawPath, { role, paths, companyConfig, 
       roots.some(root => path.relative(root, path.dirname(file)) === ""));
     if (protectedFile && !isPlatformAdminRole(role, companyConfig)) {
       return { ok: false, status: 403, error: "越权拦截：禁止业务岗位向共享根目录写入 AGENTS.md" };
+    }
+    if (paths?.companyDir) {
+      const workspacesRoot = resolveWriteTarget(path.join(path.resolve(paths.companyDir), "workspaces"));
+      const workspaceRels = [entry, realTarget]
+        .filter(file => insideRoot(path, workspacesRoot, file))
+        .map(file => path.relative(workspacesRoot, file))
+        .filter(Boolean);
+      if (workspaceRels.length > 0) {
+        const hitsDotGit = workspaceRels.some(rel =>
+          rel.split(/[\\/]+/).some(seg => seg.trim().toLowerCase() === ".git")
+        );
+        if (hitsDotGit) {
+          return {
+            ok: false,
+            status: 403,
+            error: "安全拦截：禁止向 workspaces/ 内写入 .git 目录或嵌套 Git 仓库（请将代码仓或工作树置于外部目录）",
+          };
+        }
+        const limit = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Number(maxBytes) : MAX_WORKSPACE_WRITE_BYTES;
+        const declared = bytes ?? contentBytes;
+        const declaredNum = declared === null || declared === undefined ? NaN : Number(declared);
+        if (Number.isFinite(declaredNum) && declaredNum > limit) {
+          const mb = (declaredNum / (1024 * 1024)).toFixed(1);
+          return {
+            ok: false,
+            status: 413,
+            error: `写入拦截：workspaces/ 禁止写入超过 ${Math.round(limit / (1024 * 1024))} MB 的大文件（当前 ${mb} MB，请存放至外部目录）`,
+          };
+        }
+        const existingStat = fs.statSync(realTarget, { throwIfNoEntry: false });
+        if (existingStat?.isFile() && existingStat.size > limit) {
+          const mb = (existingStat.size / (1024 * 1024)).toFixed(1);
+          return {
+            ok: false,
+            status: 413,
+            error: `写入拦截：workspaces/ 目标文件已超过 ${Math.round(limit / (1024 * 1024))} MB 上限（当前 ${mb} MB，请移至外部目录）`,
+          };
+        }
+      }
     }
     return { ok: true, realTarget };
   } catch (err) {

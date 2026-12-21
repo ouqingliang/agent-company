@@ -219,6 +219,31 @@ export function checkCodexCli(
 export const CODEX_STALE_SESSION_RE =
   /(?:no rollout found for thread id|thread(?:\s+id)?\s+not found|session\s+not\s+found|invalid\s+thread\s+id)/i;
 
+export function computeCodexUsageDelta(current = {}, previous = null) {
+  const curIn = Math.max(0, Number(current.inputTokens || 0));
+  const curOut = Math.max(0, Number(current.outputTokens || 0));
+  const hasCache = current.cacheReadTokens !== null && current.cacheReadTokens !== undefined && Number.isFinite(Number(current.cacheReadTokens));
+  const curCache = hasCache ? Math.max(0, Number(current.cacheReadTokens)) : null;
+  if (!previous) {
+    return { inputTokens: curIn, outputTokens: curOut, cacheReadTokens: curCache };
+  }
+  const prevIn = Math.max(0, Number(previous.inputTokens || 0));
+  const prevOut = Math.max(0, Number(previous.outputTokens || 0));
+  const prevHasCache = previous.cacheReadTokens !== null && previous.cacheReadTokens !== undefined && Number.isFinite(Number(previous.cacheReadTokens));
+  const prevCache = prevHasCache ? Math.max(0, Number(previous.cacheReadTokens)) : null;
+  // Session reset or compaction rollback: cumulative counter dropped -> treat current as fresh turn.
+  if (curIn < prevIn || curOut < prevOut) {
+    return { inputTokens: curIn, outputTokens: curOut, cacheReadTokens: curCache };
+  }
+  const deltaIn = curIn - prevIn;
+  const deltaOut = curOut - prevOut;
+  let deltaCache = null;
+  if (curCache !== null) {
+    deltaCache = prevCache === null ? curCache : (curCache >= prevCache ? curCache - prevCache : curCache);
+  }
+  return { inputTokens: deltaIn, outputTokens: deltaOut, cacheReadTokens: deltaCache };
+}
+
 export async function runCodexWorker(
   {
     role,
@@ -312,6 +337,15 @@ export async function runCodexWorker(
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
+      if ((inputTokens > 0 || outputTokens > 0 || cacheReadTokens !== null) && !err.partialUsage) {
+        err.partialUsage = {
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          usageCumulative: true,
+          sessionId: resolvedSessionId || null,
+        };
+      }
       killProcessTree(child);
       closed.then(() => reject(err));
     };
@@ -394,10 +428,15 @@ export async function runCodexWorker(
         }
         turnCompleted = true;
         const u = ev.usage || {};
-        inputTokens += Number(u.input_tokens || 0);
-        outputTokens += Number(u.output_tokens || 0);
-        if (Number.isFinite(u.cached_input_tokens)) cacheReadTokens = (cacheReadTokens ?? 0) + u.cached_input_tokens;
-        onEvent({ type: "usage", summary: `本轮完成 (in=${inputTokens}, out=${outputTokens})` });
+        // Codex CLI reports cumulative session usage on turn.completed; take the latest cumulative sample.
+        inputTokens = Number(u.input_tokens || 0);
+        outputTokens = Number(u.output_tokens || 0);
+        if (Number.isFinite(u.cached_input_tokens)) cacheReadTokens = u.cached_input_tokens;
+        onEvent({
+          type: "usage",
+          summary: `本轮完成 (in=${inputTokens}, out=${outputTokens})`,
+          payload: { inputTokens, outputTokens, cacheReadTokens, usageCumulative: true, sessionId: resolvedSessionId || null },
+        });
       } else if (!turnFailed && (ev.type === "error" || ev.type === "turn.failed")) {
         errorCode = ev.error?.code || ev.code || "";
         errorStatus = ev.error?.status || ev.status;
@@ -439,6 +478,7 @@ export async function runCodexWorker(
           inputTokens,
           outputTokens,
           cacheReadTokens,
+          usageCumulative: true,
         }));
       }
     });
