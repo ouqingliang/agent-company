@@ -22,6 +22,7 @@ import {
 } from "./views/ceo-office.js";
 import { renderRoleEditor } from "./views/role-editor.js";
 import { openOrgGraph, updateOrgGraph } from "./views/org-graph-view.js";
+import { openUsagePanel } from "./views/usage-view.js";
 import { openSystemHub, updateSystemAlerts, updateSystemSchedule } from "./views/system-hub.js";
 import { closeModal, openImageLightbox, openMarkdownReaderModal, openNewCeoTopicModal, openNewRoleModal } from "./views/modals.js";
 import {
@@ -222,6 +223,7 @@ function refreshTopbar() {
     onRoster: () => setMobilePane(document.body.classList.contains("mobile-pane-sidebar") ? "main" : "sidebar"),
     onSettings: () => switchTab(store.activeTab === "config" ? "chat" : "config"),
     onOrg: showOrgGraph,
+    onUsage: event => openUsagePanel({ opener: event?.currentTarget }),
     onSystem: event => showSystem("services", event.currentTarget),
     onPaused: event => showSystem("run", event.currentTarget),
     onPending: () => jumpToChat(),

@@ -11,7 +11,7 @@ export function updateMobileRole(emp) {
     <span aria-hidden="true">${esc(emp?.avatar || "🤖")}</span><span class="role-name">${esc(name)}</span>`;
 }
 
-export function renderTopbar({ onSidebar, onRoster, onSettings, onOrg, onSystem, onPaused, onPending }) {
+export function renderTopbar({ onSidebar, onRoster, onSettings, onOrg, onUsage, onSystem, onPaused, onPending }) {
   const el = document.getElementById("topbar");
   if (!store.company) return;
   const focused = el.contains(document.activeElement) ? document.activeElement.id : "";
@@ -36,6 +36,7 @@ export function renderTopbar({ onSidebar, onRoster, onSettings, onOrg, onSystem,
       ${paused ? '<button id="btnAutoPaused" class="sm danger">⏸ 自动已暂停</button>' : ""}
       ${pending > 0 ? `<button id="btnPendingDec" class="sm pending-pill">❓ 待确认 <strong>${pending}</strong></button>` : ""}
       <button id="btnOrgGraph" class="sm">✦ 组织架构</button>
+      <button id="btnUsage" class="sm">◔ 使用量</button>
       <button id="btnSystemHub" class="sm${paused ? " alert-paused" : pending > 0 ? " alert-pending" : ""}"
         aria-label="${esc(alerts ? `系统 · ${alerts}` : "系统")}"><span aria-hidden="true">⚙️</span><span class="system-label">系统</span></button>
     </div>`;
@@ -45,6 +46,7 @@ export function renderTopbar({ onSidebar, onRoster, onSettings, onOrg, onSystem,
     btnMobileRoster: onRoster,
     btnMobileRole: onSettings,
     btnOrgGraph: onOrg,
+    btnUsage: onUsage,
     btnSystemHub: onSystem,
     btnAutoPaused: onPaused,
     btnPendingDec: onPending,

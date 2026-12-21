@@ -1208,11 +1208,11 @@ test("T10-18. Core, CLI and browser imports stay in bounds; both static module U
   const browser = new Set(files("ui/js", ".js"));
   for (const file of [...files("src/core", ".mjs"), cliFile, ...browser]) {
     const source = fs.readFileSync(file, "utf8");
-    for (const [, spec] of source.matchAll(/\b(?:from\s*|import\s*(?:\(\s*)?)["']([^"']+)["']/g)) {
+    for (const [, spec] of source.matchAll(/(?:^|[;\n})\s*])\s*from\s*["']([^"']+)["']|\bimport\s*(?:\(\s*)?["']([^"']+)["']/g).map(m => [m[0], m[1] ?? m[2]])) {
       if (!spec.startsWith(".")) { assert.ok(!browser.has(file), `${file} imports ${spec}`); continue; }
       const target = path.relative(root, path.resolve(path.dirname(file), spec)).split(path.sep).join("/");
       if (browser.has(file)) {
-        assert.ok((target.startsWith("ui/") || ["src/shared/markdown-links.mjs", "src/shared/model-id.mjs"].includes(target)) && fs.existsSync(path.join(root, target)), `${file} imports ${target}`);
+        assert.ok((target.startsWith("ui/") || ["src/shared/markdown-links.mjs", "src/shared/model-id.mjs", "src/shared/usage-model.mjs"].includes(target)) && fs.existsSync(path.join(root, target)), `${file} imports ${target}`);
       } else assert.ok(!target.startsWith("ui/") && (file === cliFile || !target.startsWith("src/api/")), `${file} imports ${target}`);
     }
   }

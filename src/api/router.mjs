@@ -24,7 +24,11 @@ import { handleMeetingRoutes } from "./routes-meetings.mjs";
 import { handleCollabRoutes } from "./routes-collab.mjs";
 import { handleOpsRoutes } from "./routes-ops.mjs";
 
-const publicSharedModules = new Set(["/src/shared/markdown-links.mjs", "/src/shared/model-id.mjs"]);
+const publicSharedModules = new Set([
+  "/src/shared/markdown-links.mjs",
+  "/src/shared/model-id.mjs",
+  "/src/shared/usage-model.mjs",
+]);
 
 export function createRequestHandler({
   paths,

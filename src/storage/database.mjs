@@ -1603,6 +1603,18 @@ export class CompanyDatabase {
     );
   }
 
+  listRunsForUsage() {
+    return this.db
+      .prepare(`
+        SELECT rowid, id, role_id, session_id, runtime, model, status,
+               input_tokens, cache_read_tokens, output_tokens, token_accounting,
+               duration_ms, started_at
+        FROM runs
+        ORDER BY started_at, rowid
+      `)
+      .all();
+  }
+
   getStats() {
     const skipped = this.db
       .prepare("SELECT COALESCE(SUM(sample_count), 0) as count, COALESCE(SUM(tokens_saved_estimate), 0) as saved FROM trigger_logs WHERE outcome = 'skipped_0token'")
