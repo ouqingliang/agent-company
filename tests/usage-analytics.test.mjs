@@ -3,13 +3,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { createCompanyApp } from "../src/server.mjs";
 import { CompanyDatabase } from "../src/storage/database.mjs";
 import {
   aggregateUsage,
+  queryUsageFromDb,
   toUsageDateKey,
   toUsageHourKey,
   USAGE_HOURLY_MAX_DAYS,
+  USAGE_ROLLUP_SCHEMA_VERSION,
 } from "../src/core/usage-analytics.mjs";
 import { formatBaseModelLabel, normalizeBaseModelKey, normalizeUsageModel } from "../src/shared/usage-model.mjs";
 
@@ -764,4 +767,101 @@ test("empty database and running-only database settle cleanly with zero error", 
     aggregateUsage(companyDb.listRunsForUsage(), { from: "2026-12-21", to: "2026-12-21" }),
     "running-only-settled"
   );
+});
+
+test("schema upgrade from legacy v1 (residual usage_run_deltas, missing columns, old trigger) upgrades cleanly via startup and lazy queryUsageFromDb", (t) => {
+  const seedLegacyV1 = (sqliteDb) => {
+    sqliteDb.exec(`
+      CREATE TABLE runs (
+        id TEXT PRIMARY KEY,
+        role_id TEXT NOT NULL,
+        task_id TEXT,
+        session_id TEXT,
+        trigger_type TEXT NOT NULL,
+        runtime TEXT NOT NULL,
+        provider TEXT,
+        model TEXT NOT NULL,
+        status TEXT NOT NULL,
+        activity TEXT DEFAULT '',
+        prompt_preview TEXT DEFAULT '',
+        output_text TEXT DEFAULT '',
+        error_text TEXT DEFAULT '',
+        input_tokens INTEGER DEFAULT 0,
+        cache_read_tokens INTEGER,
+        output_tokens INTEGER DEFAULT 0,
+        token_accounting TEXT NOT NULL DEFAULT 'delta',
+        duration_ms INTEGER DEFAULT 0,
+        started_at TEXT NOT NULL,
+        ended_at TEXT
+      );
+      INSERT INTO runs (id, role_id, session_id, trigger_type, runtime, model, status, input_tokens, cache_read_tokens, output_tokens, token_accounting, duration_ms, started_at)
+      VALUES
+        ('u1', 'platform-dev', 'su1', 'manual', 'antigravity-cli', 'gemini-4-neon-high', 'completed', 200, 1800, 100, 'delta', 3000, '2026-12-21T08:15:00.000Z'),
+        ('u2', 'platform-dev', '', 'manual', 'codex', 'gpt-6.2-sol', 'completed', 1000, 700, 50, 'cumulative', 2000, '2026-12-21T09:10:00.000Z');
+
+      -- Legacy v1 tables: missing columns in usage_rollup_meta + residual usage_run_deltas + stale trigger SQL
+      CREATE TABLE usage_rollup_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        schema_version INTEGER NOT NULL,
+        timezone TEXT NOT NULL
+      );
+      INSERT INTO usage_rollup_meta (id, schema_version, timezone) VALUES (1, 1, 'Asia/Shanghai');
+
+      CREATE TABLE usage_run_deltas (run_rowid INTEGER PRIMARY KEY, run_id TEXT NOT NULL UNIQUE);
+      INSERT INTO usage_run_deltas (run_rowid, run_id) VALUES (1, 'u1');
+
+      CREATE TABLE usage_codex_state (kind TEXT NOT NULL, state_key TEXT NOT NULL, state_json TEXT NOT NULL, PRIMARY KEY (kind, state_key));
+
+      CREATE TABLE usage_hourly_rollup (hour_cst TEXT PRIMARY KEY);
+
+      CREATE TRIGGER trg_runs_usage_ai
+      AFTER INSERT ON runs
+      BEGIN
+        /* LEGACY_V1_TRIGGER_MARKER */
+        UPDATE usage_rollup_meta SET timezone = timezone WHERE id = 1;
+      END;
+    `);
+    sqliteDb
+      .prepare("INSERT INTO usage_codex_state (kind, state_key, state_json) VALUES (?, ?, ?)")
+      .run("legacy", "platform-dev\0gpt-6.2-sol", "[]");
+  };
+
+  // (a) Upgrade via CompanyDatabase startup
+  const tempDirA = fs.mkdtempSync(path.join(os.tmpdir(), "agent-company-usage-v1a-"));
+  const dbPathA = path.join(tempDirA, "v1a.db");
+  const rawA = new DatabaseSync(dbPathA);
+  seedLegacyV1(rawA);
+  rawA.close();
+
+  const companyDbA = new CompanyDatabase(dbPathA, { cleanupInterrupted: false });
+  t.after(() => {
+    companyDbA.close();
+    fs.rmSync(tempDirA, { recursive: true, force: true });
+  });
+
+  assert.equal(companyDbA.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='usage_run_deltas'").get(), undefined);
+  const trgA = companyDbA.db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_runs_usage_ai'").get();
+  assert.ok(trgA && !trgA.sql.includes("LEGACY_V1_TRIGGER_MARKER") && trgA.sql.includes("(NEW.started_at, NEW.rowid)"));
+  const resA = companyDbA.queryUsage({ from: "2026-12-21", to: "2026-12-21" });
+  const refA = aggregateUsage(companyDbA.listRunsForUsage(), { from: "2026-12-21", to: "2026-12-21" });
+  assertUsageEquivalent(resA, refA, "v1-upgrade-startup");
+  assert.equal(companyDbA.db.prepare("SELECT schema_version FROM usage_rollup_meta WHERE id = 1").get().schema_version, USAGE_ROLLUP_SCHEMA_VERSION);
+
+  // (b) Upgrade via direct queryUsageFromDb lazy call
+  const tempDirB = fs.mkdtempSync(path.join(os.tmpdir(), "agent-company-usage-v1b-"));
+  const dbPathB = path.join(tempDirB, "v1b.db");
+  const rawB = new DatabaseSync(dbPathB);
+  t.after(() => {
+    rawB.close();
+    fs.rmSync(tempDirB, { recursive: true, force: true });
+  });
+  seedLegacyV1(rawB);
+
+  const resB = queryUsageFromDb(rawB, { from: "2026-12-21", to: "2026-12-21" });
+  const refB = aggregateUsage(rawB.prepare("SELECT rowid, id, role_id, session_id, runtime, model, status, input_tokens, cache_read_tokens, output_tokens, token_accounting, duration_ms, started_at FROM runs ORDER BY started_at, rowid").all(), { from: "2026-12-21", to: "2026-12-21" });
+  assert.equal(rawB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='usage_run_deltas'").get(), undefined);
+  const trgB = rawB.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_runs_usage_ai'").get();
+  assert.ok(trgB && !trgB.sql.includes("LEGACY_V1_TRIGGER_MARKER") && trgB.sql.includes("(NEW.started_at, NEW.rowid)"));
+  assert.equal(rawB.prepare("SELECT schema_version FROM usage_rollup_meta WHERE id = 1").get().schema_version, USAGE_ROLLUP_SCHEMA_VERSION);
+  assertUsageEquivalent(resB, refB, "v1-upgrade-lazy-query");
 });

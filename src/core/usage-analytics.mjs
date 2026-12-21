@@ -482,14 +482,12 @@ function matchesFilter(entry, parsed) {
   return true;
 }
 
-function mergePendingEntry(agg, e, { includeInOptions = true } = {}) {
+function mergePendingEntry(agg, e) {
   if (e.dateKey) {
     if (!agg.minDate || e.dateKey < agg.minDate) agg.minDate = e.dateKey;
     if (!agg.maxDate || e.dateKey > agg.maxDate) agg.maxDate = e.dateKey;
   }
-  if (includeInOptions) {
-    recordOption(agg, { modelKey: e.modelKey, modelLabel: e.modelLabel, roleId: e.roleId, runs: 1, totalTokens: e.totalTokens });
-  }
+  recordOption(agg, { modelKey: e.modelKey, modelLabel: e.modelLabel, roleId: e.roleId, runs: 1, totalTokens: e.totalTokens });
   if (!matchesFilter(e, agg.parsed)) return;
   mergeIntoAggregator(agg, {
     dateKey: e.dateKey,
@@ -642,6 +640,22 @@ export function aggregateUsage(rows, options = {}) {
 // --- SQLite Incremental Materialized Pre-Aggregation (Asia/Shanghai) ---
 
 export function ensureUsageRollupSchema(sqliteDb) {
+  let needsReset = false;
+  try {
+    const existing = sqliteDb.prepare("SELECT schema_version FROM usage_rollup_meta WHERE id = 1").get();
+    if (existing && Number(existing.schema_version) !== USAGE_ROLLUP_SCHEMA_VERSION) needsReset = true;
+  } catch (err) {
+    if (!isRollupSchemaError(err)) throw err;
+    needsReset = true;
+  }
+  if (needsReset) {
+    sqliteDb.exec(`
+      DROP TABLE IF EXISTS usage_hourly_rollup;
+      DROP TABLE IF EXISTS usage_codex_state;
+      DROP TABLE IF EXISTS usage_rollup_meta;
+    `);
+  }
+
   sqliteDb.exec(`
     DROP TABLE IF EXISTS usage_run_deltas;
 
@@ -701,7 +715,8 @@ export function ensureUsageRollupSchema(sqliteDb) {
     CREATE INDEX IF NOT EXISTS idx_usage_hourly_model ON usage_hourly_rollup(model_key, date_cst);
     CREATE INDEX IF NOT EXISTS idx_usage_hourly_role ON usage_hourly_rollup(role_id, date_cst);
 
-    CREATE TRIGGER IF NOT EXISTS trg_runs_usage_ai
+    DROP TRIGGER IF EXISTS trg_runs_usage_ai;
+    CREATE TRIGGER trg_runs_usage_ai
     AFTER INSERT ON runs
     WHEN EXISTS (
       SELECT 1 FROM usage_rollup_meta
@@ -712,7 +727,8 @@ export function ensureUsageRollupSchema(sqliteDb) {
       UPDATE usage_rollup_meta SET dirty_rebuild = 1 WHERE id = 1;
     END;
 
-    CREATE TRIGGER IF NOT EXISTS trg_runs_usage_au
+    DROP TRIGGER IF EXISTS trg_runs_usage_au;
+    CREATE TRIGGER trg_runs_usage_au
     AFTER UPDATE OF role_id, session_id, runtime, model, status, input_tokens, cache_read_tokens, output_tokens, token_accounting, duration_ms, started_at ON runs
     WHEN EXISTS (
       SELECT 1 FROM usage_rollup_meta
@@ -726,7 +742,8 @@ export function ensureUsageRollupSchema(sqliteDb) {
       UPDATE usage_rollup_meta SET dirty_rebuild = 1 WHERE id = 1;
     END;
 
-    CREATE TRIGGER IF NOT EXISTS trg_runs_usage_ad
+    DROP TRIGGER IF EXISTS trg_runs_usage_ad;
+    CREATE TRIGGER trg_runs_usage_ad
     AFTER DELETE ON runs
     WHEN EXISTS (
       SELECT 1 FROM usage_rollup_meta
@@ -739,8 +756,8 @@ export function ensureUsageRollupSchema(sqliteDb) {
   `);
 }
 
-function isMissingTableError(err) {
-  return /no such table:/i.test(String(err?.message || ""));
+function isRollupSchemaError(err) {
+  return /no such table:|no such column:|has no column named|usage rollup schema mismatch/i.test(String(err?.message || ""));
 }
 
 function runInTx(sqliteDb, mode, fn) {
@@ -975,6 +992,9 @@ export function rebuildUsageRollup(sqliteDb) {
 function syncRollupWrite(sqliteDb) {
   return runInTx(sqliteDb, "BEGIN IMMEDIATE", () => {
     const freshMeta = sqliteDb.prepare("SELECT * FROM usage_rollup_meta WHERE id = 1").get();
+    if (freshMeta && Number(freshMeta.schema_version) !== USAGE_ROLLUP_SCHEMA_VERSION) {
+      throw new Error(`usage rollup schema mismatch: ${freshMeta.schema_version}`);
+    }
     const freshEarliest = getEarliestRunning(sqliteDb);
     if (needsFullRebuild(sqliteDb, freshMeta, freshEarliest)) {
       return rebuildUsageRollupInTx(sqliteDb).cacheMode;
@@ -1031,6 +1051,10 @@ export function queryUsageFromDb(sqliteDb, options = {}) {
     try {
       snapshot = runInTx(sqliteDb, "BEGIN", () => {
         const meta = sqliteDb.prepare("SELECT * FROM usage_rollup_meta WHERE id = 1").get();
+        if (meta && Number(meta.schema_version) !== USAGE_ROLLUP_SCHEMA_VERSION) {
+          needSchemaInit = true;
+          return null;
+        }
         const earliestRunning = getEarliestRunning(sqliteDb);
         if (needsFullRebuild(sqliteDb, meta, earliestRunning) || hasSettleableRun(sqliteDb, meta, earliestRunning)) {
           needWriteSync = true;
@@ -1051,14 +1075,14 @@ export function queryUsageFromDb(sqliteDb, options = {}) {
         const optionRoles = hasFilters
           ? sqliteDb.prepare("SELECT role_id AS id, SUM(runs) AS runs, SUM(total_tokens) AS totalTokens FROM usage_hourly_rollup GROUP BY role_id").all()
           : null;
-        const pendingTailRows = listPendingTailRuns(sqliteDb, meta);
+        const pendingTailRows = earliestRunning ? listPendingTailRuns(sqliteDb, meta) : [];
         const pendingComputed = pendingTailRows.length
           ? computeRunDeltas(pendingTailRows, { timeZone: DEFAULT_USAGE_TIMEZONE, initialState: readCodexStateForRows(sqliteDb, pendingTailRows, meta) })
           : null;
         return { meta, rollupRows, optionModels, optionRoles, pendingComputed };
       });
     } catch (err) {
-      if (!isMissingTableError(err)) throw err;
+      if (!isRollupSchemaError(err)) throw err;
       needSchemaInit = true;
     }
 
@@ -1070,7 +1094,7 @@ export function queryUsageFromDb(sqliteDb, options = {}) {
       try {
         cacheMode = syncRollupWrite(sqliteDb);
       } catch (err) {
-        if (!isMissingTableError(err)) throw err;
+        if (!isRollupSchemaError(err)) throw err;
         cacheMode = rebuildUsageRollup(sqliteDb).cacheMode;
       }
       continue;
