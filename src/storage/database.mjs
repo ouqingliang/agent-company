@@ -265,8 +265,10 @@ export class CompanyDatabase {
       if (!runColumns.has(col)) this.db.exec(`ALTER TABLE runs ADD COLUMN ${col} ${type}`);
     }
     if (!runColumns.has("token_accounting")) {
-      this.db.exec("ALTER TABLE runs ADD COLUMN token_accounting TEXT NOT NULL DEFAULT 'delta'");
-      this.db.exec("UPDATE runs SET token_accounting = 'cumulative' WHERE runtime = 'codex'");
+      this.transaction(() => {
+        this.db.exec("ALTER TABLE runs ADD COLUMN token_accounting TEXT NOT NULL DEFAULT 'delta'");
+        this.db.exec("UPDATE runs SET token_accounting = 'cumulative' WHERE runtime = 'codex'");
+      });
     }
     const schedCols = new Set(this.db.prepare("PRAGMA table_info(scheduler_jobs)").all().map(col => col.name));
     for (const [col, type] of [
@@ -1430,6 +1432,14 @@ export class CompanyDatabase {
     this.db.prepare("DELETE FROM scheduler_state WHERE key = ?").run(key);
   }
 
+  deleteSchedulerStateByPrefix(prefix) {
+    const clean = String(prefix || "");
+    if (!clean) return;
+    this.db.prepare("DELETE FROM scheduler_state WHERE key LIKE ? ESCAPE '\\'").run(
+      `${clean.replace(/[\\%_]/g, "\\$&")}%`
+    );
+  }
+
   // --- Trigger logs & stats ---
   addTriggerLog(roleId, triggerId, outcome, reason, tokensSavedEstimate = 0) {
     // Keep the first sample. All further repeats update the second row atomically.
@@ -1521,16 +1531,6 @@ export class CompanyDatabase {
           if (parsed && typeof parsed === "object") return parsed;
         } catch {}
       }
-      const cached = this.db
-        .prepare("SELECT uncached_input_tokens, cache_read_tokens, output_tokens FROM session_metrics_cache WHERE runtime = 'codex' AND session_id = ?")
-        .get(cleanId);
-      if (cached && (cached.uncached_input_tokens > 0 || cached.cache_read_tokens > 0 || cached.output_tokens > 0)) {
-        return {
-          inputTokens: Number(cached.uncached_input_tokens || 0) + Number(cached.cache_read_tokens || 0),
-          outputTokens: Number(cached.output_tokens || 0),
-          cacheReadTokens: Number(cached.cache_read_tokens || 0),
-        };
-      }
     }
     const cleanPlatform = String(platformSessionId || "").trim();
     if (cleanPlatform) {
@@ -1598,8 +1598,8 @@ export class CompanyDatabase {
         ),
         dedup_codex AS (
           SELECT
-            COALESCE(SUM(CASE WHEN prev_in IS NULL OR input_tokens < prev_in THEN input_tokens ELSE input_tokens - prev_in END), 0) AS inTok,
-            COALESCE(SUM(CASE WHEN prev_out IS NULL OR output_tokens < prev_out THEN output_tokens ELSE output_tokens - prev_out END), 0) AS outTok
+            COALESCE(SUM(CASE WHEN prev_in IS NULL OR input_tokens < prev_in OR output_tokens < prev_out THEN input_tokens ELSE input_tokens - prev_in END), 0) AS inTok,
+            COALESCE(SUM(CASE WHEN prev_out IS NULL OR input_tokens < prev_in OR output_tokens < prev_out THEN output_tokens ELSE output_tokens - prev_out END), 0) AS outTok
           FROM cumulative_codex
         )
         SELECT

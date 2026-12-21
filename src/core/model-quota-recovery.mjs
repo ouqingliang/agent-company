@@ -107,5 +107,5 @@ export async function runRoleWorker(orch, runId, options, injectedFailure, hardS
     if (error.providerQuota) throw hold(error, `${fallback.model} 限额`);
     throw error;
   });
-  return { ...result, sessionId:null };
+  return { ...result, sessionId:null, usageCumulative:false };
 }

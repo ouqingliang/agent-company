@@ -76,22 +76,25 @@ export function assertSafeWorkspaceWrite(
         const limit = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Number(maxBytes) : MAX_WORKSPACE_WRITE_BYTES;
         const declared = bytes ?? contentBytes;
         const declaredNum = declared === null || declared === undefined ? NaN : Number(declared);
-        if (Number.isFinite(declaredNum) && declaredNum > limit) {
-          const mb = (declaredNum / (1024 * 1024)).toFixed(1);
-          return {
-            ok: false,
-            status: 413,
-            error: `写入拦截：workspaces/ 禁止写入超过 ${Math.round(limit / (1024 * 1024))} MB 的大文件（当前 ${mb} MB，请存放至外部目录）`,
-          };
-        }
-        const existingStat = fs.statSync(realTarget, { throwIfNoEntry: false });
-        if (existingStat?.isFile() && existingStat.size > limit) {
-          const mb = (existingStat.size / (1024 * 1024)).toFixed(1);
-          return {
-            ok: false,
-            status: 413,
-            error: `写入拦截：workspaces/ 目标文件已超过 ${Math.round(limit / (1024 * 1024))} MB 上限（当前 ${mb} MB，请移至外部目录）`,
-          };
+        if (Number.isFinite(declaredNum)) {
+          if (declaredNum > limit) {
+            const mb = (declaredNum / (1024 * 1024)).toFixed(1);
+            return {
+              ok: false,
+              status: 413,
+              error: `写入拦截：workspaces/ 禁止写入超过 ${Math.round(limit / (1024 * 1024))} MB 的大文件（当前 ${mb} MB，请存放至外部目录）`,
+            };
+          }
+        } else {
+          const existingStat = fs.statSync(realTarget, { throwIfNoEntry: false });
+          if (existingStat?.isFile() && existingStat.size > limit) {
+            const mb = (existingStat.size / (1024 * 1024)).toFixed(1);
+            return {
+              ok: false,
+              status: 413,
+              error: `写入拦截：workspaces/ 目标文件已超过 ${Math.round(limit / (1024 * 1024))} MB 上限（当前 ${mb} MB，请移至外部目录）`,
+            };
+          }
         }
       }
     }

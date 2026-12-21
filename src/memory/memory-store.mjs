@@ -170,8 +170,7 @@ export class MemoryStore {
           const rel = path.relative(this.companyDir, file).split(path.sep).join("/");
           if (scope === "workspaces") {
             const parts = rel.split("/");
-            const baseName = parts[parts.length - 1]?.toLowerCase() || "";
-            if (baseName === "agents.md" || parts.some((p) => p === "evidence" || p === "logs") || hasSensitiveCredentialSegment(rel)) {
+            if (parts.some((p) => p === "evidence" || p === "logs") || hasSensitiveCredentialSegment(rel)) {
               continue;
             }
           }

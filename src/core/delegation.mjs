@@ -704,11 +704,13 @@ const TERMINAL_BARRIER_STATUSES = new Set([
   BARRIER_STATUS.COMPLETED,
   BARRIER_STATUS.FAILED,
 ]);
+const TERMINAL_SUMMARY_PREFIX_RE = /^(?:已中止|已取消|已核销|已被批次最终聚合汇报覆盖|已被上级新方向打断覆盖)(?:[:：\s]|$)/;
 
 function findStaleCallbackReason(orch, { task, callerRoleId, sourceCallerRole, toRole }) {
   const latestTask = task?.id ? orch.db.getTask(task.id) : null;
   const sameCaller = !sourceCallerRole || sourceCallerRole === callerRoleId;
 
+  // 1) Duplicate callback guard: already reviewed & completed for this caller.
   if (latestTask?.id) {
     const existingReview = orch.db
       .listChildTasks(latestTask.id)
@@ -718,43 +720,50 @@ function findStaleCallbackReason(orch, { task, callerRoleId, sourceCallerRole, t
     }
   }
 
-  let cursorId = latestTask?.parent_id || task?.parent_id || null;
-  const visited = new Set();
-  let level = 0;
-  while (cursorId && !visited.has(cursorId) && visited.size < 32) {
-    visited.add(cursorId);
-    const ancestor = orch.db.getTask(cursorId);
-    if (!ancestor) break;
+  // 2) Inspect direct parent only (never traverse through review callbacks to historical failed tasks).
+  const parentId = latestTask?.parent_id || task?.parent_id || null;
+  if (!parentId) return null;
+  const parent = orch.db.getTask(parentId);
+  if (!parent) return null;
 
-    if (ancestor.status === TASK_STATUS.FAILED) {
-      const cancelled = /已中止|已取消|ABORTED/i.test(String(ancestor.result_summary || ""));
-      return `父任务 ${ancestor.id} 已进入终态 (${cancelled ? "已中止取消" : "failed"})`;
+  if (parent.barrier_id) {
+    const barrier = orch.db.getBarrier(parent.barrier_id);
+    if (barrier && TERMINAL_BARRIER_STATUSES.has(barrier.status)) {
+      return `父任务所属批次 ${parent.barrier_id} 已进入终态 (${barrier.status})`;
     }
-    if (ancestor.barrier_id) {
-      const barrier = orch.db.getBarrier(ancestor.barrier_id);
-      if (barrier && TERMINAL_BARRIER_STATUSES.has(barrier.status)) {
-        return `父任务所属批次 ${ancestor.barrier_id} 已进入终态 (${barrier.status})`;
-      }
+  }
+
+  const taskTitle = String(latestTask?.title || task?.title || "");
+  const isScheduledTask =
+    taskTitle.startsWith("[定时派单]") || latestTask?.created_by === "scheduler" || task?.created_by === "scheduler";
+  const parentIsReview = String(parent.title || "").startsWith("[异步回推审阅]");
+
+  if (parent.status === TASK_STATUS.FAILED) {
+    if (parentIsReview || isScheduledTask) return null;
+    const cancelled = /^(?:已中止|已取消)|ABORTED/i.test(String(parent.result_summary || "").trim());
+    return `父任务 ${parent.id} 已进入终态 (${cancelled ? "已中止取消" : "failed"})`;
+  }
+
+  if (parent.status === TASK_STATUS.DONE) {
+    const summaryText = String(parent.result_summary || "").trim();
+    if (TERMINAL_SUMMARY_PREFIX_RE.test(summaryText)) {
+      return `父任务 ${parent.id} 已标记终结 (${summaryText.slice(0, 40)})`;
     }
-    if (ancestor.status === TASK_STATUS.DONE) {
-      const explicitClose = /已中止|已取消|已核销|已覆盖/.test(String(ancestor.result_summary || ""));
-      if (explicitClose) {
-        return `父任务 ${ancestor.id} 已标记终结 (${String(ancestor.result_summary || "").slice(0, 40)})`;
-      }
-      if (level === 0) {
-        const isNotifyFromSubordinate = !sameCaller && ancestor.assigned_to === toRole;
-        if (!isNotifyFromSubordinate) {
-          const completedBeforeChild = Boolean(
-            latestTask?.created_at && ancestor.updated_at && ancestor.updated_at < latestTask.created_at
-          );
-          if (ancestor.assigned_to !== callerRoleId || completedBeforeChild) {
-            return `父任务 ${ancestor.id} 已进入终态 (done)`;
-          }
-        }
-      }
+    if (isScheduledTask) return null;
+
+    const allowedOwners = new Set([callerRoleId, sourceCallerRole, toRole].filter(Boolean));
+    if (!allowedOwners.has(parent.assigned_to)) {
+      return `父任务 ${parent.id} 已进入终态 (done)`;
     }
-    cursorId = ancestor.parent_id || null;
-    level += 1;
+    // Cross-role --notify callbacks (e.g. T2 delegates to T3 with --notify ceo) are valid even after T2's turn closed.
+    if (!sameCaller) return null;
+
+    const completedBeforeChild = Boolean(
+      latestTask?.created_at && parent.updated_at && parent.updated_at < latestTask.created_at
+    );
+    if (parent.assigned_to === callerRoleId && completedBeforeChild) {
+      return `父任务 ${parent.id} 已进入终态 (done)`;
+    }
   }
   return null;
 }

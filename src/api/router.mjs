@@ -89,7 +89,7 @@ export function createRequestHandler({
         req._authRole = orchestrator.workerTokens?.get(bearer);
         const privilegedWrite =
           (req.method === "PATCH" && /^\/api\/(?:roles\/[a-z0-9-]+\/)?sessions\/[a-z0-9-]+$/i.test(pathname)) ||
-          (req.method === "DELETE" && /^\/api\/roles(?:\/|$)/.test(pathname)) ||
+          (req.method === "DELETE" && (/^\/api\/roles(?:\/|$)/.test(pathname) || pathname === "/api/system/upgrade")) ||
           (req.method === "POST" && /^\/api\/(?:(?:roles|decisions)(?:\/|$)|(?:company\/autonomy|system\/upgrade|repos\/[^/]+\/sync)$)/.test(pathname));
         const anonymousBlocked = !masterToken && (bearer || (privilegedWrite && orchestrator.workerTokens?.size));
         if (!req._authRole && (anonymousBlocked || !isRequestAuthenticated(req, masterToken))) {

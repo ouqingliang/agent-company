@@ -951,6 +951,7 @@ export class CompanyOrchestrator extends EventEmitter {
   resetCircuitBreaker(roleId) {
     const role = this.registry.get(roleId);
     if (!role) return null;
+    this.circuitBreaker?.resetSelfPollsForRole?.(roleId);
     const st = this.getEmployeeState(roleId);
     const busy = st?.status === EMPLOYEE_STATUS.WORKING || Number(st?.activeCount || 0) > 0;
     const state = this.setEmployeeState(roleId, {
@@ -1414,7 +1415,13 @@ export class CompanyOrchestrator extends EventEmitter {
     pending.triggering = true;
     this.pendingUpgrade = null;
     queueMicrotask(() => {
-      if (this.disposed) return;
+      if (this.disposed || this.isDraining()) return;
+      if (this.getActiveWork().count !== 0) {
+        if (!this.pendingUpgrade) {
+          this.pendingUpgrade = { ...pending, triggering: false };
+        }
+        return;
+      }
       Promise.resolve()
         .then(() => pending.onIdle?.(pending))
         .catch((err) => {
@@ -2017,7 +2024,7 @@ export class CompanyOrchestrator extends EventEmitter {
 
     const settleRunUsage = (rawUsage, { resolvedSessionId = null, sessionRecreated = false } = {}) => {
       if (!rawUsage) return { inputTokens: 0, outputTokens: 0, cacheReadTokens: null };
-      const isCumulativeCodex = Boolean(rawUsage.usageCumulative);
+      const isCumulativeCodex = role.runtime === "codex" && Boolean(rawUsage.usageCumulative);
       if (isCumulativeCodex) {
         const targetProviderId = resolvedSessionId || rawUsage.sessionId || announcedSessionId || sessionIdToUse || null;
         const reused = Boolean(
@@ -2048,8 +2055,8 @@ export class CompanyOrchestrator extends EventEmitter {
           inputTokens: Number(ev.payload.inputTokens || 0),
           outputTokens: Number(ev.payload.outputTokens || 0),
           cacheReadTokens: ev.payload.cacheReadTokens ?? null,
-          usageCumulative: Boolean(ev.payload.usageCumulative),
-          sessionId: ev.payload.sessionId || sessionId || announcedSessionId || sessionIdToUse || null,
+          usageCumulative: role.runtime === "codex" && Boolean(ev.payload.usageCumulative),
+          sessionId: ev.payload.sessionId || sessionId || (role.runtime === "codex" ? (announcedSessionId || sessionIdToUse || null) : null),
         };
       }
       if (sessionId && !stateless && sessionId !== sessionIdToUse && sessionId !== announcedSessionId &&

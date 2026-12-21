@@ -616,3 +616,299 @@ setTimeout(() => {
   }
   assert.equal(canSwitchQuotaModel({ id: "ceo", runtime: "antigravity-cli", model: "gemini-4-carbon-high" }), false);
 });
+
+test("R2 regressions: delegation callback false-positives, self-poll TTL/daily/fired/lifecycle, Codex quota baseline, idle-upgrade microtask & guard/router cleanups", { skip: process.platform === "win32" }, async (t) => {
+  // --- Defect 1 regressions (1A scheduled, 1B cross-role --notify, 1C retry chain & natural-language summary) ---
+  {
+    const { companyDir, app } = makeCompany(t);
+    const { orchestrator: orch, db } = app;
+    app.registry.saveRole({ id: "ceo", name: "CEO", tier: 1, reportsTo: "owner", runtime: "mock" });
+    app.registry.saveRole({ id: "ops-lead", name: "OpsLead", tier: 2, reportsTo: "ceo", runtime: "mock" });
+    app.registry.saveRole({ id: "ops-console", name: "OpsConsole", tier: 3, reportsTo: "ops-lead", runtime: "mock" });
+
+    // 1A: Scheduled task (parent finished before scheduled trigger) must NOT be falsely skipped
+    const schedParent = db.createTask({
+      id: "r2-sched-parent", title: "发起定时监听", description: "p", createdBy: "owner", assignedTo: "ceo",
+    });
+    db.updateTask(schedParent.id, { status: TASK_STATUS.DONE, resultSummary: "已挂定时监听" });
+    db.db.prepare("UPDATE tasks SET updated_at = '2026-01-01T00:00:00.000Z' WHERE id = ?").run(schedParent.id);
+    const schedChild = db.createTask({
+      id: "r2-sched-child", parentId: schedParent.id, title: "[定时派单] 文件就绪检查",
+      description: "check", createdBy: "ceo", assignedTo: "ops-lead",
+    });
+    const r1a = await wakeDelegationCaller(orch, {
+      callerRoleId: "ceo", sourceCallerRole: "ceo", toRole: "ops-lead", task: schedChild,
+      cwd: companyDir, depth: 0, status: TASK_STATUS.DONE, summary: "定时检查完成",
+    });
+    assert.equal(r1a?.skippedStale, undefined);
+    assert.equal(db.listChildTasks(schedChild.id).length, 1, "scheduled task callback must wake caller");
+
+    // 1B: Cross-role --notify (ops-lead delegates to ops-console with --notify ceo while ops-lead's parent task is done)
+    const leadParent = db.createTask({
+      id: "r2-lead-parent", title: "运维部署主单", description: "p", createdBy: "ceo", assignedTo: "ops-lead",
+    });
+    db.updateTask(leadParent.id, { status: TASK_STATUS.DONE, resultSummary: "已派给 ops-console 并设 --notify ceo" });
+    db.db.prepare("UPDATE tasks SET updated_at = '2026-01-01T00:00:00.000Z' WHERE id = ?").run(leadParent.id);
+    const consoleChild = db.createTask({
+      id: "r2-console-child", parentId: leadParent.id, title: "执行配置上线",
+      description: "c", createdBy: "ops-lead", assignedTo: "ops-console",
+    });
+    const r1b = await wakeDelegationCaller(orch, {
+      callerRoleId: "ceo", sourceCallerRole: "ops-lead", toRole: "ops-console", task: consoleChild,
+      cwd: companyDir, depth: 0, status: TASK_STATUS.DONE, summary: "上线成功",
+    });
+    assert.equal(r1b?.skippedStale, undefined);
+    assert.equal(db.listChildTasks(consoleChild.id).length, 1, "cross-role --notify callback must wake ceo");
+
+    // 1C-i: Retry chain after failed task -> [异步回推审阅] -> retry child must NOT be poisoned by failed grandparent
+    const failedTask1 = db.createTask({
+      id: "r2-task-1", title: "初次执行", description: "t1", createdBy: "ceo", assignedTo: "ops-lead",
+    });
+    db.updateTask(failedTask1.id, { status: TASK_STATUS.FAILED, resultSummary: "Error: transient failure" });
+    const review1 = db.createTask({
+      id: "r2-review-1", parentId: failedTask1.id, title: "[异步回推审阅] ops-lead: 初次执行",
+      description: "review", createdBy: "ops-lead", assignedTo: "ceo",
+    });
+    const retryTask2 = db.createTask({
+      id: "r2-task-2", parentId: review1.id, title: "重试执行", description: "t2", createdBy: "ceo", assignedTo: "ops-lead",
+    });
+    db.updateTask(review1.id, { status: TASK_STATUS.DONE, resultSummary: "已派重试单" });
+    const r1cRetry = await wakeDelegationCaller(orch, {
+      callerRoleId: "ceo", sourceCallerRole: "ceo", toRole: "ops-lead", task: retryTask2,
+      cwd: companyDir, depth: 0, status: TASK_STATUS.DONE, summary: "重试成功",
+    });
+    assert.equal(r1cRetry?.skippedStale, undefined);
+    assert.equal(db.listChildTasks(retryTask2.id).length, 1, "retry child callback must not be poisoned by failed grandparent");
+
+    // 1C-ii: Natural-language summary mentioning "已取消旧定时" must NOT false-trigger stale interception
+    const nlParent = db.createTask({
+      id: "r2-nl-parent", title: "正常调度", description: "p", createdBy: "owner", assignedTo: "ceo",
+    });
+    const nlChild = db.createTask({
+      id: "r2-nl-child", parentId: nlParent.id, title: "新派任务", description: "c", createdBy: "ceo", assignedTo: "ops-lead",
+    });
+    db.updateTask(nlParent.id, { status: TASK_STATUS.DONE, resultSummary: "操作说明：已取消旧定时，现派新单给 ops-lead 跟进。" });
+    const r1cNl = await wakeDelegationCaller(orch, {
+      callerRoleId: "ceo", sourceCallerRole: "ceo", toRole: "ops-lead", task: nlChild,
+      cwd: companyDir, depth: 0, status: TASK_STATUS.DONE, summary: "新单完成",
+    });
+    assert.equal(r1cNl?.skippedStale, undefined);
+    assert.equal(db.listChildTasks(nlChild.id).length, 1, "natural language containing 已取消 must not be falsely skipped");
+
+    // Duplicate callback guard still skips second callback on already-reviewed task
+    const dup = await wakeDelegationCaller(orch, {
+      callerRoleId: "ceo", sourceCallerRole: "ceo", toRole: "ops-lead", task: nlChild,
+      cwd: companyDir, depth: 0, status: TASK_STATUS.DONE, summary: "重复回调",
+    });
+    assert.equal(dup?.skippedStale, true);
+  }
+
+  // --- Defect 2 regressions (TTL expiry, role reset, daily exclusion, fired once untouched, stop/start lifecycle) ---
+  {
+    const { companyDir, app } = makeCompany(t);
+    const idleCodex = path.join(companyDir, "r2-idle-codex");
+    fs.writeFileSync(
+      idleCodex,
+      `#!${process.execPath}
+process.stdin.resume();
+process.stdin.on("end", () => {
+  console.log(JSON.stringify({ type: "thread.started", thread_id: "r2-poll-th" }));
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "无新变化，继续等待" } }));
+  console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } }));
+});
+`,
+      { mode: 0o700 }
+    );
+    app.configStore.saveConfig({ defaultCwd: companyDir, runtimeDefaults: { codexBin: idleCodex } });
+    app.registry.saveRole({ id: "ceo", name: "CEO", tier: 1, reportsTo: "owner", runtime: "mock" });
+    app.registry.saveRole({ id: "platform-lead", name: "Platform", tier: 2, reportsTo: "ceo", runtime: "codex", model: "gpt-6.3-astra" });
+
+    // Lifecycle: start() is idempotent, stop() detaches, subsequent start() re-attaches and receives task_completed
+    app.scheduler.start(60_000);
+    app.scheduler.start(60_000);
+    app.scheduler.stop();
+    app.scheduler.start(60_000);
+    t.after(() => app.scheduler.stop());
+
+    // 3 consecutive `once` self-polls: 3rd stays `fired` (not mutated to `cancelled`), pending 4th gets cancelled
+    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    const firedOnceIds = [];
+    for (let i = 1; i <= 3; i++) {
+      const j = app.db.createScheduledJob({
+        title: `等待空闲升级 #${i}`, fromRole: "platform-lead", toRole: "platform-lead",
+        description: "核查空闲", scheduleType: "once", runAt: pastIso,
+      });
+      firedOnceIds.push(j.id);
+      const [res] = await app.scheduler.checkScheduledJobs({ now: new Date() });
+      assert.equal(res.outcome, "triggered");
+      await app.orchestrator.waitForDrain();
+    }
+    assert.equal(app.db.getScheduledJob(firedOnceIds[2]).status, "fired", "completed once job must remain fired");
+
+    // Immediately after trip, a new pending once job is blocked at 0-token
+    const blockedNow = app.db.createScheduledJob({
+      title: "等待空闲升级 #4", fromRole: "platform-lead", toRole: "platform-lead",
+      description: "核查空闲", scheduleType: "once", runAt: pastIso,
+    });
+    const [bRes] = await app.scheduler.checkScheduledJobs({ now: new Date() });
+    assert.equal(bRes.outcome, "stopped_self_poll");
+    assert.equal(app.db.getScheduledJob(blockedNow.id).status, "cancelled");
+
+    // After >1h TTL cooldown, same target auto-recovers instead of permanent lock
+    const afterTtl = new Date(Date.now() + 2 * 60 * 60 * 1000);
+    const recoveredJob = app.db.createScheduledJob({
+      title: "等待空闲升级 #5", fromRole: "platform-lead", toRole: "platform-lead",
+      description: "TTL 过期后恢复", scheduleType: "once", runAt: pastIso,
+    });
+    const [recRes] = await app.scheduler.checkScheduledJobs({ now: afterTtl });
+    assert.equal(recRes.outcome, "triggered", "self-poll must recover after TTL expiry");
+    await app.orchestrator.waitForDrain();
+
+    // Explicit role reset (resetCircuitBreaker) clears self-poll state immediately
+    for (let i = 6; i <= 8; i++) {
+      app.db.createScheduledJob({
+        title: `等待空闲升级 #${i}`, fromRole: "platform-lead", toRole: "platform-lead",
+        description: "再次空转", scheduleType: "once", runAt: pastIso,
+      });
+      await app.scheduler.checkScheduledJobs({ now: afterTtl });
+      await app.orchestrator.waitForDrain();
+    }
+    app.orchestrator.resetCircuitBreaker("platform-lead");
+    const postResetJob = app.db.createScheduledJob({
+      title: "等待空闲升级 #9", fromRole: "platform-lead", toRole: "platform-lead",
+      description: "reset 后恢复", scheduleType: "once", runAt: pastIso,
+    });
+    const [postResetRes] = await app.scheduler.checkScheduledJobs({ now: afterTtl });
+    assert.equal(postResetRes.outcome, "triggered", "role reset must clear self-poll stop-loss");
+    await app.orchestrator.waitForDrain();
+
+    // Daily self-check is excluded from self-poll stop-loss even after 4 identical idle runs
+    const dailyJob = app.db.createScheduledJob({
+      title: "每日例行巡检", fromRole: "platform-lead", toRole: "platform-lead",
+      description: "每日健康核查", scheduleType: "daily", dailyTime: "09:00", runAt: pastIso,
+    });
+    for (let d = 1; d <= 4; d++) {
+      app.db.updateScheduledJob(dailyJob.id, { runAt: pastIso });
+      const [dr] = await app.scheduler.checkScheduledJobs({ now: new Date() });
+      assert.equal(dr.outcome, "triggered", `daily run ${d} must never be tripped`);
+      await app.orchestrator.waitForDrain();
+    }
+    assert.equal(app.db.getScheduledJob(dailyJob.id).status, "pending");
+  }
+
+  // --- Defect 3 regressions (AGY->Codex quota fallback baseline isolation, no session_metrics_cache fallback, getStats rollback parity) ---
+  {
+    const { companyDir, app } = makeCompany(t);
+    const fakeAgyQuota = path.join(companyDir, "agy-quota");
+    const fakeCodexBackup = path.join(companyDir, "codex-backup");
+    fs.writeFileSync(
+      fakeAgyQuota,
+      `#!${process.execPath}
+const { createInterface } = require("node:readline");
+(async () => {
+  for await (const _ of createInterface({ input: process.stdin })) {
+    console.log(JSON.stringify({ event: "result", result: { status: "ERROR", error: "Individual quota reached. Resets in 1h." } }));
+    break;
+  }
+})();
+`,
+      { mode: 0o700 }
+    );
+    fs.writeFileSync(
+      fakeCodexBackup,
+      `#!${process.execPath}
+process.stdin.resume();
+process.stdin.on("end", () => {
+  console.log(JSON.stringify({ type: "thread.started", thread_id: "ephemeral-codex-th" }));
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "backup ok" } }));
+  console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 777, output_tokens: 88, cached_input_tokens: 200 } }));
+});
+`,
+      { mode: 0o700 }
+    );
+    app.configStore.saveConfig({
+      defaultCwd: companyDir,
+      runtimeDefaults: { antigravityBin: fakeAgyQuota, codexBin: fakeCodexBackup },
+    });
+    app.registry.saveRole({
+      id: "ceo", name: "CEO", tier: 1, reportsTo: "owner",
+      runtime: "antigravity-cli", provider: "google", model: "gemini-helium-high", thinking: "high",
+    });
+    app.db.upsertActiveSession({ roleId: "ceo", sessionId: "agy-conv-existing", runtime: "antigravity-cli", contextHash: "h1" });
+    // Seed a bogus codex baseline under the AGY session ID to verify quota fallback never reads/writes it
+    app.db.saveCodexSessionUsageBaseline("agy-conv-existing", { inputTokens: 500, outputTokens: 50, cacheReadTokens: 100 });
+
+    const task = app.db.createTask({ id: "r2-quota-task", title: "限额测试", description: "q", createdBy: "owner", assignedTo: "ceo" });
+    await app.orchestrator.executeRoleRun({ roleId: "ceo", taskId: task.id, prompt: "trigger helium quota fallback" });
+    const [run] = app.db.listRunsByTask(task.id);
+    assert.equal(run.input_tokens, 777, "stateless Codex quota fallback must record full turn tokens without subtracting AGY session baseline");
+    assert.equal(run.output_tokens, 88);
+    assert.equal(app.db.getSchedulerState("codex_usage:ephemeral-codex-th"), null, "stateless backup must not persist codex baseline");
+    assert.deepEqual(JSON.parse(app.db.getSchedulerState("codex_usage:agy-conv-existing")), {
+      inputTokens: 500, outputTokens: 50, cacheReadTokens: 100,
+    });
+
+    // getCodexSessionUsageBaseline must NOT read session_metrics_cache
+    app.db.upsertSessionMetricsCache([{
+      runtime: "codex", session_id: "cache-only-th", source_path: "/tmp/x.jsonl", role_id: "ceo",
+      mtime_ms: 1, size_bytes: 10, byte_offset: 10,
+      uncached_input_tokens: 900, cache_read_tokens: 100, output_tokens: 50, compact_count: 0,
+      first_ts: "2026-12-20T00:00:00Z", last_ts: "2026-12-20T00:01:00Z", updated_at: "2026-12-20T00:01:00Z",
+    }]);
+    assert.equal(app.db.getCodexSessionUsageBaseline("cache-only-th"), null);
+
+    // getStats dedup_codex aligns with computeCodexUsageDelta when output_tokens drops while input_tokens rises
+    app.db.db.exec(`
+      DELETE FROM runs;
+      INSERT INTO runs (id, role_id, session_id, trigger_type, runtime, model, status, input_tokens, output_tokens, token_accounting, started_at)
+      VALUES
+        ('c1', 'ceo', 'sess-r', 'owner_chat', 'codex', 'gpt-6.3-astra', 'completed', 1000, 500, 'cumulative', '2026-12-10T01:00:00Z'),
+        ('c2', 'ceo', 'sess-r', 'owner_chat', 'codex', 'gpt-6.3-astra', 'completed', 1200, 100, 'cumulative', '2026-12-10T01:01:00Z');
+    `);
+    const st = app.db.getStats();
+    assert.equal(st.totalInputTokens, 2200, "output rollback must count both input and output as fresh turn");
+    assert.equal(st.totalOutputTokens, 600);
+  }
+
+  // --- Defect 4 regression (_checkIdleUpgrade microtask re-entry when new work arrives same tick) ---
+  {
+    const { app } = makeCompany(t);
+    const orch = app.orchestrator;
+    let idleRuns = 0;
+    const exec1 = orch._registerActiveExecution({ roleId: "ops-lead", taskId: "t1", triggerType: "delegation_async" });
+    orch.queueIdleUpgrade({ requestedBy: "platform-lead", commitMessage: "r2", onIdle: () => { idleRuns++; } });
+
+    // Finish exec1 -> schedules microtask, then immediately start exec2 on the SAME tick
+    orch._finishActiveExecution(exec1);
+    const exec2 = orch._registerActiveExecution({ roleId: "ops-lead", taskId: "t2", triggerType: "delegation_async" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(idleRuns, 0, "must not fire onIdle when new work started in same tick");
+    assert.equal(orch.getPendingUpgrade()?.stage, "waiting_for_idle", "pendingUpgrade must be restored, not lost");
+
+    // Now finish exec2 -> fires onIdle cleanly once
+    orch._finishActiveExecution(exec2);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(idleRuns, 1);
+    assert.equal(orch.getPendingUpgrade(), null);
+  }
+
+  // --- Cleanup regressions: file-guard overwrite shrinking >10MB file & DELETE /api/system/upgrade privilegedWrite ---
+  {
+    const { companyDir, app } = makeCompany(t);
+    const bigFile = path.join(companyDir, "workspaces", "ceo", "task-trim", "SUMMARY.md");
+    fs.mkdirSync(path.dirname(bigFile), { recursive: true });
+    fs.writeFileSync(bigFile, Buffer.alloc(MAX_WORKSPACE_WRITE_BYTES + 128));
+
+    // Without declared bytes -> still rejected with 413
+    assert.equal(assertSafeWorkspaceWrite(bigFile, { paths: { companyDir } }).status, 413);
+    // With explicit small bytes (overwriting/trimming to <=10MB) -> allowed
+    assert.equal(assertSafeWorkspaceWrite(bigFile, { paths: { companyDir }, bytes: 256 }).ok, true);
+
+    // DELETE /api/system/upgrade is guarded by privilegedWrite when workerTokens exist without masterToken
+    await new Promise((r) => app.server.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${app.server.address().port}`;
+    app.orchestrator.workerTokens.set("active-worker-tok", "ops-lead");
+    const anonDel = await fetch(`${base}/api/system/upgrade`, { method: "DELETE" });
+    assert.equal(anonDel.status, 401);
+  }
+});

@@ -1,6 +1,7 @@
 import { EMPLOYEE_STATUS } from "../domain/types.mjs";
 
 export const DEFAULT_MAX_IDLE_SELF_POLLS = 3;
+export const DEFAULT_SELF_POLL_TTL_MS = 60 * 60 * 1000;
 
 export function dailyWindow(times, now, catchUpMinutes = 60) {
   const local = new Date(now);
@@ -80,9 +81,10 @@ export class CircuitBreaker {
     return true;
   }
 
-  getSelfPollState(key) {
+  getSelfPollState(key, { now = Date.now(), ttlMs = DEFAULT_SELF_POLL_TTL_MS } = {}) {
     const cleanKey = String(key || "").trim();
-    if (!cleanKey) return { streak: 0, lastFingerprint: "", lastTaskId: null, tripped: false };
+    const blank = { streak: 0, lastFingerprint: "", lastTaskId: null, tripped: false, updatedAt: null };
+    if (!cleanKey) return blank;
     let state = this.selfPollStates.get(cleanKey);
     if (!state) {
       const raw = this.db?.getSchedulerState?.(`self_poll:${cleanKey}`);
@@ -92,19 +94,34 @@ export class CircuitBreaker {
           if (parsed && typeof parsed === "object") state = parsed;
         } catch {}
       }
-      state ||= { streak: 0, lastFingerprint: "", lastTaskId: null, tripped: false };
-      this.selfPollStates.set(cleanKey, state);
     }
+    if (!state) {
+      this.selfPollStates.set(cleanKey, { ...blank });
+      return blank;
+    }
+    const updatedMs = state.updatedAt ? Date.parse(state.updatedAt) : NaN;
+    if (Number.isFinite(ttlMs) && ttlMs > 0 && Number.isFinite(updatedMs) && now - updatedMs >= ttlMs) {
+      this.resetSelfPoll(cleanKey);
+      return blank;
+    }
+    this.selfPollStates.set(cleanKey, state);
     return { ...state };
   }
 
   recordSelfPollOutcome(
     key,
-    { hadOutput = false, fingerprint = "", taskId = null, maxIdlePolls = DEFAULT_MAX_IDLE_SELF_POLLS } = {}
+    {
+      hadOutput = false,
+      fingerprint = "",
+      taskId = null,
+      maxIdlePolls = DEFAULT_MAX_IDLE_SELF_POLLS,
+      now = Date.now(),
+      ttlMs = DEFAULT_SELF_POLL_TTL_MS,
+    } = {}
   ) {
     const cleanKey = String(key || "").trim();
     const limit = Math.max(1, Number(maxIdlePolls) || DEFAULT_MAX_IDLE_SELF_POLLS);
-    const prev = this.getSelfPollState(cleanKey);
+    const prev = this.getSelfPollState(cleanKey, { now, ttlMs });
     if (taskId && prev.lastTaskId === taskId) {
       return { ...prev, maxIdlePolls: limit, duplicate: true };
     }
@@ -114,7 +131,7 @@ export class CircuitBreaker {
       lastFingerprint: String(fingerprint || ""),
       lastTaskId: taskId || prev.lastTaskId || null,
       tripped: nextStreak >= limit,
-      updatedAt: new Date().toISOString(),
+      updatedAt: new Date(now).toISOString(),
     };
     if (cleanKey) {
       this.selfPollStates.set(cleanKey, next);
@@ -126,8 +143,18 @@ export class CircuitBreaker {
   resetSelfPoll(key) {
     const cleanKey = String(key || "").trim();
     if (!cleanKey) return;
-    const cleared = { streak: 0, lastFingerprint: "", lastTaskId: null, tripped: false, updatedAt: new Date().toISOString() };
+    const cleared = { streak: 0, lastFingerprint: "", lastTaskId: null, tripped: false, updatedAt: null };
     this.selfPollStates.set(cleanKey, cleared);
-    this.db?.setSchedulerState?.(`self_poll:${cleanKey}`, JSON.stringify(cleared));
+    this.db?.deleteSchedulerState?.(`self_poll:${cleanKey}`);
+  }
+
+  resetSelfPollsForRole(roleId) {
+    const cleanRole = String(roleId || "").trim();
+    if (!cleanRole) return;
+    const prefix = `${cleanRole}:`;
+    for (const k of [...this.selfPollStates.keys()]) {
+      if (k.startsWith(prefix)) this.selfPollStates.delete(k);
+    }
+    this.db?.deleteSchedulerStateByPrefix?.(`self_poll:${prefix}`);
   }
 }

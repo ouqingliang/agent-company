@@ -196,12 +196,24 @@ export class AutonomyScheduler {
     this.firingJobIds = new Set();
     this.pendingSelfPollTasks = new Map();
     this.lastSelfPollTaskByKey = new Map();
+    this._sseAttached = false;
     this._onSseEvent = (packet) => {
       if (packet?.type === "task_completed" && packet.data?.taskId) {
         this._handleSelfPollTaskSettled(packet.data.taskId);
       }
     };
+  }
+
+  _attachSseListener() {
+    if (this._sseAttached || this.orchestrator?.disposed) return;
     this.orchestrator?.on?.("sse", this._onSseEvent);
+    this._sseAttached = true;
+  }
+
+  _detachSseListener() {
+    if (!this._sseAttached) return;
+    this.orchestrator?.off?.("sse", this._onSseEvent);
+    this._sseAttached = false;
   }
 
   _maxIdleSelfPolls() {
@@ -247,7 +259,7 @@ export class AutonomyScheduler {
     const reason = `同目标自轮询连续 ${streak}/${maxIdlePolls} 次无实质新产出，已自动停止/取消该自轮询任务（请改用事件驱动 --when-file 或等空闲升级队列 co self-upgrade --wait）`;
     const cancelledIds = [];
     const cancelOne = (targetJob) => {
-      if (!targetJob || targetJob.status === "cancelled") return null;
+      if (!targetJob || targetJob.status !== "pending") return null;
       const updated = this.db.updateScheduledJob(targetJob.id, {
         status: "cancelled",
         lastError: reason,
@@ -261,7 +273,12 @@ export class AutonomyScheduler {
     const updatedJob = cancelOne(job) || this.db.getScheduledJob(job.id);
     for (const pending of this.db.listScheduledJobs({ status: "pending", limit: 200 })) {
       if (pending.id === job.id) continue;
-      if (pending.from_role === pending.to_role && !String(pending.watch_file || "").trim() && buildSelfPollKey(pending) === pollKey) {
+      if (
+        pending.from_role === pending.to_role &&
+        pending.schedule_type !== "daily" &&
+        !String(pending.watch_file || "").trim() &&
+        buildSelfPollKey(pending) === pollKey
+      ) {
         cancelOne(pending);
       }
     }
@@ -311,6 +328,7 @@ export class AutonomyScheduler {
   }
 
   start(pollMs = 15000) {
+    this._attachSseListener();
     if (this.timer) return;
     this.timer = setInterval(() => {
       this.checkWeeklyMaintenance();
@@ -323,9 +341,7 @@ export class AutonomyScheduler {
       clearInterval(this.timer);
       this.timer = null;
     }
-    if (this._onSseEvent) {
-      this.orchestrator?.off?.("sse", this._onSseEvent);
-    }
+    this._detachSseListener();
   }
 
   checkWeeklyMaintenance(now = new Date()) {
@@ -456,11 +472,13 @@ export class AutonomyScheduler {
 
       this.firingJobIds.add(job.id);
 
-      const isSelfPoll = job.from_role === job.to_role && !watchFile;
+      const isSelfPoll = job.from_role === job.to_role && !watchFile && job.schedule_type !== "daily";
       const pollKey = isSelfPoll ? buildSelfPollKey(job) : null;
       if (isSelfPoll && pollKey) {
+        this._attachSseListener();
         const maxIdlePolls = this._maxIdleSelfPolls();
-        let pollState = this.circuitBreaker.getSelfPollState(pollKey);
+        const nowMs = nowDate.getTime();
+        let pollState = this.circuitBreaker.getSelfPollState(pollKey, { now: nowMs });
         const prevTaskId = job.last_task_id || this.lastSelfPollTaskByKey.get(pollKey) || null;
         if (prevTaskId && prevTaskId !== pollState.lastTaskId) {
           const evalRes = this._evaluateSelfPollTask(prevTaskId, pollState.lastFingerprint);
@@ -470,6 +488,7 @@ export class AutonomyScheduler {
               fingerprint: evalRes.fingerprint,
               taskId: prevTaskId,
               maxIdlePolls,
+              now: nowMs,
             });
             this.pendingSelfPollTasks.delete(prevTaskId);
           }
