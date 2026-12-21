@@ -805,9 +805,12 @@ export async function wakeDelegationCaller(
         taskId: task?.id || null,
         content: note,
       });
-      if (inboxItemId) {
-        orch.db.markCeoInboxProcessed([inboxItemId]);
-        orch.broadcast("ceo_inbox_updated", { processedCount: 1 });
+      if (callerRoleId === "ceo" && inboxItemId) {
+        const item = orch.db.getCeoInboxItem(inboxItemId);
+        if (item && item.priority !== INBOX_PRIORITY.URGENT) {
+          orch.db.markCeoInboxProcessed([inboxItemId]);
+          orch.broadcast("ceo_inbox_updated", { processedCount: 1 });
+        }
       }
       orch.broadcast("stats_updated", orch.getCombinedStats());
       return { skippedStale: true, reason: staleReason };

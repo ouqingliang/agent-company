@@ -912,3 +912,160 @@ process.stdin.on("end", () => {
     assert.equal(anonDel.status, 401);
   }
 });
+
+test("R3 regressions: TTL/reset never resurrects stale prevTaskId, getSelfPollState stays clean, and stale non-CEO/urgent callbacks preserve CEO inbox", { skip: process.platform === "win32" }, async (t) => {
+  // 1) Self-poll TTL expiry (both `once` via lastSelfPollTaskByKey and >1h `interval` via job.last_task_id) & resetCircuitBreaker start clean at streak=0
+  {
+    const { companyDir, app } = makeCompany(t);
+    const idleCodex = path.join(companyDir, "r3-idle-codex");
+    fs.writeFileSync(
+      idleCodex,
+      `#!${process.execPath}
+process.stdin.resume();
+process.stdin.on("end", () => {
+  console.log(JSON.stringify({ type: "thread.started", thread_id: "r3-poll-th" }));
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "无新变化，继续等待" } }));
+  console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } }));
+});
+`,
+      { mode: 0o700 }
+    );
+    app.configStore.saveConfig({ defaultCwd: companyDir, runtimeDefaults: { codexBin: idleCodex } });
+    app.registry.saveRole({ id: "ceo", name: "CEO", tier: 1, reportsTo: "owner", runtime: "mock" });
+    app.registry.saveRole({ id: "platform-lead", name: "Platform", tier: 2, reportsTo: "ceo", runtime: "codex", model: "gpt-6.3-astra" });
+
+    // Cleanliness: missing getSelfPollState does not insert empty entries into selfPollStates Map
+    assert.equal(app.circuitBreaker.getSelfPollState("platform-lead:default:unknown").streak, 0);
+    assert.equal(app.circuitBreaker.selfPollStates.has("platform-lead:default:unknown"), false);
+
+    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    const twoHoursAgoIso = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    const backdateSelfPoll = (pollKey, taskIds) => {
+      const st = app.circuitBreaker.getSelfPollState(pollKey);
+      if (st.updatedAt) {
+        const aged = { ...st, updatedAt: twoHoursAgoIso };
+        app.circuitBreaker.selfPollStates.set(pollKey, aged);
+        app.db.setSchedulerState(`self_poll:${pollKey}`, JSON.stringify(aged));
+      }
+      for (const tid of taskIds) {
+        app.db.db.prepare("UPDATE tasks SET created_at = ?, updated_at = ? WHERE id = ?").run(twoHoursAgoIso, twoHoursAgoIso, tid);
+      }
+    };
+
+    // Case A: `once` chain trips, then >1h TTL expires (even with settled set cleared to simulate restart)
+    const onceTaskIds = [];
+    for (let i = 1; i <= 3; i++) {
+      app.db.createScheduledJob({
+        title: `R3等待窗口 #${i}`, fromRole: "platform-lead", toRole: "platform-lead",
+        description: "核查空闲", scheduleType: "once", runAt: pastIso,
+      });
+      const [fired] = await app.scheduler.checkScheduledJobs({ now: new Date() });
+      onceTaskIds.push(fired.taskId);
+      await app.orchestrator.waitForDrain();
+    }
+    backdateSelfPoll("platform-lead:default:r3等待窗口", onceTaskIds);
+    app.scheduler.settledSelfPollTaskIds.clear();
+
+    app.db.createScheduledJob({
+      title: "R3等待窗口 #4", fromRole: "platform-lead", toRole: "platform-lead",
+      description: "TTL过期后新第1次", scheduleType: "once", runAt: pastIso,
+    });
+    const [firedOnce] = await app.scheduler.checkScheduledJobs({ now: new Date() });
+    assert.equal(firedOnce.outcome, "triggered");
+    assert.equal(app.circuitBreaker.getSelfPollState("platform-lead:default:r3等待窗口").streak, 0, "expired prevTaskId must not resurrect streak before new run settles");
+    await app.orchestrator.waitForDrain();
+    assert.equal(app.circuitBreaker.getSelfPollState("platform-lead:default:r3等待窗口").streak, 1);
+
+    // Case B: Low-frequency >1h `interval` job via job.last_task_id never resurrects expired previous task
+    const slowInterval = app.db.createScheduledJob({
+      title: "低频每两小时核查", fromRole: "platform-lead", toRole: "platform-lead",
+      description: "两小时巡检", scheduleType: "interval", intervalSec: 7200, runAt: pastIso,
+    });
+    const [iv1] = await app.scheduler.checkScheduledJobs({ now: new Date() });
+    assert.equal(iv1.outcome, "triggered");
+    await app.orchestrator.waitForDrain();
+    backdateSelfPoll("platform-lead:default:低频每两小时核查", [iv1.taskId]);
+    app.scheduler.settledSelfPollTaskIds.clear();
+    app.db.updateScheduledJob(slowInterval.id, { runAt: pastIso });
+    const [iv2] = await app.scheduler.checkScheduledJobs({ now: new Date() });
+    assert.equal(iv2.outcome, "triggered");
+    assert.equal(app.circuitBreaker.getSelfPollState("platform-lead:default:低频每两小时核查").streak, 0);
+    await app.orchestrator.waitForDrain();
+    assert.equal(app.circuitBreaker.getSelfPollState("platform-lead:default:低频每两小时核查").streak, 1);
+
+    // Case C: Explicit resetCircuitBreaker(roleId) prevents stale job.last_task_id / lastSelfPollTaskByKey from resurrecting
+    const resetInterval = app.db.createScheduledJob({
+      title: "复位测试轮询", fromRole: "platform-lead", toRole: "platform-lead",
+      description: "复位前跑一次", scheduleType: "interval", intervalSec: 60, runAt: pastIso,
+    });
+    const [ri1] = await app.scheduler.checkScheduledJobs({ now: new Date() });
+    assert.equal(ri1.outcome, "triggered");
+    await app.orchestrator.waitForDrain();
+    app.orchestrator.resetCircuitBreaker("platform-lead");
+    app.scheduler.settledSelfPollTaskIds.clear(); // even across restart, persisted self_poll_reset_at blocks resurrection
+    app.db.updateScheduledJob(resetInterval.id, { runAt: pastIso });
+    const [ri2] = await app.scheduler.checkScheduledJobs({ now: new Date(Date.now() + 1000) });
+    assert.equal(ri2.outcome, "triggered");
+    assert.equal(app.circuitBreaker.getSelfPollState("platform-lead:default:复位测试轮询").streak, 0);
+    await app.orchestrator.waitForDrain();
+    assert.equal(app.circuitBreaker.getSelfPollState("platform-lead:default:复位测试轮询").streak, 1);
+  }
+
+  // 2) Stale callback inbox scoping: non-CEO (T2) or URGENT inbox items must NOT be silently marked processed
+  {
+    const { companyDir, app } = makeCompany(t);
+    const { orchestrator: orch, db } = app;
+    app.registry.saveRole({ id: "ceo", name: "CEO", tier: 1, reportsTo: "owner", runtime: "mock" });
+    app.registry.saveRole({ id: "ops-lead", name: "OpsLead", tier: 2, reportsTo: "ceo", runtime: "mock" });
+    app.registry.saveRole({ id: "ops-eng", name: "OpsEng", tier: 3, reportsTo: "ops-lead", runtime: "mock" });
+
+    // T2 stale callback with an URGENT CEO inbox item -> CEO inbox MUST stay unread
+    const failedT2Parent = db.createTask({
+      id: "r3-t2-failed-parent", title: "T2已中止主单", description: "p", createdBy: "ceo", assignedTo: "ops-lead",
+    });
+    db.updateTask(failedT2Parent.id, { status: TASK_STATUS.FAILED, resultSummary: "已中止: 取消" });
+    const t3Child = db.createTask({
+      id: "r3-t3-child", parentId: failedT2Parent.id, title: "T3子单", description: "c", createdBy: "ops-lead", assignedTo: "ops-eng",
+    });
+    const urgentFromT3 = db.addCeoInboxItem({
+      fromRole: "ops-eng", taskId: t3Child.id, priority: "urgent", title: "[异步派单紧急] P0告警", summary: "紧急升级",
+    });
+    const resT2 = await wakeDelegationCaller(orch, {
+      callerRoleId: "ops-lead", sourceCallerRole: "ops-lead", toRole: "ops-eng", task: t3Child,
+      cwd: companyDir, depth: 1, status: TASK_STATUS.DONE, summary: "含紧急升级", inboxItemId: urgentFromT3.id,
+    });
+    assert.equal(resT2?.skippedStale, true);
+    assert.equal(db.getCeoInboxItem(urgentFromT3.id).status, "unread", "non-CEO stale callback must NOT mark CEO urgent inbox processed");
+
+    // CEO stale callback with URGENT inbox item -> also stays unread for CEO review; ROUTINE item -> marked processed
+    const failedCeoParent = db.createTask({
+      id: "r3-ceo-failed-parent", title: "CEO已中止主单", description: "p", createdBy: "owner", assignedTo: "ceo",
+    });
+    db.updateTask(failedCeoParent.id, { status: TASK_STATUS.FAILED, resultSummary: "已中止: 取消" });
+    const t2UrgentChild = db.createTask({
+      id: "r3-t2-urgent-child", parentId: failedCeoParent.id, title: "T2紧急子单", description: "c", createdBy: "ceo", assignedTo: "ops-lead",
+    });
+    const ceoUrgentInbox = db.addCeoInboxItem({
+      fromRole: "ops-lead", taskId: t2UrgentChild.id, priority: "urgent", title: "[异步派单紧急] P0阻塞", summary: "紧急",
+    });
+    const resCeoUrgent = await wakeDelegationCaller(orch, {
+      callerRoleId: "ceo", sourceCallerRole: "ceo", toRole: "ops-lead", task: t2UrgentChild,
+      cwd: companyDir, depth: 0, status: TASK_STATUS.DONE, summary: "紧急", inboxItemId: ceoUrgentInbox.id,
+    });
+    assert.equal(resCeoUrgent?.skippedStale, true);
+    assert.equal(db.getCeoInboxItem(ceoUrgentInbox.id).status, "unread", "CEO stale callback must NOT silence URGENT inbox item");
+
+    const t2RoutineChild = db.createTask({
+      id: "r3-t2-routine-child", parentId: failedCeoParent.id, title: "T2常规子单", description: "c", createdBy: "ceo", assignedTo: "ops-lead",
+    });
+    const ceoRoutineInbox = db.addCeoInboxItem({
+      fromRole: "ops-lead", taskId: t2RoutineChild.id, priority: "routine", title: "[异步派单完成] 常规项", summary: "done",
+    });
+    const resCeoRoutine = await wakeDelegationCaller(orch, {
+      callerRoleId: "ceo", sourceCallerRole: "ceo", toRole: "ops-lead", task: t2RoutineChild,
+      cwd: companyDir, depth: 0, status: TASK_STATUS.DONE, summary: "done", inboxItemId: ceoRoutineInbox.id,
+    });
+    assert.equal(resCeoRoutine?.skippedStale, true);
+    assert.equal(db.getCeoInboxItem(ceoRoutineInbox.id).status, "processed", "CEO stale callback settles routine inbox item");
+  }
+});

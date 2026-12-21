@@ -5,7 +5,7 @@ import { EMPLOYEE_STATUS, TASK_STATUS } from "../domain/types.mjs";
 import { defaultRoleSessionId } from "../storage/database.mjs";
 import { buildCompanyEnv, resolveCompanyWorkDir } from "../config/company-config.mjs";
 import { hasSensitiveCredentialSegment } from "../core/file-guard.mjs";
-import { dailyWindow, DEFAULT_MAX_IDLE_SELF_POLLS } from "../execution/circuit-breaker.mjs";
+import { dailyWindow, DEFAULT_MAX_IDLE_SELF_POLLS, DEFAULT_SELF_POLL_TTL_MS } from "../execution/circuit-breaker.mjs";
 import { bindPrecheckDb, ensureCompanyChecksFresh, hasPendingLessonDelta, runPrecheck } from "./prechecks.mjs";
 
 const NO_PROGRESS_SUMMARY_RE = /(?:仍在运行|仍有在途|未空闲|等待空闲|暂无新进展|暂无进展|无新变化|无变化|继续等待|继续轮询|稍后重试|尚未完成|仍在进行|still running|no new changes|waiting for idle|no progress)/i;
@@ -196,6 +196,7 @@ export class AutonomyScheduler {
     this.firingJobIds = new Set();
     this.pendingSelfPollTasks = new Map();
     this.lastSelfPollTaskByKey = new Map();
+    this.settledSelfPollTaskIds = new Set();
     this._sseAttached = false;
     this._onSseEvent = (packet) => {
       if (packet?.type === "task_completed" && packet.data?.taskId) {
@@ -299,6 +300,15 @@ export class AutonomyScheduler {
     return { jobId: job.id, outcome: "stopped_self_poll", reason, streak, cancelledIds, job: updatedJob };
   }
 
+  _markSelfPollTaskSettled(taskId) {
+    if (!taskId) return;
+    this.settledSelfPollTaskIds.add(taskId);
+    if (this.settledSelfPollTaskIds.size > 500) {
+      const oldest = this.settledSelfPollTaskIds.values().next().value;
+      if (oldest) this.settledSelfPollTaskIds.delete(oldest);
+    }
+  }
+
   _handleSelfPollTaskSettled(taskId) {
     const meta = this.pendingSelfPollTasks.get(taskId);
     if (!meta) return null;
@@ -314,6 +324,7 @@ export class AutonomyScheduler {
       taskId,
       maxIdlePolls,
     });
+    this._markSelfPollTaskSettled(taskId);
     if (!recorded.duplicate && recorded.tripped) {
       const job = this.db.getScheduledJob(jobId);
       if (job) return this._tripSelfPollStopLoss(job, pollKey, recorded.streak, maxIdlePolls);
@@ -481,16 +492,32 @@ export class AutonomyScheduler {
         let pollState = this.circuitBreaker.getSelfPollState(pollKey, { now: nowMs });
         const prevTaskId = job.last_task_id || this.lastSelfPollTaskByKey.get(pollKey) || null;
         if (prevTaskId && prevTaskId !== pollState.lastTaskId) {
-          const evalRes = this._evaluateSelfPollTask(prevTaskId, pollState.lastFingerprint);
-          if (evalRes.ready) {
-            pollState = this.circuitBreaker.recordSelfPollOutcome(pollKey, {
-              hadOutput: evalRes.hadOutput,
-              fingerprint: evalRes.fingerprint,
-              taskId: prevTaskId,
-              maxIdlePolls,
-              now: nowMs,
-            });
+          const prevTask = this.db.getTask(prevTaskId);
+          const prevDoneMs = prevTask ? Date.parse(prevTask.updated_at || prevTask.created_at) : NaN;
+          const resetAtMs = this.circuitBreaker.getSelfPollResetAt(job.from_role);
+          const expiredOrSuperseded =
+            !prevTask ||
+            this.settledSelfPollTaskIds.has(prevTaskId) ||
+            (Number.isFinite(prevDoneMs) && nowMs - prevDoneMs >= DEFAULT_SELF_POLL_TTL_MS) ||
+            (resetAtMs > 0 && Number.isFinite(prevDoneMs) && prevDoneMs <= resetAtMs);
+          if (expiredOrSuperseded) {
+            if (this.lastSelfPollTaskByKey.get(pollKey) === prevTaskId) {
+              this.lastSelfPollTaskByKey.delete(pollKey);
+            }
             this.pendingSelfPollTasks.delete(prevTaskId);
+          } else {
+            const evalRes = this._evaluateSelfPollTask(prevTaskId, pollState.lastFingerprint);
+            if (evalRes.ready) {
+              pollState = this.circuitBreaker.recordSelfPollOutcome(pollKey, {
+                hadOutput: evalRes.hadOutput,
+                fingerprint: evalRes.fingerprint,
+                taskId: prevTaskId,
+                maxIdlePolls,
+                now: nowMs,
+              });
+              this._markSelfPollTaskSettled(prevTaskId);
+              this.pendingSelfPollTasks.delete(prevTaskId);
+            }
           }
         }
         if (pollState.tripped || pollState.streak >= maxIdlePolls) {

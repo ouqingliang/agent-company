@@ -23,6 +23,7 @@ export class CircuitBreaker {
     this.db = db;
     this.cooldowns = new Map();
     this.selfPollStates = new Map();
+    this.selfPollResetAt = new Map();
   }
 
   assertCanRun({ role, state, depth = 0 }) {
@@ -95,10 +96,7 @@ export class CircuitBreaker {
         } catch {}
       }
     }
-    if (!state) {
-      this.selfPollStates.set(cleanKey, { ...blank });
-      return blank;
-    }
+    if (!state) return blank;
     const updatedMs = state.updatedAt ? Date.parse(state.updatedAt) : NaN;
     if (Number.isFinite(ttlMs) && ttlMs > 0 && Number.isFinite(updatedMs) && now - updatedMs >= ttlMs) {
       this.resetSelfPoll(cleanKey);
@@ -143,12 +141,23 @@ export class CircuitBreaker {
   resetSelfPoll(key) {
     const cleanKey = String(key || "").trim();
     if (!cleanKey) return;
-    const cleared = { streak: 0, lastFingerprint: "", lastTaskId: null, tripped: false, updatedAt: null };
-    this.selfPollStates.set(cleanKey, cleared);
+    this.selfPollStates.delete(cleanKey);
     this.db?.deleteSchedulerState?.(`self_poll:${cleanKey}`);
   }
 
-  resetSelfPollsForRole(roleId) {
+  getSelfPollResetAt(roleId) {
+    const cleanRole = String(roleId || "").trim();
+    if (!cleanRole) return 0;
+    if (this.selfPollResetAt.has(cleanRole)) {
+      return this.selfPollResetAt.get(cleanRole) || 0;
+    }
+    const raw = Number(this.db?.getSchedulerState?.(`self_poll_reset_at:${cleanRole}`));
+    const ts = Number.isFinite(raw) && raw > 0 ? raw : 0;
+    if (ts > 0) this.selfPollResetAt.set(cleanRole, ts);
+    return ts;
+  }
+
+  resetSelfPollsForRole(roleId, { now = Date.now() } = {}) {
     const cleanRole = String(roleId || "").trim();
     if (!cleanRole) return;
     const prefix = `${cleanRole}:`;
@@ -156,5 +165,8 @@ export class CircuitBreaker {
       if (k.startsWith(prefix)) this.selfPollStates.delete(k);
     }
     this.db?.deleteSchedulerStateByPrefix?.(`self_poll:${prefix}`);
+    const ts = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+    this.selfPollResetAt.set(cleanRole, ts);
+    this.db?.setSchedulerState?.(`self_poll_reset_at:${cleanRole}`, String(ts));
   }
 }
