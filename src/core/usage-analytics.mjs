@@ -30,7 +30,7 @@ export function toUsageDateKey(iso, timeZone = DEFAULT_USAGE_TIMEZONE) {
   return getDateFormatter(timeZone).format(new Date(ms));
 }
 
-function parseBound(raw, { isEnd = false } = {}) {
+function parseBound(raw) {
   const value = String(raw || "").trim();
   if (!value) return null;
   if (DATE_KEY_RE.test(value)) {
@@ -42,7 +42,7 @@ function parseBound(raw, { isEnd = false } = {}) {
   }
   const ms = Date.parse(value);
   if (!Number.isFinite(ms)) return { invalid: true, raw: value };
-  return { kind: "ts", ms, raw: value, isEnd };
+  return { kind: "ts", ms, raw: value };
 }
 
 function addDays(dateKey, days) {
@@ -53,9 +53,10 @@ function addDays(dateKey, days) {
 
 function listDateKeys(minDate, maxDate, maxSpan = 366) {
   if (!minDate || !maxDate || minDate > maxDate) return [];
+  const floorStart = addDays(maxDate, -(maxSpan - 1));
   const out = [];
-  let cursor = minDate;
-  while (cursor <= maxDate && out.length < maxSpan) {
+  let cursor = minDate < floorStart ? floorStart : minDate;
+  while (cursor <= maxDate) {
     out.push(cursor);
     cursor = addDays(cursor, 1);
   }
@@ -152,9 +153,15 @@ export function computeRunDeltas(rows, { timeZone = DEFAULT_USAGE_TIMEZONE } = {
     let legacyChainId = null;
 
     if (!isCumulativeCodex) {
-      // Delta runtimes (antigravity-cli, pi, ...): cache_read_tokens is SEPARATE from input_tokens.
-      uncachedInputTokens = curIn;
-      cacheReadTokens = hasCache ? curCache : 0;
+      if (runtime === "codex") {
+        // Codex delta rows keep subset semantics: cache_read_tokens is a subset of input_tokens.
+        cacheReadTokens = hasCache ? Math.min(curIn, curCache) : 0;
+        uncachedInputTokens = hasCache ? Math.max(0, curIn - cacheReadTokens) : curIn;
+      } else {
+        // Other delta runtimes (antigravity-cli, pi, ...): cache_read_tokens is SEPARATE from input_tokens.
+        uncachedInputTokens = curIn;
+        cacheReadTokens = hasCache ? curCache : 0;
+      }
       outputTokens = curOut;
       cacheKnown = hasCache;
     } else if (curIn > 0 || curOut > 0) {
@@ -185,7 +192,7 @@ export function computeRunDeltas(rows, { timeZone = DEFAULT_USAGE_TIMEZONE } = {
           lastBySession.set(sid, {
             in: curIn,
             out: curOut,
-            cache: hasCache ? curCache : prev.cache,
+            cache: hasCache ? curCache : null,
           });
         }
       } else {
@@ -215,7 +222,7 @@ export function computeRunDeltas(rows, { timeZone = DEFAULT_USAGE_TIMEZONE } = {
           }
           best.in = curIn;
           best.out = curOut;
-          if (hasCache) best.cache = curCache;
+          best.cache = hasCache ? curCache : null;
           legacyChainId = best.chainId;
         } else {
           legacyChainSeq += 1;
@@ -270,8 +277,8 @@ export function computeRunDeltas(rows, { timeZone = DEFAULT_USAGE_TIMEZONE } = {
 
 export function aggregateUsage(rows, options = {}) {
   const timeZone = options.timeZone || DEFAULT_USAGE_TIMEZONE;
-  const fromBound = parseBound(options.from, { isEnd: false });
-  const toBound = parseBound(options.to, { isEnd: true });
+  const fromBound = parseBound(options.from);
+  const toBound = parseBound(options.to);
   if (fromBound?.invalid) {
     const err = new Error(`无效的起始日期 from: ${fromBound.raw}`);
     err.status = 400;

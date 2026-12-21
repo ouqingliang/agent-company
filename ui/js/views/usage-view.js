@@ -132,10 +132,14 @@ function buildTrendSvg(daily, metric, width) {
         let yTop = pad.top + plotH;
         for (let sIdx = 0; sIdx < segs.length; sIdx++) {
           const seg = segs[sIdx];
+          const prevYTop = yTop;
           const h = Math.max(1, (seg.val / maxVal) * plotH);
           yTop -= h;
+          const clampedY = Math.max(pad.top, yTop);
+          const clampedH = Math.max(0, prevYTop - clampedY);
+          if (clampedH <= 0) break;
           const isTop = sIdx === segs.length - 1;
-          barMarkup += `<rect x="${x.toFixed(1)}" y="${Math.max(pad.top, yTop).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.min(h, pad.top + plotH).toFixed(1)}" rx="${isTop ? 3 : 0}" class="usage-bar ${seg.key}" />`;
+          barMarkup += `<rect x="${x.toFixed(1)}" y="${clampedY.toFixed(1)}" width="${barW.toFixed(1)}" height="${clampedH.toFixed(1)}" rx="${isTop ? 3 : 0}" class="usage-bar ${seg.key}" />`;
         }
       } else {
         const h = Math.max(2, (v / maxVal) * plotH);
@@ -275,7 +279,7 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
     });
     target?.classList.add("is-hovered");
 
-    const estBadge = day.legacyEstimatedRuns > 0 ? `<span class="usage-tip-est">含 ${day.legacyEstimatedRuns} 条历史去重估算</span>` : "";
+    const estBadge = day.legacyEstimatedRuns > 0 ? `<span class="usage-tip-est">含 ${esc(fmtExact(day.legacyEstimatedRuns))} 条历史去重估算</span>` : "";
     tooltip.innerHTML = `
       <div class="usage-tip-head"><strong>${esc(day.date)}</strong>${estBadge}</div>
       <div class="usage-tip-row"><span>总 Token</span><b>${esc(fmtExact(day.totalTokens))}</b></div>

@@ -231,10 +231,78 @@ test("GET /api/usage respects auth guard, returns aggregated JSON, and serves sh
   });
   assert.equal(badRes.status, 400);
 
+  const badToRes = await fetch(`${base}/api/usage?to=2026-02-30`, {
+    headers: { Authorization: "Bearer test-usage-token" },
+  });
+  assert.equal(badToRes.status, 400);
+
+  app.orchestrator.workerTokens.set("worker-usage-token", { roleId: "platform-dev" });
+  const workerRes = await fetch(`${base}/api/usage`, {
+    headers: { Authorization: "Bearer worker-usage-token" },
+  });
+  assert.equal(workerRes.status, 403);
+
   const sharedRes = await fetch(`${base}/src/shared/usage-model.mjs`);
   assert.equal(sharedRes.status, 200);
   assert.deepEqual(
     Buffer.from(await sharedRes.arrayBuffer()),
     fs.readFileSync(path.resolve(import.meta.dirname, "../src/shared/usage-model.mjs"))
   );
+});
+
+test("codex delta rows apply subset cache semantics without double counting", () => {
+  const rows = [
+    makeRow({ rowid: 1, runtime: "codex", token_accounting: "delta", model: "gpt-6.3-astra", input_tokens: 1000, cache_read_tokens: 900, output_tokens: 80 }),
+    makeRow({ rowid: 2, runtime: "codex", token_accounting: "delta", model: "gpt-6.3-astra", input_tokens: 500, cache_read_tokens: null, output_tokens: 20 }),
+    makeRow({ rowid: 3, runtime: "codex", token_accounting: "delta", model: "gpt-6.3-astra", input_tokens: 200, cache_read_tokens: 250, output_tokens: 10 }),
+  ];
+  const data = aggregateUsage(rows);
+  // Row 1: uncached=100, cache=900, out=80 (covered)
+  // Row 2: uncached=500, cache=0, out=20 (not covered -> excluded from hit rate)
+  // Row 3: clamped cache=200, uncached=0, out=10 (covered)
+  assert.equal(data.summary.uncachedInputTokens, 600);
+  assert.equal(data.summary.cacheReadTokens, 1100);
+  assert.equal(data.summary.outputTokens, 110);
+  assert.equal(data.summary.totalTokens, 1810);
+  assert.equal(data.summary.cacheCoveredRuns, 2);
+  assert.ok(Math.abs(data.summary.cacheHitRate - 1100 / 1200) < 1e-9);
+});
+
+test("codex cumulative mid-stream NULL cache clears baseline for both session_id and legacy chain", () => {
+  const rows = [
+    // With session_id: tracked -> NULL -> tracked
+    makeRow({ rowid: 1, runtime: "codex", session_id: "s-gap", model: "gpt-6.3-astra", input_tokens: 1000, cache_read_tokens: 800, output_tokens: 100, started_at: "2026-12-10T01:00:00.000Z" }),
+    makeRow({ rowid: 2, runtime: "codex", session_id: "s-gap", model: "gpt-6.3-astra", input_tokens: 2000, cache_read_tokens: null, output_tokens: 200, started_at: "2026-12-10T02:00:00.000Z" }),
+    makeRow({ rowid: 3, runtime: "codex", session_id: "s-gap", model: "gpt-6.3-astra", input_tokens: 2500, cache_read_tokens: 2200, output_tokens: 250, started_at: "2026-12-10T03:00:00.000Z" }),
+    makeRow({ rowid: 4, runtime: "codex", session_id: "s-gap", model: "gpt-6.3-astra", input_tokens: 3500, cache_read_tokens: 3100, output_tokens: 300, started_at: "2026-12-10T04:00:00.000Z" }),
+    // Legacy without session_id: tracked -> NULL -> tracked
+    makeRow({ rowid: 5, runtime: "codex", session_id: "", model: "gpt-6.2-sol", input_tokens: 1000, cache_read_tokens: 700, output_tokens: 50, started_at: "2026-12-01T01:00:00.000Z" }),
+    makeRow({ rowid: 6, runtime: "codex", session_id: "", model: "gpt-6.2-sol", input_tokens: 1800, cache_read_tokens: null, output_tokens: 90, started_at: "2026-12-01T02:00:00.000Z" }),
+    makeRow({ rowid: 7, runtime: "codex", session_id: "", model: "gpt-6.2-sol", input_tokens: 2300, cache_read_tokens: 2000, output_tokens: 120, started_at: "2026-12-01T03:00:00.000Z" }),
+    makeRow({ rowid: 8, runtime: "codex", session_id: "", model: "gpt-6.2-sol", input_tokens: 3300, cache_read_tokens: 2900, output_tokens: 160, started_at: "2026-12-01T04:00:00.000Z" }),
+  ];
+
+  const data = aggregateUsage(rows);
+  // Row 3 & row 7 must NOT borrow row 1 / row 5 cache baselines across the NULL gap (only rows 1, 4, 5, 8 are covered).
+  assert.equal(data.summary.cacheCoveredRuns, 4);
+  // s-gap cache: row1(800) + row4(900) = 1700; legacy cache: row5(700) + row8(900) = 1600
+  assert.equal(data.summary.cacheReadTokens, 3300);
+  // Total input = 3500 + 3300 = 6800
+  assert.equal(data.summary.uncachedInputTokens + data.summary.cacheReadTokens, 6800);
+  // Covered denom = row1(1000) + row4(1000) + row5(1000) + row8(1000) = 4000
+  assert.ok(Math.abs(data.summary.cacheHitRate - 3300 / 4000) < 1e-9);
+});
+
+test("daily trend keeps the latest 366 days when span exceeds 366 days", () => {
+  const rows = [
+    makeRow({ rowid: 1, input_tokens: 100, output_tokens: 10, started_at: "2025-01-01T04:00:00.000Z" }),
+    makeRow({ rowid: 2, input_tokens: 200, output_tokens: 20, started_at: "2026-12-21T04:00:00.000Z" }),
+  ];
+  const data = aggregateUsage(rows);
+  assert.equal(data.daily.length, 366);
+  assert.equal(data.daily[0].date, "2025-12-21");
+  assert.equal(data.daily.at(-1).date, "2026-12-21");
+  assert.equal(data.daily.at(-1).totalTokens, 220);
+  // Summary still reflects all matching runs.
+  assert.equal(data.summary.runs, 2);
 });
