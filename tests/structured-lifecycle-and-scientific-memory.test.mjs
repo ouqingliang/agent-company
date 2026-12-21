@@ -1,0 +1,632 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { DatabaseSync } from "node:sqlite";
+import { createCompanyApp } from "../src/server.mjs";
+import {
+  MemoryStore,
+  computeAccessReinforcement,
+  computeTimeDecay,
+  parseMemoryFrontmatter,
+} from "../src/memory/memory-store.mjs";
+import {
+  buildResumeRoleAnchor,
+  buildRoleSystemPrompt,
+  formatActiveSubtasksSection,
+} from "../src/execution/prompt-builder.mjs";
+import { BARRIER_TRIGGER_MODE, TASK_STATUS } from "../src/domain/types.mjs";
+
+const execFileAsync = promisify(execFile);
+const CO_BIN = path.resolve(import.meta.dirname, "../bin/co.mjs");
+
+for (const key of Object.keys(process.env)) {
+  if (key === "PORT" || key.startsWith("AGENT_COMPANY_")) delete process.env[key];
+}
+
+function makeCompany(t, opts = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lifecycle-mem-"));
+  const companyDir = path.join(root, "hq");
+  fs.mkdirSync(companyDir, { recursive: true });
+  const app = createCompanyApp({ companyDir, startBackground: false, ...opts });
+  t.after(async () => {
+    try {
+      for (const r of app.registry.list()) app.orchestrator.abortRoleRun(r.id, { cascade: false });
+      await app.orchestrator.waitForDrain();
+    } catch {}
+    await app.close();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+  });
+  const write = (rel, content) => {
+    const full = path.join(companyDir, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content, "utf8");
+    return full;
+  };
+  return { root, companyDir, app, write };
+}
+
+async function startServerWithRoles(t, roles = []) {
+  const ctx = makeCompany(t);
+  const { app, write, companyDir } = ctx;
+  const token = "lifecycle-test-token";
+  write(".env.local", `AGENT_COMPANY_AUTH_TOKEN=${token}\n`);
+  for (const spec of roles) {
+    app.registry.saveRole({ runtime: "mock", defaultDir: companyDir, ...spec });
+  }
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  const api = (method, p, body = undefined, caller = "ceo") =>
+    fetch(base + p, {
+      method,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`,
+        "x-caller-role": caller,
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+  const cli = (args, { caller = "ceo", taskId = "", cwd = companyDir } = {}) =>
+    execFileAsync(process.execPath, [CO_BIN, ...args], {
+      cwd,
+      env: {
+        ...process.env,
+        AGENT_COMPANY_URL: base,
+        AGENT_COMPANY_AUTH_TOKEN: token,
+        AGENT_COMPANY_CALLER_ROLE: caller,
+        ...(taskId ? { AGENT_COMPANY_TASK_ID: taskId } : {}),
+      },
+    });
+  return { ...ctx, token, base, api, cli };
+}
+
+test("1. Zero-noise on-demand active subtasks injection (0 chars when empty; full tree details when active)", async (t) => {
+  const { app, companyDir, write } = makeCompany(t);
+  const role = { id: "ceo", name: "CEO", tier: 1, reportsTo: "owner" };
+  const baseArgs = { role, companyConfig: { name: "HQ" }, cwd: companyDir, directReports: [] };
+
+  // Empty activeSubtasks -> strictly 0 characters injected in both cold and resumed prompts
+  assert.equal(formatActiveSubtasksSection([]), "");
+  assert.equal(
+    buildRoleSystemPrompt({ ...baseArgs }),
+    buildRoleSystemPrompt({ ...baseArgs, activeSubtasks: [] })
+  );
+  assert.equal(
+    buildResumeRoleAnchor({ ...baseArgs }),
+    buildResumeRoleAnchor({ ...baseArgs, activeSubtasks: [] })
+  );
+
+  // Active subtasks -> includes ID, assignedTo, title, status, elapsed duration, and CLI hints
+  const section = formatActiveSubtasksSection([
+    { id: "task-child-1", assignedTo: "platform-lead", title: "重构调度器", status: "running", elapsedSec: 125, treeDepth: 0 },
+    { id: "task-grand-1", assignedTo: "platform-dev", title: "编写回归单测", status: "queued", elapsedSec: 18, treeDepth: 1 },
+  ]);
+  assert.match(section, /\[名下在途子任务 \(2\)\]/);
+  assert.match(section, /- task-child-1 \| platform-lead \| 重构调度器 \| running · 已运行 2m5s/);
+  assert.match(section, /  - task-grand-1 \| platform-dev \| 编写回归单测 \| queued · 等待 18s/);
+  assert.match(section, /co task children/);
+  assert.match(section, /co abort --children/);
+
+  // Real orchestrator prompt capture via fake codex driver:
+  if (process.platform !== "win32") {
+    const receivedFile = path.join(companyDir, "captured-prompt.txt");
+    const driver = write(
+      "capture-codex.cjs",
+      `#!${process.execPath}
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(receivedFile)}, fs.readFileSync(0));
+console.log(JSON.stringify({ type: "thread.started", thread_id: "inj-th-1" }));
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "ok" } }));
+console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } }));
+`
+    );
+    fs.chmodSync(driver, 0o755);
+    app.configStore.saveConfig({ defaultCwd: companyDir, runtimeDefaults: { codexBin: driver } });
+    app.registry.saveRole({ id: "ceo", name: "CEO", tier: 1, reportsTo: "owner", runtime: "codex", defaultDir: companyDir });
+    app.registry.saveRole({ id: "platform-lead", name: "平台总监", tier: 2, reportsTo: "ceo", runtime: "mock", defaultDir: companyDir });
+    app.registry.saveRole({ id: "platform-dev", name: "平台研发", tier: 3, reportsTo: "platform-lead", runtime: "mock", defaultDir: companyDir });
+
+    // Turn 1: no active children -> 0 injection
+    await app.orchestrator.executeRoleRun({ roleId: "ceo", prompt: "巡检1" });
+    const promptEmpty = fs.readFileSync(receivedFile, "utf8");
+    assert.doesNotMatch(promptEmpty, /名下在途子任务/);
+
+    // Create an active child + active grandchild under CEO
+    const child = app.db.createTask({
+      id: "task-live-child",
+      title: "在途子任务A",
+      description: "desc",
+      createdBy: "ceo",
+      assignedTo: "platform-lead",
+    });
+    app.db.updateTask(child.id, { status: TASK_STATUS.RUNNING });
+    app.db.createTask({
+      id: "task-live-grand",
+      parentId: child.id,
+      title: "在途孙任务B",
+      description: "desc",
+      createdBy: "platform-lead",
+      assignedTo: "platform-dev",
+    });
+
+    // Turn 2 (resumed): injects both child and grandchild into resume anchor
+    await app.orchestrator.executeRoleRun({ roleId: "ceo", prompt: "巡检2" });
+    const promptWithChildren = fs.readFileSync(receivedFile, "utf8");
+    assert.match(promptWithChildren, /\[名下在途子任务 \(2\)\]/);
+    assert.match(promptWithChildren, /task-live-child \| platform-lead \| 在途子任务A \| running/);
+    assert.match(promptWithChildren, /task-live-grand \| platform-dev \| 在途孙任务B \| queued/);
+  }
+});
+
+test("2. co task children / co task mine & GET /api/tasks/children filtering and permission boundaries", async (t) => {
+  const { app, api, cli } = await startServerWithRoles(t, [
+    { id: "ceo", name: "CEO", tier: 1, reportsTo: "owner" },
+    { id: "platform-lead", name: "平台总监", tier: 2, reportsTo: "ceo" },
+    { id: "platform-dev", name: "平台研发", tier: 3, reportsTo: "platform-lead" },
+    { id: "ops-lead", name: "运维总监", tier: 2, reportsTo: "ceo" },
+    { id: "ops-dev", name: "运维专员", tier: 3, reportsTo: "ops-lead" },
+  ]);
+  const { db } = app;
+
+  const rootTask = db.createTask({ id: "task-root", title: "CEO主单", description: "r", createdBy: "owner", assignedTo: "ceo" });
+  db.updateTask(rootTask.id, { status: TASK_STATUS.RUNNING });
+
+  const c1 = db.createTask({ id: "task-c1", parentId: rootTask.id, title: "平台改造", description: "c1", createdBy: "ceo", assignedTo: "platform-lead" });
+  db.updateTask(c1.id, { status: TASK_STATUS.RUNNING });
+  const g1 = db.createTask({ id: "task-g1", parentId: c1.id, title: "写单测", description: "g1", createdBy: "platform-lead", assignedTo: "platform-dev" });
+  const cDone = db.createTask({ id: "task-cdone", parentId: rootTask.id, title: "已完结子单", description: "done", createdBy: "ceo", assignedTo: "ops-lead" });
+  db.updateTask(cDone.id, { status: TASK_STATUS.DONE, resultSummary: "ok" });
+
+  // CEO `co task children` (default active only) sees c1 + g1 (nested depth 0, 1), excludes cDone
+  const ceoDefault = JSON.parse((await cli(["task", "children", "--json"], { caller: "ceo" })).stdout);
+  assert.deepEqual(ceoDefault.tasks.map((x) => [x.id, x.treeDepth]), [["task-c1", 0], ["task-g1", 1]]);
+
+  // Alias `co task mine` matches identically and prints human tree
+  const mineText = (await cli(["task", "mine"], { caller: "ceo" })).stdout;
+  assert.match(mineText, /\[RUNNING\] task-c1 \| ceo -> platform-lead \| 平台改造/);
+  assert.match(mineText, /  \[QUEUED\] task-g1 \| platform-lead -> platform-dev \| 写单测/);
+  assert.doesNotMatch(mineText, /task-cdone/);
+
+  // `--parent` + `--all` includes terminal history
+  const byParentAll = JSON.parse((await cli(["task", "children", "--parent", rootTask.id, "--all", "--json"], { caller: "ceo" })).stdout);
+  assert.deepEqual(byParentAll.tasks.map((x) => x.id).sort(), ["task-c1", "task-cdone", "task-g1"]);
+
+  // `--role platform-lead`
+  const leadOwned = JSON.parse((await cli(["task", "children", "--role", "platform-lead", "--json"], { caller: "ceo" })).stdout);
+  assert.deepEqual(leadOwned.tasks.map((x) => x.id), ["task-g1"]);
+
+  // Permission boundaries:
+  // T2 platform-lead can inspect own role & direct T3 platform-dev, but NOT ops-lead or ceo's rootTask
+  assert.equal((await api("GET", "/api/tasks/children?role=platform-lead", undefined, "platform-lead")).status, 200);
+  assert.equal((await api("GET", "/api/tasks/children?role=platform-dev", undefined, "platform-lead")).status, 200);
+  assert.equal((await api("GET", "/api/tasks/children?role=ops-lead", undefined, "platform-lead")).status, 403);
+  assert.equal((await api("GET", `/api/tasks/children?parent=${rootTask.id}`, undefined, "platform-lead")).status, 403);
+  // T2 platform-lead CAN inspect children of c1 (assigned to platform-lead)
+  assert.equal((await api("GET", `/api/tasks/children?parent=${c1.id}`, undefined, "platform-lead")).status, 200);
+
+  // T3 platform-dev can inspect own role, NOT platform-lead or ops-lead or c1
+  assert.equal((await api("GET", "/api/tasks/children?role=platform-dev", undefined, "platform-dev")).status, 200);
+  assert.equal((await api("GET", "/api/tasks/children?role=platform-lead", undefined, "platform-dev")).status, 403);
+  assert.equal((await api("GET", `/api/tasks/children?parent=${c1.id}`, undefined, "platform-dev")).status, 403);
+});
+
+test("3. co abort --children & cascade abort (running, queued withdrawal, cycle safety, permissions, independent preservation)", async (t) => {
+  const { app, api, cli } = await startServerWithRoles(t, [
+    { id: "ceo", name: "CEO", tier: 1, reportsTo: "owner", maxConcurrency: 2 },
+    { id: "platform-lead", name: "平台总监", tier: 2, reportsTo: "ceo", maxConcurrency: 2 },
+    { id: "platform-dev", name: "平台研发", tier: 3, reportsTo: "platform-lead", maxConcurrency: 2 },
+    { id: "ops-lead", name: "运维总监", tier: 2, reportsTo: "ceo", maxConcurrency: 2 },
+  ]);
+  const { orchestrator: orch, db } = app;
+
+  // 3a) `co abort --children`: aborts caller's active child tree (running + queued), preserves caller self, independent tasks, and unrelated tasks
+  const ceoSelfTask = db.createTask({ id: "task-ceo-self", title: "CEO主会话", description: "self", createdBy: "owner", assignedTo: "ceo" });
+  const ceoRunP = orch.executeRoleRun({ roleId: "ceo", taskId: ceoSelfTask.id, prompt: "__SIMULATE_SLOW_MS:5000__" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // Spawn running child on platform-lead and grandchild on platform-dev
+  const leadChild = await orch.delegateTask({
+    fromRole: "ceo", toRole: "platform-lead", parentTaskId: ceoSelfTask.id,
+    title: "可级联子任务", description: "__SIMULATE_SLOW_MS:5000__", async: true, wakeCaller: true,
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  const devGrand = await orch.delegateTask({
+    fromRole: "platform-lead", toRole: "platform-dev", parentTaskId: leadChild.taskId,
+    title: "可级联孙任务", description: "__SIMULATE_SLOW_MS:5000__", async: true, wakeCaller: true,
+  });
+  // Explicit independent task under CEO -> must NOT be killed by cascade
+  const indepChild = await orch.delegateTask({
+    fromRole: "ceo", toRole: "ops-lead", parentTaskId: ceoSelfTask.id,
+    title: "独立持续监控", description: "__SIMULATE_SLOW_MS:5000__", async: true, wakeCaller: false, independent: true,
+  });
+  await new Promise((r) => setTimeout(r, 50));
+
+  const abortChildrenText = (await cli(["abort", "--children", "--reason", "主线已定案"], {
+    caller: "ceo", taskId: ceoSelfTask.id,
+  })).stdout;
+  assert.match(abortChildrenText, /已级联中止名下在途子任务 2 项/);
+  assert.ok(abortChildrenText.includes(leadChild.taskId));
+  assert.ok(abortChildrenText.includes(devGrand.taskId));
+  assert.match(abortChildrenText, /保留独立任务 1 项/);
+
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(db.getTask(leadChild.taskId).status, TASK_STATUS.FAILED);
+  assert.equal(db.getTask(devGrand.taskId).status, TASK_STATUS.FAILED);
+  // Caller self & independent task remain running!
+  assert.equal(db.getTask(ceoSelfTask.id).status, TASK_STATUS.RUNNING);
+  assert.equal(db.getTask(indepChild.taskId).status, TASK_STATUS.RUNNING);
+
+  // Clean up remaining runs
+  orch.abortRoleRun("ceo", { requestedBy: "owner", reason: "cleanup", cascade: false });
+  orch.abortRoleRun("ops-lead", { requestedBy: "owner", reason: "cleanup", cascade: false });
+  await Promise.allSettled([ceoRunP]);
+  await orch.waitForDrain();
+
+  // 3b) Queued parent withdrawal cascades to queued/running descendant + cycle guard + permission check
+  let releaseSlot;
+  const blocker = orch.enqueueForRole("platform-lead", () => new Promise((r) => { releaseSlot = r; }));
+  const queuedParent = await orch.delegateTask({
+    fromRole: "ceo", toRole: "platform-lead", title: "排队父单", description: "never start", async: true, wakeCaller: true,
+  });
+  // Descendant running on platform-dev + cyclic parent_id link in DB to verify cycle safety
+  const runningChildOfQueued = await orch.delegateTask({
+    fromRole: "platform-lead", toRole: "platform-dev", parentTaskId: queuedParent.taskId,
+    title: "排队父单的在途子单", description: "__SIMULATE_SLOW_MS:5000__", async: true, wakeCaller: true,
+  });
+  // Synthetic cycle: child2 -> child3 -> child2 under queuedParent
+  db.createTask({ id: "task-cyc-a", parentId: queuedParent.taskId, title: "环A", description: "a", createdBy: "platform-lead", assignedTo: "platform-dev" });
+  db.createTask({ id: "task-cyc-b", parentId: "task-cyc-a", title: "环B", description: "b", createdBy: "platform-dev", assignedTo: "platform-dev" });
+  db.db.prepare("UPDATE tasks SET parent_id = ? WHERE id = ?").run("task-cyc-b", "task-cyc-a");
+  // Wait until runningChildOfQueued is running
+  await new Promise((r) => setTimeout(r, 50));
+
+  // Permission denial: T3 platform-dev cannot abort-children of ceo's task
+  const denied = await api("POST", "/api/tasks/abort-children", { parentTaskId: queuedParent.taskId }, "platform-dev");
+  assert.equal(denied.status, 403);
+
+  // Withdraw queuedParent via CLI -> cascades to runningChildOfQueued cleanly without looping on cycle
+  const withdrawMsg = (await cli(["abort", "platform-lead", "--task", queuedParent.taskId, "--reason", "撤回并级联"], { caller: "ceo" })).stdout;
+  assert.match(withdrawMsg, /已撤回 platform-lead 排队任务/);
+  assert.match(withdrawMsg, /级联中止子任务/);
+  assert.ok(withdrawMsg.includes(runningChildOfQueued.taskId));
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(db.getTask(queuedParent.taskId).status, TASK_STATUS.FAILED);
+  assert.equal(db.getTask(runningChildOfQueued.taskId).status, TASK_STATUS.FAILED);
+
+  // Re-running abort on already-aborted task is idempotent and returns aborted=false
+  const secondAbort = orch.abortRoleRun("platform-lead", { taskId: queuedParent.taskId, requestedBy: "ceo" });
+  assert.equal(secondAbort.aborted, false);
+
+  // T2 cascade respects cross-department permission boundary: platform-lead aborting platform-dev must NOT abort ops-lead task outside its tree
+  const devParent = db.createTask({ id: "task-dev-parent", title: "研发单", description: "d", createdBy: "platform-lead", assignedTo: "platform-dev" });
+  db.updateTask(devParent.id, { status: TASK_STATUS.RUNNING });
+  const crossDeptChild = db.createTask({ id: "collab-cross-dept", parentId: devParent.id, title: "跨部门协作", description: "x", createdBy: "platform-dev", assignedTo: "ops-lead" });
+  db.updateTask(crossDeptChild.id, { status: TASK_STATUS.RUNNING });
+
+  const t2Res = orch.abortRoleRun("platform-dev", { taskId: devParent.id, requestedBy: "platform-lead", reason: "停止研发" });
+  assert.equal(t2Res.primaryCount, 1);
+  assert.equal(t2Res.cascadedCount, 0);
+  assert.deepEqual(t2Res.skippedPermissionTaskIds, [crossDeptChild.id]);
+  assert.equal(db.getTask(crossDeptChild.taskId ?? crossDeptChild.id).status, TASK_STATUS.RUNNING);
+
+  releaseSlot();
+  await blocker;
+  await orch.waitForDrain();
+});
+
+test("4. first_hit race cascades to losing branch descendants; parent failed cascades; DONE distinguishes valid async vs orphan", async (t) => {
+  const { app } = await startServerWithRoles(t, [
+    { id: "ceo", name: "CEO", tier: 1, reportsTo: "owner", maxConcurrency: 2 },
+    { id: "fast-lead", name: "快线总监", tier: 2, reportsTo: "ceo" },
+    { id: "slow-lead", name: "慢线总监", tier: 2, reportsTo: "ceo" },
+    { id: "slow-dev", name: "慢线研发", tier: 3, reportsTo: "slow-lead" },
+  ]);
+  const { orchestrator: orch, db } = app;
+
+  // 4a) first_hit race: fast-lead wins -> slow-lead AND its grandchild slow-dev are both cascade-aborted
+  const batch = await orch.delegateBatch({
+    fromRole: "ceo",
+    title: "竞速方案对比",
+    triggerMode: BARRIER_TRIGGER_MODE.FIRST_HIT,
+    notifyOwner: false,
+    tasks: [
+      { toRole: "fast-lead", title: "快线", description: "__SIMULATE_SLOW_MS:140__" },
+      { toRole: "slow-lead", title: "慢线", description: "__SIMULATE_SLOW_MS:5000__" },
+    ],
+  });
+  const slowBranchTask = batch.tasks.find((x) => x.toRole === "slow-lead");
+  // Attach an active grandchild under the losing branch
+  const slowGrand = await orch.delegateTask({
+    fromRole: "slow-lead", toRole: "slow-dev", parentTaskId: slowBranchTask.taskId,
+    title: "慢线后代子任务", description: "__SIMULATE_SLOW_MS:5000__", async: true, wakeCaller: true,
+  });
+  await orch.waitForDrain();
+
+  assert.equal(db.getTask(slowBranchTask.taskId).status, TASK_STATUS.FAILED);
+  assert.match(db.getTask(slowBranchTask.taskId).result_summary, /first_hit/);
+  assert.equal(db.getTask(slowGrand.taskId).status, TASK_STATUS.FAILED);
+
+  // 4b) Parent failed terminal state cascades to non-independent running child, preserves done & independent children
+  const failParent = db.createTask({ id: "task-fail-parent", title: "将失败父单", description: "fail", createdBy: "ceo", assignedTo: "slow-lead" });
+  const doneChild = db.createTask({ id: "task-done-child", parentId: failParent.id, title: "已完成子单", description: "ok", createdBy: "slow-lead", assignedTo: "slow-dev" });
+  db.updateTask(doneChild.id, { status: TASK_STATUS.DONE, resultSummary: "done" });
+  const indepOfFail = db.createTask({ id: "task-indep-child", parentId: failParent.id, title: "独立子单", description: "indep", createdBy: "slow-lead", assignedTo: "slow-dev", independent: true });
+  db.updateTask(indepOfFail.id, { status: TASK_STATUS.RUNNING });
+  const activeOfFail = await orch.delegateTask({
+    fromRole: "slow-lead", toRole: "slow-dev", parentTaskId: failParent.id,
+    title: "需级联止损子单", description: "__SIMULATE_SLOW_MS:5000__", async: true, wakeCaller: true,
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  await assert.rejects(
+    () => orch.executeRoleRun({ roleId: "slow-lead", taskId: failParent.id, prompt: "__SIMULATE_ERROR__" }),
+    /Simulated worker failure/
+  );
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(db.getTask(failParent.id).status, TASK_STATUS.FAILED);
+  assert.equal(db.getTask(activeOfFail.taskId).status, TASK_STATUS.FAILED);
+  assert.equal(db.getTask(doneChild.id).status, TASK_STATUS.DONE);
+  assert.equal(db.getTask(indepOfFail.id).status, TASK_STATUS.RUNNING);
+  // Cleanup indep task
+  db.updateTask(indepOfFail.id, { status: TASK_STATUS.DONE });
+  orch.resetCircuitBreaker("slow-lead");
+  await orch.waitForDrain();
+
+  // 4c) Parent DONE distinguishes legitimate async delegation/active barrier vs genuine orphan subtask
+  const orphanEvents = [];
+  orch.on("sse", (ev) => {
+    if (ev.type === "orphan_subtasks_detected") orphanEvents.push(ev.data);
+  });
+
+  // Case i: Legitimate async delegation spawned in this turn (expects_callback=1) -> NO orphan alert, NOT killed
+  const validParent = db.createTask({ id: "task-valid-async-parent", title: "正常异步派单回合", description: "async", createdBy: "owner", assignedTo: "ceo" });
+  const validAsyncChild = db.createTask({
+    id: "task-valid-async-child", parentId: validParent.id, title: "合法在途异步单", description: "running",
+    createdBy: "ceo", assignedTo: "fast-lead", expectsCallback: true,
+  });
+  db.updateTask(validAsyncChild.id, { status: TASK_STATUS.RUNNING });
+  await orch.executeRoleRun({ roleId: "ceo", taskId: validParent.id, prompt: "派单完成，等待回调" });
+  assert.equal(orphanEvents.length, 0, "valid async delegation handoff must not trigger orphan warning");
+  assert.equal(db.getTask(validAsyncChild.id).status, TASK_STATUS.RUNNING, "valid async child must not be killed");
+  db.updateTask(validAsyncChild.id, { status: TASK_STATUS.DONE });
+
+  // Case ii: Active barrier -> NO orphan alert, NOT killed
+  const activeBar = db.createBarrier({ id: "bar-active-1", title: "活跃批次", callerRole: "ceo", expectedCount: 1, sealed: true });
+  const barChild = db.createTask({
+    id: "task-bar-active-child", barrierId: activeBar.id, title: "活跃批次子任务", description: "run",
+    createdBy: "ceo", assignedTo: "fast-lead", expectsCallback: true,
+  });
+  db.updateTask(barChild.id, { status: TASK_STATUS.RUNNING });
+  const turnDuringBar = db.createTask({ id: "task-turn-bar", title: "批次期间主回合", description: "bar", createdBy: "owner", assignedTo: "ceo" });
+  await orch.executeRoleRun({ roleId: "ceo", taskId: turnDuringBar.id, prompt: "等待批次汇总" });
+  assert.equal(orphanEvents.length, 0, "active barrier child must not trigger orphan warning");
+  assert.equal(db.getTask(barChild.id).status, TASK_STATUS.RUNNING);
+  db.updateTask(barChild.id, { status: TASK_STATUS.DONE });
+
+  // Case iii: Genuine orphan (e.g., earlier-turn unawaited/lingering branch still running when main task closes DONE)
+  const orphanBranch = db.createTask({
+    id: "task-orphan-branch", title: "旧支线仍在空烧", description: "lingering",
+    createdBy: "ceo", assignedTo: "slow-lead", expectsCallback: false,
+  });
+  db.updateTask(orphanBranch.id, { status: TASK_STATUS.RUNNING });
+  const closingTurn = db.createTask({ id: "task-closing-main", title: "主线结案", description: "close", createdBy: "owner", assignedTo: "ceo" });
+  await orch.executeRoleRun({ roleId: "ceo", taskId: closingTurn.id, prompt: "主线已完成结案" });
+
+  assert.equal(orphanEvents.length, 1);
+  assert.deepEqual(orphanEvents[0].orphanTaskIds, [orphanBranch.id]);
+  assert.match(orphanEvents[0].notice, /co task children/);
+  assert.match(orphanEvents[0].notice, /co abort --children/);
+  // Task stays running (not blindly killed) while task result & notices clearly surface the orphan ID
+  assert.equal(db.getTask(orphanBranch.id).status, TASK_STATUS.RUNNING);
+  assert.match(db.getTask(closingTurn.id).result_summary, /task-orphan-branch/);
+  const notices = db.listMessages("role:ceo", 10);
+  assert.ok(notices.some((m) => m.content.includes("task-orphan-branch") && m.content.includes("co abort --children")));
+});
+
+test("5. Scientific continuous-decay memory retrieval: no 14d cutoff, monotonic floor, reinforcement, frontmatter status, schema v2->v3 migration", (t) => {
+  const { companyDir, write } = makeCompany(t);
+  const ftsDbPath = path.join(companyDir, "runtime", "memory-fts.sqlite");
+
+  // 5a) Frontmatter parser & decay / reinforcement math invariants
+  assert.deepEqual(parseMemoryFrontmatter("plain markdown without frontmatter"), {
+    status: "active", supersededBy: "", importance: 1.0,
+  });
+  assert.deepEqual(
+    parseMemoryFrontmatter("---\nstatus: superseded\nsuperseded_by: memory/topics/v2.md\nimportance: 2.5\n---\n# body"),
+    { status: "superseded", supersededBy: "memory/topics/v2.md", importance: 2.5 }
+  );
+  assert.deepEqual(
+    parseMemoryFrontmatter("---\nstatus: bogus\nimportance: -5\n---\nbody"),
+    { status: "active", supersededBy: "", importance: 1.0 }
+  );
+  // Continuous time decay is strictly monotonic and bounded strictly above 0 (never zeroes out)
+  const d0 = computeTimeDecay(0);
+  const d14 = computeTimeDecay(14 * 86_400_000);
+  const d60 = computeTimeDecay(60 * 86_400_000);
+  const d3650 = computeTimeDecay(3650 * 86_400_000);
+  assert.ok(d0 > d14 && d14 > d60 && d60 > d3650 && d3650 >= 0.25 && d3650 > 0);
+  // Access reinforcement grows monotonically and sub-linearly (log-smoothed)
+  const r0 = computeAccessReinforcement(0);
+  const r1 = computeAccessReinforcement(1);
+  const r10 = computeAccessReinforcement(10);
+  const r100 = computeAccessReinforcement(100);
+  assert.ok(r0 === 1 && r1 > r0 && r10 > r1 && r100 > r10 && (r100 - r10) < (r10 - r0) * 2);
+
+  // 5b) Legacy schema v2 DB (without memory_meta) migrates cleanly to v3 without error
+  fs.mkdirSync(path.dirname(ftsDbPath), { recursive: true });
+  const legacyDb = new DatabaseSync(ftsDbPath);
+  legacyDb.exec(`
+    CREATE VIRTUAL TABLE memory_fts USING fts5(
+      path UNINDEXED, scope UNINDEXED, mtime_ms UNINDEXED, size UNINDEXED,
+      raw_content UNINDEXED, tokenized_content, tokenized_path, tokenize='unicode61 remove_diacritics 1');
+    PRAGMA user_version = 2;
+  `);
+  legacyDb.close();
+
+  const store = new MemoryStore(path.join(companyDir, "memory"), { companyDir, ftsDbPath });
+  t.after(() => store.close());
+
+  // 5c) 60-day old workspace SUMMARY.md is NOT cut off and remains recallable in default search
+  const nowMs = Date.now();
+  const oldWsFile = write("workspaces/ceo/ancient-rca/SUMMARY.md", "ancientSixtyDayNeedle 关键历史根因：60天前的排障结论。\n");
+  const sixtyDaysAgo = new Date(nowMs - 60 * 86_400_000);
+  fs.utimesSync(oldWsFile, sixtyDaysAgo, sixtyDaysAgo);
+
+  const oldHits = store.search("ancientSixtyDayNeedle", { now: nowMs });
+  assert.equal(store.fts.prepare("PRAGMA user_version").get().user_version, 3);
+  assert.equal(oldHits.length, 1);
+  assert.equal(oldHits[0].path, "workspaces/ceo/ancient-rca/SUMMARY.md");
+  assert.equal(oldHits[0].scope, "workspaces");
+  assert.ok(oldHits[0].score > 0);
+  assert.equal(oldHits[0].status, "active");
+  assert.equal(oldHits[0].supersededBy, null);
+
+  // 5d) Fresh vs aged comparison + access reinforcement + re-index preserves access_count & last_accessed_at
+  const docA = write("memory/topics/doc-a.md", "revisitSignal 共享检索特征文档\n");
+  const docB = write("memory/topics/doc-b.md", "revisitSignal 共享检索特征文档\n");
+  const sameTime = new Date(nowMs - 10 * 86_400_000);
+  fs.utimesSync(docA, sameTime, sameTime);
+  fs.utimesSync(docB, sameTime, sameTime);
+
+  // Warm up doc-b exclusively via unique query? First add a distinct marker on doc-b and keep shared text identical length
+  fs.writeFileSync(docA, "revisitSignal alphaUnique 共享检索特征文档\n");
+  fs.writeFileSync(docB, "revisitSignal betaUnique 共享检索特征文档\n");
+  fs.utimesSync(docA, sameTime, sameTime);
+  fs.utimesSync(docB, sameTime, sameTime);
+
+  for (let i = 0; i < 6; i++) {
+    assert.equal(store.search("betaUnique", { now: nowMs })[0].path, "memory/topics/doc-b.md");
+  }
+  const metaBeforeReindex = store.fts.prepare("SELECT access_count, last_accessed_at FROM memory_meta WHERE path = ?").get("memory/topics/doc-b.md");
+  assert.equal(metaBeforeReindex.access_count, 6);
+  assert.equal(metaBeforeReindex.last_accessed_at, nowMs);
+
+  // Now search shared term -> reinforced doc-b outranks unvisited doc-a!
+  const rankedRevisit = store.search("revisitSignal", { now: nowMs });
+  assert.equal(rankedRevisit[0].path, "memory/topics/doc-b.md");
+  assert.equal(rankedRevisit[1].path, "memory/topics/doc-a.md");
+  assert.ok(rankedRevisit[0].score > rankedRevisit[1].score);
+
+  // Modify doc-b content to force re-indexing -> access_count & last_accessed_at MUST be preserved!
+  fs.writeFileSync(docB, "---\nimportance: 1.4\n---\nrevisitSignal betaUnique 已修订的新内容\n");
+  const laterMs = nowMs + 5000;
+  fs.utimesSync(docB, new Date(laterMs), new Date(laterMs));
+  store._syncSearchIndex();
+  const metaAfterReindex = store.fts.prepare("SELECT access_count, last_accessed_at, importance FROM memory_meta WHERE path = ?").get("memory/topics/doc-b.md");
+  assert.equal(metaAfterReindex.access_count, 7); // 6 from betaUnique + 1 from revisitSignal
+  assert.equal(metaAfterReindex.last_accessed_at, nowMs);
+  assert.equal(metaAfterReindex.importance, 1.4);
+
+  // 5e) Frontmatter status (active vs archived vs superseded + superseded_by) affects both FTS and substring partials
+  write(
+    "memory/topics/status-active.md",
+    "---\nstatus: active\n---\n# Active Decision\nstatusProbeNeedle subneedleXYZ 采用科学连续衰减。\n"
+  );
+  write(
+    "memory/topics/status-archived.md",
+    "---\nstatus: archived\n---\n# Archived Decision\nstatusProbeNeedle subneedleXYZ 旧归档方案。\n"
+  );
+  write(
+    "memory/topics/status-superseded.md",
+    "---\nstatus: superseded\nsuperseded_by: memory/topics/status-active.md\n---\n# Superseded Decision\nstatusProbeNeedle subneedleXYZ 已废弃的14天截断方案。\n"
+  );
+
+  const statusRanked = store.search("statusProbeNeedle", { now: laterMs });
+  assert.deepEqual(
+    statusRanked.map((h) => [h.path, h.status, h.supersededBy]),
+    [
+      ["memory/topics/status-active.md", "active", null],
+      ["memory/topics/status-archived.md", "archived", null],
+      ["memory/topics/status-superseded.md", "superseded", "memory/topics/status-active.md"],
+    ]
+  );
+  assert.ok(statusRanked[0].score > statusRanked[1].score);
+  assert.ok(statusRanked[1].score > statusRanked[2].score);
+  assert.ok(statusRanked[2].score > 0);
+
+  // Substring partial fallback ("ubneedleXY") also applies status & continuous weights consistently
+  const partialRanked = store.search("ubneedleXY", { now: laterMs });
+  assert.deepEqual(
+    partialRanked.map((h) => [h.path, h.status, h.supersededBy]),
+    [
+      ["memory/topics/status-active.md", "active", null],
+      ["memory/topics/status-archived.md", "archived", null],
+      ["memory/topics/status-superseded.md", "superseded", "memory/topics/status-active.md"],
+    ]
+  );
+  assert.ok(partialRanked[0].score > partialRanked[1].score && partialRanked[1].score > partialRanked[2].score && partialRanked[2].score > 0);
+});
+
+test("6. co review --runtime / --model passthrough + validation, and prompt-builder has no legacy traffic-light defaults", async (t) => {
+  const { app, api, cli, write } = await startServerWithRoles(t, [
+    { id: "ceo", name: "CEO", tier: 1, reportsTo: "owner" },
+    { id: "platform-lead", name: "平台总监", tier: 2, reportsTo: "ceo" },
+  ]);
+
+  // 6a) Prompt builder default text contains NO legacy traffic-light emojis or jargon
+  const ceoPrompt = buildRoleSystemPrompt({
+    role: { id: "ceo", name: "CEO", tier: 1, reportsTo: "owner" },
+    directReports: [{ id: "platform-lead", name: "平台总监", tier: 2 }],
+    companyConfig: { name: "HQ" },
+    cwd: app.paths.companyDir,
+  });
+  assert.doesNotMatch(ceoPrompt, /🟢|🟡|🔴|绿灯|黄灯|红灯|三色自主权/);
+  assert.match(ceoPrompt, /自主权与审批边界/);
+  assert.match(ceoPrompt, /可直接自主闭环到底/);
+  assert.match(ceoPrompt, /co task children/);
+  assert.match(ceoPrompt, /co abort --children/);
+
+  // 6b) Validation rejects empty runtime/model on API and CLI
+  const emptyRuntimeRes = await api("POST", "/api/internal/review", {
+    requirement: "check", runtime: "   ",
+  }, "platform-lead");
+  assert.equal(emptyRuntimeRes.status, 400);
+
+  const emptyModelRes = await api("POST", "/api/internal/review", {
+    requirement: "check", model: "",
+  }, "platform-lead");
+  assert.equal(emptyModelRes.status, 400);
+
+  await assert.rejects(
+    () => cli(["review", "检查交付", "--runtime", ""], { caller: "platform-lead" }),
+    /--runtime 不能为空/
+  );
+  await assert.rejects(
+    () => cli(["review", "检查交付", "--model", ""], { caller: "platform-lead" }),
+    /--model 不能为空/
+  );
+
+  // 6c) End-to-end CLI -> /api/internal/review -> runUnbiasedReview passes runtime & model through to adapter
+  if (process.platform !== "win32") {
+    const captureArgsFile = path.join(app.paths.companyDir, "agy-review-args.json");
+    const fakeAgy = write(
+      "fake-agy-review.cjs",
+      `#!${process.execPath}
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(captureArgsFile)}, JSON.stringify(process.argv.slice(2)));
+process.stdin.once("data", () => {
+  console.log(JSON.stringify({
+    event: "result",
+    result: { status: "SUCCESS", response: "VERDICT: PASS\\n已核对所有不变量。", conversation_id: "rev-conv-1" }
+  }));
+});
+`
+    );
+    fs.chmodSync(fakeAgy, 0o755);
+    app.configStore.saveConfig({ defaultCwd: app.paths.companyDir, runtimeDefaults: { antigravityBin: fakeAgy } });
+    const targetFile = write("delivery.md", "# 交付原件\n全部通过。\n");
+
+    const { stdout } = await cli(
+      ["review", "核验交付文档", "--target-file", targetFile, "--runtime", "antigravity-cli", "--model", "gemini-helium-high"],
+      { caller: "platform-lead" }
+    );
+    assert.match(stdout, /VERDICT: PASS/);
+    const capturedArgs = JSON.parse(fs.readFileSync(captureArgsFile, "utf8"));
+    const modelIdx = capturedArgs.indexOf("--model");
+    assert.ok(modelIdx >= 0, `expected --model in agy args: ${capturedArgs.join(" ")}`);
+    assert.equal(capturedArgs[modelIdx + 1], "gemini-helium-high");
+  }
+});

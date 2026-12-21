@@ -144,6 +144,12 @@ async function finalizeWithVerify(
       },
     });
     orch.broadcast("task_updated", orch.db.getTask(childTask.id));
+    orch.abortChildTasks({
+      parentTaskId: childTask.id,
+      requestedBy: "system",
+      reason: `父任务 ${childTask.id} 验收失败，自动级联止损子任务`,
+      excludeTaskIds: [childTask.id],
+    });
     throw new Error(errMsg);
   }
 
@@ -162,6 +168,7 @@ async function finalizeWithVerify(
     },
   });
   orch.broadcast("task_updated", orch.db.getTask(childTask.id));
+  orch._checkOrphanSubtasksOnDone?.({ taskId: childTask.id, roleId: toRole, runId: finalOut.runId, ownerFacing: false });
   return { ...finalOut, text: finalText };
 }
 
@@ -341,6 +348,7 @@ export async function delegateTask(
     depth = 0,
     async: isAsync = false,
     wakeCaller = false,
+    independent = false,
     notifyRole = null,
     notifySessionId = null,
     barrierId = null,
@@ -405,6 +413,8 @@ export async function delegateTask(
     callerSessionId: resolvedCallerSessionId,
     targetSessionId: resolvedTargetSessionId,
     resourceLocks: normalizedLocks,
+    independent: Boolean(independent),
+    expectsCallback: Boolean(isAsync && (wakeCaller || barrierId)),
   });
   recordRequest(orch, childTask, barrierId ? "batch" : isAsync ? "delegate_async" : "delegate");
   orch.broadcast("task_updated", childTask);
@@ -642,6 +652,12 @@ export function startAsyncDelegation(
         orch.db.updateTask(childTask.id, { status: TASK_STATUS.FAILED, resultSummary: `Error: ${err.message}` });
         orch.broadcast("task_updated", orch.db.getTask(childTask.id));
       }
+      orch.abortChildTasks?.({
+        parentTaskId: childTask.id,
+        requestedBy: err?.cancelledBy || "system",
+        reason: `父任务 ${childTask.id} 失败，自动级联止损子任务`,
+        excludeTaskIds: [childTask.id],
+      });
       // Directory and breaker rejections bypass worker failure escalation.
       if (!selfCancelled && latestTask && !failureInboxId && (err?.code === "INVALID_CWD" ||
           latestTask.status !== TASK_STATUS.FAILED || !orch.db.listRunsByTask(childTask.id).length)) {

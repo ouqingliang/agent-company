@@ -19,7 +19,7 @@ import {
 import { canSwitchQuotaModel, holdQuotaRecovery, holdWorkerRecovery, runRoleWorker } from "./model-quota-recovery.mjs";
 import { computeCodexUsageDelta } from "../execution/adapters/codex-adapter.mjs";
 import { parseCompanyActions, stripCompanyActionBlocks } from "../execution/action-parser.mjs";
-import { audienceRule, buildResumeRoleAnchor, buildRoleSystemPrompt, computeContextHash, isCwdCoveredByRoleAgents, loadCompanyPromptPolicy, sessionSummary } from "../execution/prompt-builder.mjs";
+import { audienceRule, buildResumeRoleAnchor, buildRoleSystemPrompt, computeContextHash, formatActiveSubtasksSection, isCwdCoveredByRoleAgents, loadCompanyPromptPolicy, sessionSummary } from "../execution/prompt-builder.mjs";
 import { fingerprintWorkspaceRules } from "../execution/workspace-rules.mjs";
 import { loadOnDemandSkillContext, loadPromptSkillsIndex } from "../execution/skills-loader.mjs";
 import { handleRoleFailureEscalation } from "./escalation.mjs";
@@ -52,6 +52,32 @@ function boundedRunPayload(payload = {}, extra = {}) {
     if (Buffer.byteLength(JSON.stringify(preview)) <= 4096) return preview;
   }
   return { ...extra, preview: "[已截断]" };
+}
+
+const ACTIVE_TASK_STATUSES = new Set([TASK_STATUS.QUEUED, TASK_STATUS.RUNNING]);
+
+export function isCallbackReviewTask(task) {
+  if (!task) return false;
+  const title = String(task.title || "");
+  return (
+    title.startsWith("[异步回推审阅]") ||
+    title.startsWith("[流式审阅") ||
+    title.startsWith("[批次聚合汇报]")
+  );
+}
+
+export function isIndependentTask(task) {
+  if (!task) return false;
+  if (Number(task.independent) === 1) return true;
+  if (task.created_by === "scheduler") return true;
+  if (String(task.title || "").startsWith("[定时派单]")) return true;
+  try {
+    const art = JSON.parse(task.artifacts_json || "null");
+    if (art && typeof art === "object" && !Array.isArray(art) && (art.independent === true || art.detached === true)) {
+      return true;
+    }
+  } catch {}
+  return false;
 }
 
 const isOwnerDirectTurn = (roleId, triggerType, notifyRole) =>
@@ -132,6 +158,7 @@ export class CompanyOrchestrator extends EventEmitter {
     this.barrierTaskUrgents = new Map();
     this.barrierNotifiedTasks = new Set();
     this.activeCeoCallbackReports = new Map();
+    this._abortingTaskIds = new Set();
     this.disposed = false;
     this.escalationCooldowns = new Map();
     this.escalationCooldownMs = Number(this.companyConfig.escalationCooldownSec ?? 120) * 1000;
@@ -753,6 +780,12 @@ export class CompanyOrchestrator extends EventEmitter {
         if (this.db.getTask(tid)?.status !== TASK_STATUS.QUEUED) continue;
         const updated = this.db.updateTask(tid, { status: TASK_STATUS.FAILED, resultSummary: `Error: ${err?.message || String(err)}` });
         this.broadcast("task_updated", updated);
+        this.abortChildTasks({
+          parentTaskId: tid,
+          requestedBy: err?.cancelledBy || "system",
+          reason: `父任务 ${tid} 执行失败，自动级联止损子任务`,
+          excludeTaskIds: [tid],
+        });
       }
       for (const w of item.waiters || []) w.reject(err);
     } finally {
@@ -771,11 +804,473 @@ export class CompanyOrchestrator extends EventEmitter {
     }
   }
 
+  _isInReportingSubtree(callerId, targetRoleId) {
+    if (!callerId || !targetRoleId) return false;
+    if (["owner", "ceo", "system", "barrier"].includes(callerId)) return true;
+    if (callerId === targetRoleId) return false;
+    let cur = this.registry.get(targetRoleId);
+    const seen = new Set([targetRoleId]);
+    while (cur && cur.reportsTo && cur.reportsTo !== "owner") {
+      if (cur.reportsTo === callerId) return true;
+      if (seen.has(cur.reportsTo)) break;
+      seen.add(cur.reportsTo);
+      cur = this.registry.get(cur.reportsTo);
+    }
+    return false;
+  }
+
+  canInspectRoleTasks(callerId, targetRoleId) {
+    if (!callerId || !targetRoleId) return false;
+    if (callerId === "owner" || callerId === "ceo" || callerId === targetRoleId) return true;
+    return this._isInReportingSubtree(callerId, targetRoleId);
+  }
+
+  canControlTask(callerId, task) {
+    if (!callerId || !task) return false;
+    if (["owner", "ceo", "system", "barrier"].includes(callerId)) return true;
+    if (task.created_by === callerId || task.assigned_to === callerId) return true;
+    return this._isInReportingSubtree(callerId, task.assigned_to) || this._isInReportingSubtree(callerId, task.created_by);
+  }
+
+  _canCascadeAbortDescendant(requestedBy, task, { excludeRoleId = null } = {}) {
+    if (!task) return false;
+    if (excludeRoleId && task.assigned_to === excludeRoleId) return false;
+    if (["owner", "ceo", "system", "barrier"].includes(requestedBy)) return true;
+    if (task.created_by === requestedBy) return true;
+    return this._isInReportingSubtree(requestedBy, task.assigned_to);
+  }
+
+  _enrichTaskTreeItems(entries) {
+    if (!entries.length) return [];
+    const nowMs = Date.now();
+    const runStartMap = this.db.getLatestRunStartedAtByTasks(entries.map((e) => e.task.id));
+    return entries.map(({ task, treeDepth }) => {
+      const runStartedAt = runStartMap.get(task.id) || null;
+      const startRef = task.status === TASK_STATUS.RUNNING
+        ? Date.parse(runStartedAt || task.updated_at || task.created_at)
+        : Date.parse(task.created_at);
+      const endRef = ACTIVE_TASK_STATUSES.has(task.status)
+        ? nowMs
+        : Date.parse(task.updated_at || task.created_at);
+      const elapsedMs = Number.isFinite(startRef) && Number.isFinite(endRef) ? Math.max(0, endRef - startRef) : 0;
+      return {
+        ...task,
+        assignedTo: task.assigned_to,
+        treeDepth,
+        independent: isIndependentTask(task),
+        expectsCallback: Boolean(Number(task.expects_callback) === 1),
+        elapsedMs,
+        elapsedSec: Math.floor(elapsedMs / 1000),
+      };
+    });
+  }
+
+  getChildTaskTree({
+    parentTaskId = null,
+    roleId = null,
+    currentTaskId = null,
+    sessionId = null,
+    activeOnly = true,
+    includeIndependent = true,
+    excludeTaskIds = [],
+    excludeAssignedTo = null,
+    maxNodes = 500,
+  } = {}) {
+    const excluded = new Set((Array.isArray(excludeTaskIds) ? excludeTaskIds : []).filter(Boolean));
+    const entries = [];
+    const matchesFilter = (t) => {
+      if (!t || excluded.has(t.id) || isCallbackReviewTask(t)) return false;
+      if (activeOnly && !ACTIVE_TASK_STATUSES.has(t.status)) return false;
+      if (!includeIndependent && isIndependentTask(t)) return false;
+      if (excludeAssignedTo && t.assigned_to === excludeAssignedTo) return false;
+      return true;
+    };
+
+    if (parentTaskId) {
+      const visited = new Set([parentTaskId]);
+      const walk = (node, depth) => {
+        if (!node || entries.length >= maxNodes || visited.has(node.id) || isCallbackReviewTask(node)) return;
+        visited.add(node.id);
+        const include = matchesFilter(node);
+        if (include) entries.push({ task: node, treeDepth: depth });
+        const nextDepth = include ? depth + 1 : depth;
+        for (const child of this.db.listChildTasks(node.id)) {
+          if (entries.length >= maxNodes) break;
+          walk(child, nextDepth);
+        }
+      };
+      for (const direct of this.db.listChildTasks(parentTaskId)) {
+        if (entries.length >= maxNodes) break;
+        walk(direct, 0);
+      }
+      return this._enrichTaskTreeItems(entries);
+    }
+
+    if (!roleId) return [];
+
+    if (activeOnly) {
+      const allActive = this.db.db
+        .prepare("SELECT * FROM tasks WHERE status IN ('queued', 'running') ORDER BY created_at ASC, id ASC")
+        .all();
+      if (!allActive.length) return [];
+      const activeById = new Map(allActive.map((t) => [t.id, t]));
+      const taskCache = new Map(activeById);
+      const loadTask = (id) => {
+        if (!id) return null;
+        if (taskCache.has(id)) return taskCache.get(id);
+        const row = this.db.getTask(id) || null;
+        taskCache.set(id, row);
+        return row;
+      };
+      const matchedActive = [];
+      for (const t of allActive) {
+        if (isCallbackReviewTask(t) || excluded.has(t.id)) continue;
+        if (currentTaskId && t.id === currentTaskId) continue;
+        // Walk ancestors (cycle-safe) to determine if t belongs to roleId or currentTaskId
+        let cur = t;
+        let hit = false;
+        const pathSeen = new Set([t.id]);
+        for (let hop = 0; hop < 32 && cur; hop++) {
+          if (currentTaskId && cur.parent_id === currentTaskId) {
+            hit = true;
+            break;
+          }
+          if (cur.created_by === roleId && cur.assigned_to !== roleId && !isCallbackReviewTask(cur)) {
+            if (!sessionId || !cur.caller_session_id || cur.caller_session_id === sessionId) {
+              hit = true;
+              break;
+            }
+          }
+          const pid = cur.parent_id;
+          if (!pid || pathSeen.has(pid)) break;
+          pathSeen.add(pid);
+          const parent = loadTask(pid);
+          if (!parent || isCallbackReviewTask(parent)) break;
+          cur = parent;
+        }
+        if (hit && matchesFilter(t)) matchedActive.push(t);
+      }
+      if (!matchedActive.length) return [];
+      const matchedSet = new Set(matchedActive.map((t) => t.id));
+      const childrenByParent = new Map();
+      const roots = [];
+      for (const t of matchedActive) {
+        // Find nearest matched active ancestor to preserve tree structure even across completed intermediates
+        let nearest = null;
+        let p = t.parent_id;
+        const seen = new Set([t.id]);
+        while (p && !seen.has(p)) {
+          seen.add(p);
+          if (matchedSet.has(p)) {
+            nearest = p;
+            break;
+          }
+          p = loadTask(p)?.parent_id || null;
+        }
+        if (nearest) {
+          let list = childrenByParent.get(nearest);
+          if (!list) {
+            list = [];
+            childrenByParent.set(nearest, list);
+          }
+          list.push(t);
+        } else {
+          roots.push(t);
+        }
+      }
+      const emitted = new Set();
+      const emit = (node, depth) => {
+        if (!node || emitted.has(node.id) || entries.length >= maxNodes) return;
+        emitted.add(node.id);
+        entries.push({ task: node, treeDepth: depth });
+        for (const child of childrenByParent.get(node.id) || []) emit(child, depth + 1);
+      };
+      for (const r of roots) emit(r, 0);
+      return this._enrichTaskTreeItems(entries);
+    }
+
+    // activeOnly === false with roleId: bounded DFS from roleId's spawned tasks (+ currentTaskId's children)
+    const visited = new Set();
+    if (currentTaskId) visited.add(currentTaskId);
+    const seedRoots = [];
+    if (currentTaskId) {
+      seedRoots.push(...this.db.listChildTasks(currentTaskId));
+    }
+    const createdByRole = this.db.listTasksCreatedBy(roleId, { activeOnly: false, excludeSelf: true });
+    const recentCreated = createdByRole.length > 200 ? createdByRole.slice(-200) : createdByRole;
+    seedRoots.push(...recentCreated);
+    const walk = (node, depth) => {
+      if (!node || entries.length >= maxNodes || visited.has(node.id) || isCallbackReviewTask(node)) return;
+      visited.add(node.id);
+      const include = matchesFilter(node);
+      if (include) entries.push({ task: node, treeDepth: depth });
+      const nextDepth = include ? depth + 1 : depth;
+      for (const child of this.db.listChildTasks(node.id)) {
+        if (entries.length >= maxNodes) break;
+        walk(child, nextDepth);
+      }
+    };
+    for (const root of seedRoots) {
+      if (entries.length >= maxNodes) break;
+      if (sessionId && root.caller_session_id && root.caller_session_id !== sessionId) continue;
+      walk(root, 0);
+    }
+    return this._enrichTaskTreeItems(entries);
+  }
+
+  _getActiveSubtasksForPrompt(roleId, currentTaskId = null) {
+    if (!roleId) return [];
+    return this.getChildTaskTree({
+      roleId,
+      currentTaskId,
+      activeOnly: true,
+      includeIndependent: true,
+      excludeTaskIds: currentTaskId ? [currentTaskId] : [],
+      excludeAssignedTo: roleId,
+      maxNodes: 20,
+    });
+  }
+
+  _abortSingleTask(task, { requestedBy = "owner", reason = "级联止损子任务", cascadeReason = false } = {}) {
+    if (!task || !ACTIVE_TASK_STATUSES.has(task.status)) return { aborted: false };
+    if (this._abortingTaskIds.has(task.id)) return { aborted: false, raced: true };
+    this._abortingTaskIds.add(task.id);
+    try {
+      const targetRoleId = task.assigned_to;
+      if (targetRoleId === REVIEWER && this.activeReviewControllers.has(task.id)) {
+        const entry = this.activeReviewControllers.get(task.id);
+        if (entry && !entry.controller.signal.aborted) {
+          entry.controller.abort(`${reason} (by ${requestedBy})`);
+          return { aborted: true, queued: false, taskId: task.id, roleId: targetRoleId };
+        }
+        return { aborted: false };
+      }
+
+      const q = this.roleQueues.get(targetRoleId);
+      const queuedItem = q?.pending.find((i) => i.taskIds.includes(task.id));
+      if (queuedItem) {
+        const error = createAbortError(`${reason} (by ${requestedBy})`);
+        error.cancelledBy = requestedBy;
+        const fresh = this.db.getTask(task.id);
+        const updated = fresh && ACTIVE_TASK_STATUSES.has(fresh.status) &&
+          this.db.updateTask(task.id, { status: TASK_STATUS.FAILED, resultSummary: `已撤回排队任务: ${error.message}` });
+        const idx = queuedItem.waiters.findIndex((w) => w.taskId === task.id);
+        if (idx >= 0) {
+          const [withdrawn] = queuedItem.waiters.splice(idx, 1);
+          if (queuedItem.waiters.length) this._refreshMergedItem(q, queuedItem);
+          else q.pending.splice(q.pending.indexOf(queuedItem), 1);
+          withdrawn.reject(error);
+        }
+        if (updated) this.broadcast("task_updated", updated);
+        this._pumpRoleQueue(targetRoleId);
+        return { aborted: true, queued: true, taskId: task.id, roleId: targetRoleId, sessionId: queuedItem.roleSessionId };
+      }
+
+      let abortedRun = false;
+      for (const [, run] of this.activeAbortControllers) {
+        if (run.roleId !== targetRoleId || run.taskId !== task.id) continue;
+        if (!run.controller.signal.aborted) {
+          run.cancelledBy = requestedBy;
+          run.controller.abort(`${reason} (by ${requestedBy})`);
+          abortedRun = true;
+        }
+      }
+      if (abortedRun) {
+        return { aborted: true, queued: false, taskId: task.id, roleId: targetRoleId };
+      }
+
+      const fresh = this.db.getTask(task.id);
+      if (fresh && ACTIVE_TASK_STATUSES.has(fresh.status)) {
+        const prefix = cascadeReason ? "已级联中止" : "已中止";
+        const updated = this.db.updateTask(task.id, {
+          status: TASK_STATUS.FAILED,
+          resultSummary: `${prefix}: ${reason} (by ${requestedBy})`,
+        });
+        if (updated) this.broadcast("task_updated", updated);
+        return { aborted: true, queued: fresh.status === TASK_STATUS.QUEUED, dbOnly: true, taskId: task.id, roleId: targetRoleId };
+      }
+      return { aborted: false };
+    } finally {
+      this._abortingTaskIds.delete(task.id);
+    }
+  }
+
+  abortChildTasks({
+    parentTaskId = null,
+    roleId = null,
+    currentTaskId = null,
+    sessionId = null,
+    requestedBy = "owner",
+    reason = "级联止损在途子任务",
+    excludeTaskIds = [],
+    excludeRoleId = null,
+    visited = null,
+  } = {}) {
+    const seen = visited || new Set();
+    const excludeSet = new Set([...(Array.isArray(excludeTaskIds) ? excludeTaskIds : []), ...seen]);
+    if (parentTaskId) excludeSet.add(parentTaskId);
+    if (currentTaskId) excludeSet.add(currentTaskId);
+
+    const candidates = this.getChildTaskTree({
+      parentTaskId,
+      roleId,
+      currentTaskId,
+      sessionId,
+      activeOnly: true,
+      includeIndependent: true,
+      excludeTaskIds: [...excludeSet],
+    });
+
+    const abortedTaskIds = [];
+    const queuedTaskIds = [];
+    const skippedIndependentTaskIds = [];
+    const skippedPermissionTaskIds = [];
+
+    for (const item of candidates) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      if (item.independent) {
+        skippedIndependentTaskIds.push(item.id);
+        continue;
+      }
+      if (!this._canCascadeAbortDescendant(requestedBy, item, { excludeRoleId })) {
+        skippedPermissionTaskIds.push(item.id);
+        continue;
+      }
+      const fresh = this.db.getTask(item.id);
+      if (!fresh || !ACTIVE_TASK_STATUSES.has(fresh.status)) continue;
+      const res = this._abortSingleTask(fresh, { requestedBy, reason, cascadeReason: true });
+      if (res.aborted) {
+        abortedTaskIds.push(fresh.id);
+        if (res.queued) queuedTaskIds.push(fresh.id);
+      }
+    }
+
+    return {
+      ok: abortedTaskIds.length > 0,
+      aborted: abortedTaskIds.length > 0,
+      abortedCount: abortedTaskIds.length,
+      abortedTaskIds,
+      queuedTaskIds,
+      skippedIndependentTaskIds,
+      skippedPermissionTaskIds,
+      requestedBy,
+      reason,
+      ...(parentTaskId ? { parentTaskId } : {}),
+      ...(roleId ? { roleId } : {}),
+    };
+  }
+
+  _checkOrphanSubtasksOnDone({ taskId, roleId, runId, ownerFacing = false }) {
+    if (!taskId || !roleId) return [];
+    const activeChildren = this.getChildTaskTree({
+      roleId,
+      currentTaskId: taskId,
+      activeOnly: true,
+      includeIndependent: false,
+      excludeTaskIds: [taskId],
+      excludeAssignedTo: roleId,
+      maxNodes: 50,
+    });
+    if (!activeChildren.length) return [];
+
+    const barrierStatusCache = new Map();
+    const isActiveBarrier = (barrierId) => {
+      if (!barrierId) return false;
+      if (!barrierStatusCache.has(barrierId)) {
+        const b = this.db.getBarrier(barrierId);
+        barrierStatusCache.set(barrierId, Boolean(b && [BARRIER_STATUS.COLLECTING, BARRIER_STATUS.WAITING].includes(b.status)));
+      }
+      return barrierStatusCache.get(barrierId);
+    };
+
+    const byId = new Map(activeChildren.map((c) => [c.id, c]));
+    const awaitingIds = new Set();
+    for (const c of activeChildren) {
+      if (isActiveBarrier(c.barrier_id) || (c.parent_id === taskId && c.expectsCallback)) {
+        awaitingIds.add(c.id);
+      }
+    }
+    // Descendants of a legitimate awaitingCallback task are also part of that active async handoff.
+    const isUnderAwaiting = (c) => {
+      if (awaitingIds.has(c.id)) return true;
+      let cur = c.parent_id;
+      const seen = new Set([c.id]);
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        if (awaitingIds.has(cur)) return true;
+        cur = byId.get(cur)?.parent_id || null;
+      }
+      return false;
+    };
+
+    const orphans = activeChildren.filter((c) => !isUnderAwaiting(c));
+    if (!orphans.length) return [];
+
+    const orphanSummaryItems = orphans.map((c) => ({
+      id: c.id,
+      assignedTo: c.assignedTo,
+      title: c.title,
+      status: c.status,
+      elapsedSec: c.elapsedSec,
+    }));
+    const briefList = orphans
+      .slice(0, 5)
+      .map((c) => `${c.id}(${c.assignedTo}:${c.status})`)
+      .join("、");
+    const suffix = orphans.length > 5 ? ` 等共 ${orphans.length} 项` : "";
+    const notice = `⚠️ 主任务 ${taskId} 已结单，但名下仍有未收口孤儿子任务：${briefList}${suffix}。请用 \`co task children\` 核查，不再需要时立即执行 \`co abort --children\` 或 \`co abort <岗位> --task <taskId>\` 止损。`;
+
+    if (runId) {
+      this.db.addRunEvent(runId, roleId, "orphan_subtasks_detected", notice, {
+        taskId,
+        orphanTaskIds: orphans.map((c) => c.id),
+        orphans: orphanSummaryItems,
+      });
+    }
+    this.db.addMessage({
+      channel: `role:${roleId}`,
+      sender: "system",
+      recipient: roleId,
+      taskId,
+      kind: "alert",
+      content: notice,
+    });
+    this.broadcast("role_notice", notice, roleId);
+    this.broadcast("orphan_subtasks_detected", {
+      taskId,
+      roleId,
+      orphanTaskIds: orphans.map((c) => c.id),
+      orphans: orphanSummaryItems,
+      notice,
+    });
+
+    const latestTask = this.db.getTask(taskId);
+    if (latestTask) {
+      let existingArtifacts = null;
+      try {
+        existingArtifacts = JSON.parse(latestTask.artifacts_json || "null");
+      } catch {}
+      const nextArtifacts = existingArtifacts && typeof existingArtifacts === "object" && !Array.isArray(existingArtifacts)
+        ? { ...existingArtifacts, orphanSubtasks: orphanSummaryItems }
+        : { orphanSubtasks: orphanSummaryItems };
+      const nextSummary = ownerFacing
+        ? latestTask.result_summary
+        : [latestTask.result_summary, notice].filter(Boolean).join("\n\n").slice(0, 1200);
+      const updated = this.db.updateTask(taskId, {
+        resultSummary: nextSummary,
+        artifacts: nextArtifacts,
+      });
+      if (updated) this.broadcast("task_updated", updated);
+    }
+    return orphanSummaryItems;
+  }
+
   isReviewAbort(roleId, taskId) {
     return roleId === REVIEWER && (!this.registry.get(roleId) || this.activeReviewControllers.has(taskId));
   }
 
-  abortRoleRun(roleId, { requestedBy = "owner", reason = "手动中止当前任务", taskId = null, runId = null, sessionId = null, primaryOnly = false } = {}) {
+  abortRoleRun(roleId, { requestedBy = "owner", reason = "手动中止当前任务", taskId = null, runId = null, sessionId = null, primaryOnly = false, cascade = true } = {}) {
     if (this.isReviewAbort(roleId, taskId)) {
       if (runId != null) throw Object.assign(new Error("独立审阅请用 taskId 定向中止"), { status: 400 });
       const canAbortAll = requestedBy === "owner" || requestedBy === "ceo";
@@ -790,8 +1285,8 @@ export class CompanyOrchestrator extends EventEmitter {
         abortedCount++;
       }
       return matched
-        ? { ok: true, aborted: true, roleId, requestedBy, reason, abortedCount }
-        : { ok: false, aborted: false, roleId, reason: "当前没有正在运行的独立审阅任务" };
+        ? { ok: true, aborted: true, roleId, requestedBy, reason, abortedCount, primaryCount: abortedCount, primaryTaskIds: taskId ? [taskId] : [], cascadedCount: 0, cascadedTaskIds: [] }
+        : { ok: false, aborted: false, roleId, reason: "当前没有正在运行的独立审阅任务", abortedCount: 0, primaryCount: 0, primaryTaskIds: [], cascadedCount: 0, cascadedTaskIds: [] };
     }
     // A run selector can never match an unstarted task. A role-wide stop
     // and the primary-only interrupt used by steer keep their active-only scope.
@@ -812,11 +1307,35 @@ export class CompanyOrchestrator extends EventEmitter {
         withdrawn.reject(error);
         if (updated) this.broadcast("task_updated", updated);
         this._pumpRoleQueue(roleId);
-        return { ok: true, aborted: true, abortedCount: 1, queued: true, roleId, taskId,
-          sessionId: item.roleSessionId, requestedBy, reason };
+        const childRes = cascade
+          ? this.abortChildTasks({
+              parentTaskId: taskId,
+              requestedBy,
+              reason: `父任务 ${taskId} 已撤回，级联止损: ${reason}`,
+              excludeTaskIds: [taskId],
+            })
+          : { abortedCount: 0, abortedTaskIds: [], skippedIndependentTaskIds: [], skippedPermissionTaskIds: [] };
+        return {
+          ok: true,
+          aborted: true,
+          abortedCount: 1 + childRes.abortedCount,
+          primaryCount: 1,
+          primaryTaskIds: [taskId],
+          cascadedCount: childRes.abortedCount,
+          cascadedTaskIds: childRes.abortedTaskIds,
+          skippedIndependentTaskIds: childRes.skippedIndependentTaskIds,
+          skippedPermissionTaskIds: childRes.skippedPermissionTaskIds,
+          queued: true,
+          roleId,
+          taskId,
+          sessionId: item.roleSessionId,
+          requestedBy,
+          reason,
+        };
       }
     }
-    let abortedCount = 0;
+    let primaryCount = 0;
+    const primaryTaskIds = [];
     for (const [id, run] of this.activeAbortControllers) {
       if (run.roleId !== roleId || (runId != null && id !== runId) || (taskId != null && run.taskId !== taskId)) continue;
       if (sessionId != null && run.roleSessionId !== sessionId) continue;
@@ -824,11 +1343,98 @@ export class CompanyOrchestrator extends EventEmitter {
       if (!run.controller.signal.aborted) {
         if (!primaryOnly && (taskId || runId || sessionId)) run.cancelledBy = requestedBy;
         run.controller.abort(`${reason} (by ${requestedBy})`);
-        abortedCount++;
+        primaryCount++;
+        if (run.taskId && !primaryTaskIds.includes(run.taskId)) primaryTaskIds.push(run.taskId);
       }
     }
-    return { ok: abortedCount > 0, aborted: abortedCount > 0, abortedCount, roleId, ...(sessionId ? { sessionId } : {}), requestedBy,
-      reason: abortedCount ? reason : "没有匹配的在途任务" };
+    const cascadedTaskIds = [];
+    const skippedIndependentTaskIds = [];
+    const skippedPermissionTaskIds = [];
+    if (cascade && !primaryOnly) {
+      const visited = new Set(primaryTaskIds);
+      if (taskId) visited.add(taskId);
+      const mergeCascade = (res) => {
+        for (const id of res.abortedTaskIds || []) {
+          if (!cascadedTaskIds.includes(id)) cascadedTaskIds.push(id);
+        }
+        for (const id of res.skippedIndependentTaskIds || []) {
+          if (!skippedIndependentTaskIds.includes(id)) skippedIndependentTaskIds.push(id);
+        }
+        for (const id of res.skippedPermissionTaskIds || []) {
+          if (!skippedPermissionTaskIds.includes(id)) skippedPermissionTaskIds.push(id);
+        }
+      };
+      if (taskId) {
+        if (primaryCount > 0) {
+          mergeCascade(this.abortChildTasks({
+            parentTaskId: taskId,
+            requestedBy,
+            reason: `父任务 ${taskId} 已中止，级联止损: ${reason}`,
+            excludeTaskIds: [...visited],
+            visited,
+          }));
+        } else if (runId == null) {
+          // Handle active DB-only task assigned to roleId (e.g. before enqueue or external runner)
+          const dbTask = this.db.getTask(taskId);
+          if (
+            dbTask &&
+            dbTask.assigned_to === roleId &&
+            ACTIVE_TASK_STATUSES.has(dbTask.status) &&
+            (sessionId == null || dbTask.target_session_id === sessionId)
+          ) {
+            const single = this._abortSingleTask(dbTask, { requestedBy, reason });
+            if (single.aborted) {
+              primaryCount = 1;
+              primaryTaskIds.push(taskId);
+              mergeCascade(this.abortChildTasks({
+                parentTaskId: taskId,
+                requestedBy,
+                reason: `父任务 ${taskId} 已中止，级联止损: ${reason}`,
+                excludeTaskIds: [...visited],
+                visited,
+              }));
+            }
+          }
+        }
+      } else {
+        for (const ptId of primaryTaskIds) {
+          mergeCascade(this.abortChildTasks({
+            parentTaskId: ptId,
+            requestedBy,
+            reason: `上级任务 ${ptId} 已中止，级联止损: ${reason}`,
+            excludeTaskIds: [...visited],
+            visited,
+          }));
+        }
+        if (runId == null) {
+          mergeCascade(this.abortChildTasks({
+            roleId,
+            sessionId,
+            requestedBy,
+            reason: `岗位 ${roleId} 已中止，级联止损名下子任务: ${reason}`,
+            excludeTaskIds: [...visited],
+            excludeRoleId: roleId,
+            visited,
+          }));
+        }
+      }
+    }
+    const abortedCount = primaryCount + cascadedTaskIds.length;
+    return {
+      ok: abortedCount > 0,
+      aborted: abortedCount > 0,
+      abortedCount,
+      primaryCount,
+      primaryTaskIds,
+      cascadedCount: cascadedTaskIds.length,
+      cascadedTaskIds,
+      skippedIndependentTaskIds,
+      skippedPermissionTaskIds,
+      roleId,
+      ...(sessionId ? { sessionId } : {}),
+      requestedBy,
+      reason: abortedCount ? reason : "没有匹配的在途任务",
+    };
   }
 
   getCombinedStats() {
@@ -1616,7 +2222,13 @@ export class CompanyOrchestrator extends EventEmitter {
       if (live?.cwd && injectCwd && live.cwd === injectCwd) {
         const ownerDirect = isOwnerDirectTurn(runOpts.roleId, triggerType, runOpts.notifyRole);
         const { ownerTitle } = loadCompanyPromptPolicy({ companyConfig: this.configStore.loadConfig() });
-        const inj = live.inject(`${runOpts.prompt}\n\n${audienceRule(triggerType === "owner_chat", ownerTitle)}`, { taskId: runOpts.taskId || null, ownerDirect });
+        const activeSubtasksSection = formatActiveSubtasksSection(this._getActiveSubtasksForPrompt(runOpts.roleId, runOpts.taskId || null));
+        const injectedBody = [
+          runOpts.prompt,
+          audienceRule(triggerType === "owner_chat", ownerTitle),
+          activeSubtasksSection,
+        ].filter(Boolean).join("\n\n");
+        const inj = live.inject(injectedBody, { taskId: runOpts.taskId || null, ownerDirect });
         if (inj?.accepted && inj.promise) {
           if (opts.taskId) {
             this.db.updateTask(opts.taskId, { status: TASK_STATUS.RUNNING });
@@ -1697,6 +2309,12 @@ export class CompanyOrchestrator extends EventEmitter {
                   resultSummary: cleanText.slice(0, 1200),
                 });
                 this.broadcast("task_updated", this.db.getTask(opts.taskId));
+                this._checkOrphanSubtasksOnDone({
+                  taskId: opts.taskId,
+                  roleId: opts.roleId,
+                  runId: live.runId,
+                  ownerFacing: triggerType === "owner_chat",
+                });
               }
               this.broadcast("stats_updated", this.getCombinedStats());
               return {
@@ -1737,6 +2355,12 @@ export class CompanyOrchestrator extends EventEmitter {
                   resultSummary: `Error: ${err?.message || String(err)}`,
                 });
                 this.broadcast("task_updated", this.db.getTask(opts.taskId));
+                this.abortChildTasks({
+                  parentTaskId: opts.taskId,
+                  requestedBy: err?.cancelledBy || "system",
+                  reason: `父任务 ${opts.taskId} 执行失败，自动级联止损子任务`,
+                  excludeTaskIds: [opts.taskId],
+                });
               }
               throw err;
             }
@@ -2249,15 +2873,16 @@ export class CompanyOrchestrator extends EventEmitter {
       const policy = loadCompanyPromptPolicy({ companyConfig: liveConfig, paths: this.paths });
       const { directReports, memoryIndexText, skillsIndexText } = promptInputs;
       const otherSessions = this._getSiblingSessionsForPrompt(roleId, platformSessionId);
+      const activeSubtasks = this._getActiveSubtasksForPrompt(roleId, taskId);
       const contextHash = computeContextHash(memoryIndexText, skillsIndexText, {
         role, directReports, rules: fingerprintWorkspaceRules(this.paths, effectiveCwd, role.domainRefs),
         policy,
       });
       providerSession = { sessionId: platformSessionId, roleId, runtime: role.runtime, contextHash, cwd: cwd ? effectiveCwd : undefined };
-      const systemPrompt = buildRoleSystemPrompt({ ...promptInputs, ownerFacing, cwd: effectiveCwd, otherSessions, policy });
+      const systemPrompt = buildRoleSystemPrompt({ ...promptInputs, ownerFacing, cwd: effectiveCwd, otherSessions, activeSubtasks, policy });
       const prevHash = activeCtxHash;
       const resumeAnchor = buildResumeRoleAnchor({
-        role, directReports, ownerFacing, cwd: effectiveCwd, paths: this.paths, otherSessions, policy,
+        role, directReports, ownerFacing, cwd: effectiveCwd, paths: this.paths, otherSessions, activeSubtasks, policy,
         contextDelta: sessionIdToUse && prevHash && prevHash !== contextHash
           ? { prevHash, nextHash: contextHash, indexPath: this.memoryStore?.indexPath } : null,
       });
@@ -2391,6 +3016,7 @@ export class CompanyOrchestrator extends EventEmitter {
       if (taskId && !skipMarkTaskDone) {
         this.db.updateTask(taskId, { status: TASK_STATUS.DONE, resultSummary: finalOutput.slice(0, 1200) });
         this.broadcast("task_updated", this.db.getTask(taskId));
+        this._checkOrphanSubtasksOnDone({ taskId, roleId, runId, ownerFacing });
       }
 
       terminalEmployeeState = {
@@ -2439,6 +3065,12 @@ export class CompanyOrchestrator extends EventEmitter {
         if (taskId) {
           this.db.updateTask(taskId, { status: TASK_STATUS.FAILED, resultSummary: `${invalidCwd ? "Error" : "已中止"}: ${err.message}` });
           this.broadcast("task_updated", this.db.getTask(taskId));
+          this.abortChildTasks({
+            parentTaskId: taskId,
+            requestedBy: err.cancelledBy || "system",
+            reason: `父任务 ${taskId} ${invalidCwd ? "执行失败" : "已中止"}，自动级联止损子任务`,
+            excludeTaskIds: [taskId],
+          });
         }
         terminalEmployeeState = {
           status: invalidCwd && this.getEmployeeState(roleId)?.status === EMPLOYEE_STATUS.TRIPPED
@@ -2468,6 +3100,12 @@ export class CompanyOrchestrator extends EventEmitter {
       if (taskId) {
         this.db.updateTask(taskId, { status: TASK_STATUS.FAILED, resultSummary: hardTimedOut ? err.message.slice(0, 1200) : `Error: ${err.message}` });
         this.broadcast("task_updated", this.db.getTask(taskId));
+        this.abortChildTasks({
+          parentTaskId: taskId,
+          requestedBy: "system",
+          reason: `父任务 ${taskId} 执行失败，自动级联止损子任务`,
+          excludeTaskIds: [taskId],
+        });
       }
 
       terminalEmployeeState = {

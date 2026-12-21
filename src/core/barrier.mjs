@@ -158,6 +158,7 @@ export async function delegateBatch(
       resourceLocks: item.resourceLocks,
       depth: depth + 1,
       verifyCmd: item.verifyCmd,
+      expectsCallback: true,
     });
     recordRequest(orch, childTask, "batch");
     orch.broadcast("task_updated", childTask);
@@ -301,20 +302,32 @@ export async function evaluateBarrier(orch, barrierId, { settledTaskId = null, u
   let claimedBarrier = orch.db.getBarrier(barrierId);
   if (triggerReason === "first_hit") {
     const siblings = orch.db.listTasksByBarrier(barrierId);
+    const raceReason = `竞速批次 ${claimedBarrier.id} 已有下属命中 (first_hit)，自动止损冗余任务`;
     for (const sib of siblings) {
       if (sib.id === settledTaskId) continue;
-      if (![TASK_STATUS.RUNNING, TASK_STATUS.QUEUED].includes(sib.status)) continue;
-      const abortRes = orch.abortRoleRun(sib.assigned_to, {
-        taskId: sib.id, requestedBy: claimedBarrier.caller_role || "barrier",
-        reason: `竞速批次 ${claimedBarrier.id} 已有下属命中 (first_hit)，自动止损冗余任务`,
-      });
-      const updatedSib = orch.db.updateTask(sib.id, {
-        status: TASK_STATUS.FAILED,
-        resultSummary: abortRes?.aborted
-          ? "已由 first_hit 竞速止损自动中止"
-          : "已由 first_hit 竞速止损自动取消",
-      });
-      if (updatedSib) orch.broadcast("task_updated", updatedSib);
+      if ([TASK_STATUS.RUNNING, TASK_STATUS.QUEUED].includes(sib.status)) {
+        const abortRes = orch.abortRoleRun(sib.assigned_to, {
+          taskId: sib.id,
+          requestedBy: claimedBarrier.caller_role || "barrier",
+          reason: raceReason,
+        });
+        const cascadeNote = abortRes?.cascadedCount > 0 ? `（含级联子任务 ${abortRes.cascadedCount} 项）` : "";
+        const updatedSib = orch.db.updateTask(sib.id, {
+          status: TASK_STATUS.FAILED,
+          resultSummary: (abortRes?.aborted
+            ? "已由 first_hit 竞速止损自动中止"
+            : "已由 first_hit 竞速止损自动取消") + cascadeNote,
+        });
+        if (updatedSib) orch.broadcast("task_updated", updatedSib);
+      } else if (sib.status === TASK_STATUS.FAILED) {
+        // Ensure any lingering active descendants of an already-failed branch are also stopped.
+        orch.abortChildTasks?.({
+          parentTaskId: sib.id,
+          requestedBy: claimedBarrier.caller_role || "barrier",
+          reason: raceReason,
+          excludeTaskIds: [sib.id],
+        });
+      }
     }
     structuredResults = buildBarrierStructuredResults(orch, barrierId);
     claimedBarrier = orch.db.updateBarrier(barrierId, { results: structuredResults });

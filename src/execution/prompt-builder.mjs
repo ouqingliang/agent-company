@@ -45,8 +45,8 @@ export const audienceRule = (ownerFacing, ownerTitle = DEFAULT_OWNER_TITLE) => o
   : "本轮为内部工作。直接说事，必要时称岗位，不沿用先前对话的称呼。";
 
 const DEFAULT_WRITING_RULE = "面向人读的文档由实际业务负责岗依原件撰写，用完整短句讲清因果、差异与结论；源码路径、实现细节与原始记录留原件或附录，发前按需用 co doc-lint 校验，勿为写稿唤醒无关部门。";
-const DEFAULT_AUTONOMY = "🟢 绿灯自主闭环到底（严禁发 co decide 或在汇报里问「要不要继续/请拍板」）：明确 Bug 修复、更新特性分支、本地测试验证、常规巡检与常规平台修复。🟡 仅重大架构方向取舍、重大流程与核心交互变更、或合入主干/生产发布前走 co decide。🔴 严禁擅动未授权生产服务或对外正式发布。";
-const DELEGATION = "禁用 CLI 内置 invoke_subagent / define_subagent / swarm；只派给直属下属。绿灯单目标一次闭环授权，只给目标、边界与验收，不拆段或代写施工步骤。遇异常先 co mem search 查历史根因再派单，严禁失忆重查。并行派 2 名及以上下属统一用 co batch（1 次汇总回调），严禁连发零散 co delegate --async。异步重活派完立即释放回合，不死等超过 5 分钟。原单回调足够时不再派回检。后台长跑用 co schedule --when-file --notify 监听交付结果，同一产物只留一个监听。派单默认不限时，严禁设硬超时中途砍停；同一目标和复盘沿原单更新，偏题或卡死时止损。";
+const DEFAULT_AUTONOMY = "可直接自主闭环到底（严禁发 co decide 或在汇报里问「要不要继续/请拍板」）：明确 Bug 修复、更新特性分支、本地测试验证、常规巡检与常规平台修复。仅重大架构方向取舍、重大流程与核心交互变更、或合入主干/生产发布前先走 co decide 请示。严禁擅动未授权生产服务或对外正式发布。";
+const DELEGATION = "禁用 CLI 内置 invoke_subagent / define_subagent / swarm；只派给直属下属。授权内单目标一次闭环授权，只给目标、边界与验收，不拆段或代写施工步骤。遇异常先 co mem search 查历史根因再派单，严禁失忆重查。并行派 2 名及以上下属统一用 co batch（1 次汇总回调），严禁连发零散 co delegate --async。异步重活派完立即释放回合，不死等超过 5 分钟。原单回调足够时不再派回检。后台长跑用 co schedule --when-file --notify 监听交付结果，同一产物只留一个监听。派单默认不限时，严禁设硬超时中途砍停；同一目标和复盘沿原单更新，偏题或卡死时止损。";
 const ASK_RULE = "co ask --async 也会建任务。无需回复的同步写回原单，不发询问。有来自同一上级的在途非批次派单时，沿原单推进，勿再用 co ask；确遇阻塞需立即裁决才用 --reason blocked。";
 const T2_DELEGATION = "你像 CEO 一样统筹本部门，对上级负责。按职责选合适的在岗直属 T3，明确权限，默认由专员动手、自测并交付。暂停岗位不可派，无合适人选时在授权内自办。仅在遇到实质阻塞或偏差时沿原单合并纠偏。抽查交付原件，复用已核实的结果，不重复施工。";
 const CEO_DELEGATION = "决策者直接交办时，凡读长码、改代码逻辑或跑验证一律派单并在 2 分钟内结束回合回复分工，不把决策者晾在单回合闷头干活；仅已核清的几行确定性小改或轻量收尾可直接就地闭环，确需亲自核查超 1~2 分钟先发 co report --progress 短回执再继续。";
@@ -148,8 +148,36 @@ export function formatSiblingSessionsSection(otherSessions = [], maxSlots = 4) {
   ].join("\n");
 }
 
+export function formatElapsedCompact(ms) {
+  const sec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (min < 60) return remSec ? `${min}m${remSec}s` : `${min}m`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin ? `${hr}h${remMin}m` : `${hr}h`;
+}
+
+export function formatActiveSubtasksSection(activeSubtasks = []) {
+  const list = Array.isArray(activeSubtasks) ? activeSubtasks : [];
+  if (!list.length) return "";
+  const lines = list.map((t) => {
+    const indent = "  ".repeat(Math.min(4, Math.max(0, Number(t.treeDepth || 0))));
+    const elapsed = formatElapsedCompact(t.elapsedMs ?? (Number(t.elapsedSec || 0) * 1000));
+    const statusLabel = t.status === "queued" ? `queued · 等待 ${elapsed}` : `${t.status} · 已运行 ${elapsed}`;
+    return `${indent}- ${t.id} | ${t.assignedTo || t.assigned_to} | ${clip(t.title || "未命名任务", 40)} | ${statusLabel}`;
+  });
+  return [
+    `[名下在途子任务 (${list.length})]`,
+    ...lines,
+    "（查明细用 `co task children`，不再需要时用 `co abort --children` 或 `co abort <岗位> --task <taskId>` 立即止损）",
+  ].join("\n");
+}
+
 export function buildResumeRoleAnchor({
   role, directReports = [], cwd = "", contextDelta = null, paths, companyConfig = null, otherSessions = [],
+  activeSubtasks = [],
   ownerFacing = false, policy = loadCompanyPromptPolicy({ companyConfig, paths }),
 }) {
   const { manager, delegation } = management(role, directReports);
@@ -158,6 +186,7 @@ export function buildResumeRoleAnchor({
   const docs = roleDocs(role);
   const refs = role.domainRefs?.map(({ label, path: p }) => `${label}(${p})`).join(" | ");
   const siblingSection = formatSiblingSessionsSection(otherSessions, Math.max(role?.maxConcurrency || 1, 4));
+  const activeSubtasksSection = formatActiveSubtasksSection(activeSubtasks);
   return [
     `[当前身份: ${role.id} (${role.name}, T${role.tier}) | 当前目录: ${cwd}]`,
     audienceRule(ownerFacing, policy.ownerTitle),
@@ -168,6 +197,7 @@ export function buildResumeRoleAnchor({
     delegation && RESUME_DELEGATION_SHORT,
     refs && `[部门核心参考: ${refs}]`,
     siblingSection,
+    activeSubtasksSection,
     contextDelta && [
       `[上下文变更提示] 岗位规则或知识指纹由 ${contextDelta.prevHash} 变为 ${contextDelta.nextHash}（仅变化当轮提示一次）。`,
       docs.trim() && `当前岗位说明 (AGENTS.md)：\n${docs}`,
@@ -186,6 +216,7 @@ export function buildResumeRoleAnchor({
 export function buildRoleSystemPrompt({
   role, companyConfig = {}, pendingDecisions = [],
   memoryIndexText = "", skillsIndexText, directReports = [], paths, cwd, unreadInboxCount = 0, otherSessions = [],
+  activeSubtasks = [],
   ownerFacing = false, policy = loadCompanyPromptPolicy({ companyConfig, paths }),
 }) {
   const { ceo, manager, brief, delegation } = management(role, directReports);
@@ -194,11 +225,11 @@ export function buildRoleSystemPrompt({
   const commands = [
     "co org/task 查状态，co ask --async 协作，co mem search/log 查记忆，co doc-lint 验收人读稿。",
     !ceo && ASK_RULE,
-    delegation && `co delegate/batch 附 --ref-file、--verify；co review 独审；co abort --task 止损；co session new 重开下属会话。
+    delegation && `co delegate/batch 附 --ref-file、--verify；co review 独审；co task children 查名下子任务，co abort --children / --task 级联止损；co session new 重开下属会话。
 ${STEER_RULE}`,
     manager && "co schedule 自定时回检，co inbox 核销，co role reset 后用 co org 核验。",
     auth.canManageOrg && `co role hire/update/delete 管编制${ceo ? "" : `（tier: 3、reportsTo: "${role.id}"）`}。`,
-    ceo && `仅真正黄灯大改才用 co decide；co report 只给${policy.ownerTitle}说大白话主干结论与动作（底层细节留原件链接，硬上限 4000 字/90 行）。`,
+    ceo && `仅真正需要决策者拍板的重大改动才用 co decide；co report 只给${policy.ownerTitle}说大白话主干结论与动作（底层细节留原件链接，硬上限 4000 字/90 行）。`,
     auth.canGitPush && "co sync 可做双仓同步，co self-upgrade 按权限门禁。",
     "参数查 co <命令> --help。",
   ].filter(Boolean).join("\n");
@@ -217,7 +248,7 @@ ${STEER_RULE}`,
     ceo && policy.extraCeo,
     role.domainRefs?.length && `## 本部门核心参考锚点（动手前核原件）\n${role.domainRefs.map(({ label, path: p }) => `- **${label}**: \`${p}\``).join("\n")}`,
     role.guardrails?.forbiddenActions?.length && `## 额外禁止事项\n${role.guardrails.forbiddenActions.map((x) => `- ${x}`).join("\n")}`,
-    manager && `## 三色自主权边界\n${policy.autonomyRule}\n${decisionRule}`,
+    manager && `## 自主权与审批边界\n${policy.autonomyRule}\n${decisionRule}`,
     delegation && [
       "## 管理者强制 Review 与调度止损规范", delegation,
       "强制 Review 门槛：抽检真实 diff、原始日志或回执，严禁只看摘要直接放行。竞速用 first_hit，流式用 each_done，异步不阻塞。",
@@ -231,5 +262,6 @@ ${STEER_RULE}`,
     ceo && pendingDecisions.length && `当前待${policy.ownerTitle}确认事项 (${pendingDecisions.length})：${clip(pendingDecisions.map((d) => `${d.id} ${d.title}`).join(" | "), 240)}`,
     ceo && unreadInboxCount > 0 && `CEO 收件箱有 ${unreadInboxCount} 条未读。`,
     formatSiblingSessionsSection(otherSessions, Math.max(role?.maxConcurrency || 1, 4)),
+    formatActiveSubtasksSection(activeSubtasks),
   ].filter(Boolean).join("\n");
 }

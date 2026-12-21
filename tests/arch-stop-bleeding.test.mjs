@@ -45,7 +45,7 @@ function makeCompany(t, opts = {}) {
   return { root, companyDir, app, write };
 }
 
-test("Fix 1: MemoryStore indexes only depth 2-4 SUMMARY.md and retires >14d workspaces docs from default search", async (t) => {
+test("Fix 1: MemoryStore indexes only depth 2-4 SUMMARY.md and keeps >14d workspaces docs recallable via continuous decay", async (t) => {
   const { app, write } = makeCompany(t);
   const token = "fix1-search-token";
   write(".env.local", `AGENT_COMPANY_AUTH_TOKEN=${token}\n`);
@@ -69,20 +69,24 @@ test("Fix 1: MemoryStore indexes only depth 2-4 SUMMARY.md and retires >14d work
   const oldFile = write("workspaces/ceo/legacy-task/SUMMARY.md", "expiredFourteenDaysToken 历史结论");
   const fifteenDaysAgo = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
   fs.utimesSync(oldFile, fifteenDaysAgo, fifteenDaysAgo);
+  write("archive/legacy-archive.md", "archiveOnlyToken 归档结论");
 
-  assert.equal(app.memoryStore.search("expiredFourteenDaysToken").length, 0);
-  assert.equal(app.memoryStore.search("expiredFourteenDaysToken", { includeArchive: true }).length, 1);
-  assert.equal(app.memoryStore.search("expiredFourteenDaysToken", { scope: "archive" }).length, 1);
+  // No 14-day hard cutoff: old workspace docs remain recallable in default search & workspaces scope (not moved into archive)
+  assert.equal(app.memoryStore.search("expiredFourteenDaysToken").length, 1);
+  assert.equal(app.memoryStore.search("expiredFourteenDaysToken", { scope: "archive" }).length, 0);
+  // archive/ directory still respects includeArchive semantics
+  assert.equal(app.memoryStore.search("archiveOnlyToken").length, 0);
+  assert.equal(app.memoryStore.search("archiveOnlyToken", { includeArchive: true }).length, 1);
 
   const cliDefault = JSON.parse(
     (await execFileAsync(process.execPath, [CO_BIN, "mem", "search", "expiredFourteenDaysToken", "--json"], {
       env: { ...process.env, AGENT_COMPANY_URL: base, AGENT_COMPANY_AUTH_TOKEN: token },
     })).stdout
   );
-  assert.equal(cliDefault.results.length, 0);
+  assert.equal(cliDefault.results.length, 1);
 
   const cliWithArchive = JSON.parse(
-    (await execFileAsync(process.execPath, [CO_BIN, "mem", "search", "expiredFourteenDaysToken", "--include-archive", "--json"], {
+    (await execFileAsync(process.execPath, [CO_BIN, "mem", "search", "archiveOnlyToken", "--include-archive", "--json"], {
       env: { ...process.env, AGENT_COMPANY_URL: base, AGENT_COMPANY_AUTH_TOKEN: token },
     })).stdout
   );
@@ -390,9 +394,9 @@ test("Fix 5a/5b/5c: Slim resume anchor, 0-Token wait-for-idle upgrade queue, and
   assert.ok(steady.length < cold.length * 0.4, `expected slim resume anchor, got ${steady.length} vs ${cold.length}`);
   assert.match(steady, /invoke_subagent/);
   assert.match(steady, /platform-lead/);
-  assert.doesNotMatch(steady, /🟢 绿灯自主闭环到底/);
+  assert.doesNotMatch(steady, /可直接自主闭环到底/);
   assert.match(changed, /\[上下文变更提示\]/);
-  assert.match(changed, /🟢 绿灯自主闭环到底/);
+  assert.match(changed, /可直接自主闭环到底/);
 
   // 5b) 0-Token wait-for-idle upgrade queue (409 mentions --wait, idempotent enqueue, status, cancel, auto-trigger on idle)
   const exitCodes = [];

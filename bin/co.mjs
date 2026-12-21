@@ -91,6 +91,7 @@ const BOOL_FLAGS = new Set([
   "--wait",
   "--cancel",
   "--include-archive",
+  "--children",
 ]);
 
 const VAL_FLAGS = new Set([
@@ -100,6 +101,7 @@ const VAL_FLAGS = new Set([
   "--commit",
   "--msg",
   "--role",
+  "--parent",
   "--goal",
   "--status",
   "--context",
@@ -108,6 +110,8 @@ const VAL_FLAGS = new Set([
   "--count",
   "--mode",
   "--tier",
+  "--runtime",
+  "--model",
   "--json",
   "--at",
   "--in",
@@ -168,6 +172,7 @@ export function parseFlags(args, { jsonOutput = false } = {}) {
     else if (a === "--wait") flags.wait = true;
     else if (a === "--cancel") flags.cancel = true;
     else if (a === "--include-archive") flags.includeArchive = true;
+    else if (a === "--children") flags.children = true;
     else if (a === "--json" && jsonOutput) flags.json = true;
     else if (VAL_FLAGS.has(a)) {
       const next = args[i + 1];
@@ -216,18 +221,19 @@ function printUsage() {
   co decide "<title>" --context "<背景与建议>" [--options "A|B"]   (CEO 向老板发起确认)
   co report "<正文>" [--title "<标题>"] [--file <path>] [--progress] (仅 CEO 向老板推送正式汇报或阶段短回执)
   co delegate <roleId> "<task>" [--file <path>] [--ref-file <原件，可重复>] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--barrier <id>] [--new] [--async|--sync] [--wake|--no-wake] [--soft-timeout <d>] [--verify "<cmd>"]
-  co review "<验收要求>" [--file <要求文件>] [--dir <目录>] [--diff <git范围>] [--ref-file <原件，可重复>] [--target-file <交付文件，可重复>] [--perspectives "视角1,视角2"] [--timeout <秒>] [--tier fast|milestone]（取材时向标准错误输出任务 ID，放行退出 0，打回退出 2）
+  co review "<验收要求>" [--file <要求文件>] [--dir <目录>] [--diff <git范围>] [--ref-file <原件，可重复>] [--target-file <交付文件，可重复>] [--perspectives "视角1,视角2"] [--runtime <rt>] [--model <m>] [--timeout <秒>] [--tier fast|milestone]（取材时向标准错误输出任务 ID，放行退出 0，打回退出 2）
 ${meetingUsage}
   co schedule add <roleId> "<task>" (--at ... | --in ... | --every ... | --daily HH:MM) [--when-file <path>] [--notify <roleId>] [--file <path>] [--title ...] [--dir <p>] [--session <id>] [--new] [--silent|--no-silent]
   co schedule list [--all | --status pending|fired|cancelled|failed]（默认活跃派单及内置周期） | get <id> | cancel <id>
   co batch --file <tasks.json> | --json '<json>' [--title "<批次标题>"] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--ref-file <默认原件，可重复>] [--mode all_or_any_fail|all_settled|each_done|first_hit] [--soft-timeout <d>] [--verify "<cmd>"]
   co barrier list | <barrierId> | create "<标题>" [--count <N>] [--mode ...] | seal <barrierId>
   co steer <roleId> "<纠偏指令>" [--session <id>] [--queue]  立即打断并保会话纠偏（加 --queue 则等本轮跑完再执行）
-  co abort <roleId> [--task <taskId>] [--run <runId>] [--session <id>] [--reason "..."]  --task 可撤回排队任务，省略选择器仅中止当前运行
+  co abort <roleId> [--task <taskId>] [--run <runId>] [--session <id>] [--reason "..."]  默认级联止损其名下在途后代子任务树（--task 可撤回排队任务）
+  co abort --children [--task <parentTaskId>] [--reason "..."]  一键级联中止名下全部在途子任务树（不中止调用者自身）
   co abort ephemeral-reviewer [--task <taskId>] [--reason "..."]  中止指定审阅或调用者有权中止的全部审阅
   co inbox [list|read <id>|ack <id,...|routine>] [--status ...]  查看或核销 CEO 收件箱
   co inbox notices                                             查看当前岗位的定向系统提醒
-  co task <taskId> | list                                      查询异步/历史任务状态与结果
+  co task <taskId> | list | children|mine [--parent <taskId>] [--role <roleId>] [--all] [--json]  查询任务与名下子任务树
   co ask <roleId> "<question>" [--dir <p>] [--session <id>] [--async] [--reason blocked]
   co session list [roleId] [--all] | new <roleId> [reason] [--topic "<标题>"] [--dir <p>] [--lock <tag>] | archive <sessionId> | unarchive <sessionId>
   co mem log "<note>"                                          写入独立记忆仓今日流水
@@ -256,7 +262,12 @@ if (isCliEntry) await main();
 async function main() {
 const [, , cmd, ...rest] = process.argv;
 const { pos, flags } = parseFlags(rest, {
-  jsonOutput: (cmd === "mem" && rest[0] === "search") || (cmd === "decide" && rest[0] === "list") || cmd === "doc-lint",
+  jsonOutput:
+    (cmd === "mem" && rest[0] === "search") ||
+    (cmd === "decide" && rest[0] === "list") ||
+    (cmd === "task" && ["children", "mine"].includes(rest[0])) ||
+    cmd === "abort" ||
+    cmd === "doc-lint",
 });
 
 try {
@@ -657,8 +668,35 @@ try {
   }
 
   if (cmd === "abort") {
+    if (flags.children) {
+      if (pos.length > 1) throw new Error('用法: co abort --children [roleId] [--task <parentTaskId>] [--reason "止损原因"]');
+      if (flags.task !== undefined && !flags.task.trim()) throw new Error("--task 需要指定父任务 ID");
+      const out = await req("POST", "/api/tasks/abort-children", {
+        requestedBy: CALLER,
+        parentTaskId: flags.task || null,
+        currentTaskId: PARENT_TASK,
+        roleId: pos[0] || flags.role || null,
+        reason: flags.reason || `由 ${CALLER} 一键级联止损名下子任务`,
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(out, null, 2));
+      } else if (out.abortedCount > 0) {
+        const skipNote = out.skippedIndependentTaskIds?.length
+          ? `（保留独立任务 ${out.skippedIndependentTaskIds.length} 项）`
+          : "";
+        console.log(
+          `已级联中止名下在途子任务 ${out.abortedCount} 项 (${out.abortedTaskIds.join(", ")}) (by ${out.requestedBy}): ${out.reason}${skipNote}`
+        );
+      } else {
+        const skipNote = out.skippedIndependentTaskIds?.length
+          ? `（名下有 ${out.skippedIndependentTaskIds.length} 项独立任务未受影响）`
+          : "";
+        console.log(`当前名下没有可中止的在途子任务${skipNote}`);
+      }
+      process.exit(0);
+    }
     const roleId = pos[0];
-    if (pos.length !== 1) throw new Error('用法: co abort <roleId> [--task <taskId>] [--run <runId>] [--session <sessionId>] [--reason "止损原因"]');
+    if (pos.length !== 1) throw new Error('用法: co abort <roleId> [--task <taskId>] [--run <runId>] [--session <sessionId>] [--reason "止损原因"] 或 co abort --children [--task <parentTaskId>] [--reason "..."]');
     if (flags.task !== undefined && !flags.task.trim()) throw new Error("--task 需要指定任务 ID");
     if (flags.run !== undefined && !flags.run.trim()) throw new Error("--run 需要指定运行 ID");
     if (flags.session !== undefined && !flags.session.trim()) throw new Error("--session 需要指定会话 ID");
@@ -667,9 +705,23 @@ try {
       reason: flags.reason || `由 ${CALLER} 手动止损中止`,
       taskId: flags.task, runId: flags.run, ...(flags.session !== undefined ? { sessionId: flags.session } : {}),
     });
+    if (flags.json) {
+      console.log(JSON.stringify(out, null, 2));
+      process.exit(0);
+    }
+    const cascadeSuffix = out.cascadedCount > 0
+      ? `；级联中止子任务 ${out.cascadedCount} 项 (${out.cascadedTaskIds.join(", ")})`
+      : "";
+    const primaryIds = Array.isArray(out.primaryTaskIds) && out.primaryTaskIds.length
+      ? ` [${out.primaryTaskIds.join(", ")}]`
+      : "";
     console.log(
-      out.queued ? `已撤回 ${out.roleId} 排队任务 ${out.taskId} (by ${out.requestedBy}): ${out.reason}` : out.aborted
-        ? `已中止 ${out.roleId} 当前运行任务${out.abortedCount > 1 ? `（${out.abortedCount} 项）` : ""} (by ${out.requestedBy}): ${out.reason}`
+      out.queued
+        ? `已撤回 ${out.roleId} 排队任务 ${out.taskId} (by ${out.requestedBy}): ${out.reason}${cascadeSuffix}`
+        : out.aborted
+        ? out.primaryCount > 0
+          ? `已中止 ${out.roleId} 当前运行任务${out.primaryCount > 1 ? `（主任务 ${out.primaryCount} 项）` : ""}${primaryIds} (by ${out.requestedBy}): ${out.reason}${cascadeSuffix}`
+          : `已级联中止 ${out.roleId} 名下在途子任务 ${out.cascadedCount} 项 (${out.cascadedTaskIds.join(", ")}) (by ${out.requestedBy}): ${out.reason}`
         : `未中止 ${out.roleId}: ${out.reason || "当前无在途任务"}`
     );
     process.exit(0);
@@ -724,6 +776,44 @@ try {
 
   if (cmd === "task") {
     const id = pos[0];
+    if (id === "children" || id === "mine") {
+      if (flags.parent !== undefined && !flags.parent.trim()) throw new Error("--parent 需要指定父任务 ID");
+      if (flags.role !== undefined && !flags.role.trim()) throw new Error("--role 需要指定岗位 ID");
+      const params = new URLSearchParams();
+      if (flags.parent) params.set("parent", flags.parent.trim());
+      else if (flags.role) params.set("role", flags.role.trim());
+      else {
+        params.set("role", CALLER);
+        if (PARENT_TASK) params.set("currentTaskId", PARENT_TASK);
+      }
+      if (flags.all) params.set("all", "1");
+      const out = await req("GET", `/api/tasks/children?${params}`);
+      if (flags.json) {
+        console.log(JSON.stringify(out, null, 2));
+        process.exit(0);
+      }
+      if (!out.tasks?.length) {
+        console.log(flags.all ? "(名下暂无子任务记录)" : "(名下暂无在途子任务)");
+        process.exit(0);
+      }
+      const fmtSec = (s) => {
+        const n = Math.max(0, Math.floor(Number(s) || 0));
+        if (n < 60) return `${n}s`;
+        const m = Math.floor(n / 60);
+        const rem = n % 60;
+        if (m < 60) return rem ? `${m}m${rem}s` : `${m}m`;
+        const h = Math.floor(m / 60);
+        const rm = m % 60;
+        return rm ? `${h}h${rm}m` : `${h}h`;
+      };
+      for (const t of out.tasks) {
+        const indent = "  ".repeat(Math.min(6, Math.max(0, Number(t.treeDepth || 0))));
+        const elapsed = fmtSec(t.elapsedSec);
+        const tag = t.independent ? " [独立]" : "";
+        console.log(`${indent}[${String(t.status || "").toUpperCase()}] ${t.id} | ${t.created_by} -> ${t.assigned_to} | ${t.title} | ${elapsed}${tag}`);
+      }
+      process.exit(0);
+    }
     if (!id || id === "list") {
       const { tasks } = await req("GET", "/api/tasks");
       for (const t of (tasks || []).slice(0, 20)) {
@@ -838,7 +928,12 @@ try {
     const out = await req("GET", `/api/memory/search?${params}`);
     if (flags.json) console.log(JSON.stringify(out));
     else if (!out.results.length) console.log("没有找到匹配记录。");
-    else for (const hit of out.results) console.log(`[${hit.scope}] ${hit.path}:${hit.line}\n  ${hit.snippet}`);
+    else for (const hit of out.results) {
+      const statusTag = hit.status && hit.status !== "active"
+        ? `|${hit.status}${hit.supersededBy ? `->${hit.supersededBy}` : ""}`
+        : "";
+      console.log(`[${hit.scope}${statusTag}] ${hit.path}:${hit.line}\n  ${hit.snippet}`);
+    }
     process.exit(0);
   }
   if (cmd === "mem" && pos[0] === "log") {
@@ -912,11 +1007,15 @@ try {
   }
 
   if (cmd === "review") {
+    if (flags.runtime !== undefined && !flags.runtime.trim()) throw new Error("--runtime 不能为空");
+    if (flags.model !== undefined && !flags.model.trim()) throw new Error("--model 不能为空");
     const requirement = [pos.join(" "), flags.file && readTextFile(flags.file)].filter(Boolean).join("\n\n").trim();
     const out = await req("POST", "/api/internal/review", {
       callerRole: CALLER, requirement, tier: flags.tier, cwd: flags.dir || process.cwd(), callerCwd: process.cwd(), diffRange: flags.diff,
       refFiles: flags["ref-file"], targetFiles: flags["target-file"], perspectives: flags.perspectives,
       timeoutSec: flags.timeout,
+      ...(flags.runtime !== undefined ? { runtime: flags.runtime.trim() } : {}),
+      ...(flags.model !== undefined ? { model: flags.model.trim() } : {}),
     }, ({ headers }) => {
       const id = headers["x-review-task-id"];
       if (id) console.error(`审阅已登记，可用 co abort ephemeral-reviewer --task ${id} 定向中止`);

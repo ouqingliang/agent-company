@@ -87,6 +87,101 @@ export async function handleCollabRoutes({
     sendJson(res, 200, { tasks, hasMore, limit, offset });
     return true;
   }
+  if (req.method === "GET" && pathname === "/api/tasks/children") {
+    const caller = getCallerRoleId(req, url);
+    const parentTaskId = (url.searchParams.get("parent") || url.searchParams.get("parentId") || url.searchParams.get("parentTaskId") || "").trim() || null;
+    const requestedRoleId = (url.searchParams.get("role") || url.searchParams.get("roleId") || "").trim() || null;
+    const currentTaskId = (url.searchParams.get("currentTaskId") || "").trim() || null;
+    const all = url.searchParams.get("all") === "1" || url.searchParams.get("all") === "true";
+
+    if (parentTaskId) {
+      const parentTask = db.getTask(parentTaskId);
+      if (!parentTask) {
+        sendJson(res, 404, { error: `任务不存在: ${parentTaskId}` });
+        return true;
+      }
+      if (!orchestrator.canControlTask(caller, parentTask)) {
+        sendJson(res, 403, { error: `越权拦截：${caller} 无权查看任务 ${parentTaskId} 的子任务树` });
+        return true;
+      }
+    } else if (requestedRoleId && requestedRoleId !== caller && !orchestrator.canInspectRoleTasks(caller, requestedRoleId)) {
+      sendJson(res, 403, { error: `越权拦截：${caller} 无权查看岗位 ${requestedRoleId} 的子任务树` });
+      return true;
+    }
+
+    const targetRoleId = parentTaskId ? null : (requestedRoleId || caller);
+    const rawTasks = orchestrator.getChildTaskTree({
+      parentTaskId,
+      roleId: targetRoleId,
+      currentTaskId: !parentTaskId && targetRoleId === caller ? currentTaskId : null,
+      activeOnly: !all,
+      includeIndependent: true,
+      excludeAssignedTo: !parentTaskId && targetRoleId === caller ? caller : null,
+    });
+    const tasks = rawTasks.map((item) => {
+      const { treeDepth, independent, expectsCallback, elapsedMs, elapsedSec, assignedTo, ...row } = item;
+      const visible = slimTask(visibleTask(row, caller, (id) => db.listRunsByTask(id)));
+      return { ...visible, assignedTo, treeDepth, independent, expectsCallback, elapsedMs, elapsedSec };
+    });
+    const activeCount = tasks.filter((t) => t.status === "queued" || t.status === "running").length;
+    sendJson(res, 200, {
+      ok: true,
+      scope: { parentId: parentTaskId, roleId: targetRoleId, all },
+      count: tasks.length,
+      activeCount,
+      tasks,
+    });
+    return true;
+  }
+  if (req.method === "POST" && pathname === "/api/tasks/abort-children") {
+    const body = await readJsonBody(req).catch(() => ({}));
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      sendJson(res, 400, { error: "请求体必须为对象" });
+      return true;
+    }
+    const caller = getCallerRoleId(req, url, body);
+    const rawParent = body.parentTaskId ?? body.taskId;
+    if (rawParent !== undefined && rawParent !== null && (typeof rawParent !== "string" || !rawParent.trim())) {
+      sendJson(res, 400, { error: "parentTaskId 必须为非空字符串" });
+      return true;
+    }
+    const rawRole = body.roleId;
+    if (rawRole !== undefined && rawRole !== null && (typeof rawRole !== "string" || !rawRole.trim())) {
+      sendJson(res, 400, { error: "roleId 必须为非空字符串" });
+      return true;
+    }
+    const parentTaskId = rawParent ? rawParent.trim() : null;
+    const requestedRoleId = rawRole ? rawRole.trim() : null;
+    const currentTaskId = typeof body.currentTaskId === "string" && body.currentTaskId.trim() ? body.currentTaskId.trim() : null;
+
+    if (parentTaskId) {
+      const parentTask = db.getTask(parentTaskId);
+      if (!parentTask) {
+        sendJson(res, 404, { error: `任务不存在: ${parentTaskId}` });
+        return true;
+      }
+      if (!orchestrator.canControlTask(caller, parentTask)) {
+        sendJson(res, 403, { error: `越权拦截：${caller} 无权中止任务 ${parentTaskId} 的子任务树` });
+        return true;
+      }
+    } else if (requestedRoleId && requestedRoleId !== caller && !orchestrator.canInspectRoleTasks(caller, requestedRoleId)) {
+      sendJson(res, 403, { error: `越权拦截：${caller} 无权中止岗位 ${requestedRoleId} 的子任务树` });
+      return true;
+    }
+
+    const targetRoleId = parentTaskId ? null : (requestedRoleId || caller);
+    const result = orchestrator.abortChildTasks({
+      parentTaskId,
+      roleId: targetRoleId,
+      currentTaskId: !parentTaskId && targetRoleId === caller ? currentTaskId : null,
+      requestedBy: caller,
+      reason: String(body.reason || "").trim() || `由 ${caller} 一键级联止损名下子任务`,
+      excludeTaskIds: [currentTaskId, parentTaskId].filter(Boolean),
+      excludeRoleId: caller,
+    });
+    sendJson(res, 200, result);
+    return true;
+  }
   const taskMatch = pathname.match(/^\/api\/tasks\/([a-z0-9-]+)$/i);
   if (taskMatch && req.method === "GET") {
     const task = db.getTask(taskMatch[1]);

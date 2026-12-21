@@ -97,14 +97,16 @@ test("T12-2. FTS5 migrates and ranks all six scopes, with Chinese and English hi
       assert.equal(h.path, "memory/topics/plan.md");
       assert.ok(h.scope === "topics" && h.score > 0 && h.line === 2 && h.snippet.includes("文档"), q);
     }
-    assert.equal(store.search("astcach")[0].score, 0);
+    const partialHit = store.search("astcach")[0];
+    assert.equal(partialHit.path, "memory/topics/plan.md");
+    assert.ok(partialHit.score > 0 && partialHit.score < 0.05);
     write("memory/journal/spacing.md", "池塘\n" + "🌱".repeat(160) + "\n第三行池化 PP 和 café。");
     for (const q of ["池化PP", "cafe"]) {
       const [hit] = store.search(q, { scope: "journal" });
       assert.equal(hit.line, 3);
       assert.match(hit.snippet, /第三行池化 PP 和 café/);
     }
-    assert.equal(store.fts.prepare("PRAGMA user_version").get().user_version, 2);
+    assert.equal(store.fts.prepare("PRAGMA user_version").get().user_version, 3);
     for (const q of ['"文档"', '(-:*)', 'OR NEAR "foo*', 'x\u0000" : NOT']) assert.equal((await get(q)).status, 200, q);
 
     const sources = { topics: "memory/INDEX.md", journal: `memory/journal/${new Date().toISOString().slice(0, 10)}.md`,
@@ -121,16 +123,26 @@ test("T12-2. FTS5 migrates and ranks all six scopes, with Chinese and English hi
     const ranked = store.search("rankprobe", { includeArchive: true });
     assert.equal(store.search("rankprobe", { limit: 1 })[0].scope, "skills");
     assert.deepEqual(ranked.slice(1, 3).map(h => h.scope).sort(), ["projects", "topics"]);
-    assert.deepEqual(ranked.slice(3).map(h => h.path), [sources.journal, older, sources.experiments, sources.archive]);
-    assert.ok(ranked.every((h, i) => !i || ranked[i - 1].score >= h.score));
+    // Fresh journal outranks experiments & archive, while 2000-01-01 journal smoothly decays with a positive floor
+    assert.deepEqual(ranked.slice(3).map(h => h.path), [sources.journal, sources.experiments, sources.archive, older]);
+    assert.ok(ranked.every((h, i) => h.score > 0 && (!i || ranked[i - 1].score >= h.score)));
     assert.ok(store.search("sycamore")[0].score > 0);
     for (const [q, line] of [["ycamor", 1], ["ycamor ankprob", 2]]) {
-      assert.deepEqual(store.search(q).map(h => [h.path, h.score, h.line]), [[sources.projects, 0, line]]);
+      const hits = store.search(q);
+      assert.deepEqual(hits.map(h => [h.path, h.line]), [[sources.projects, line]]);
+      assert.ok(hits[0].score > 0 && hits[0].score < 0.05);
     }
     const http = await (await get("交接", { limit: 0 })).json();
     assert.equal(http.results.length, 1);
     const archive = await (await get("交接", { scope: "archive" })).json();
-    assert.deepEqual(JSON.parse((await cli("--json", "交接", "--limit", "1", "--scope", "archive")).stdout), archive);
+    const cliArchive = JSON.parse((await cli("--json", "交接", "--limit", "1", "--scope", "archive")).stdout);
+    assert.equal(cliArchive.results.length, 1);
+    assert.equal(cliArchive.results[0].path, archive.results[0].path);
+    assert.equal(cliArchive.results[0].scope, archive.results[0].scope);
+    assert.equal(cliArchive.results[0].line, archive.results[0].line);
+    assert.equal(cliArchive.results[0].snippet, archive.results[0].snippet);
+    assert.equal(cliArchive.results[0].accessCount, archive.results[0].accessCount + 1);
+    assert.ok(cliArchive.results[0].score > archive.results[0].score);
     assert.match((await cli("交接", "--scope", "experiments")).stdout, /projects\/p1\/experiments\.jsonl:1[\s\S]*交接/);
 
     const stamp = new Date(1700000000000);
@@ -481,7 +493,7 @@ test("T12-5. T2 co delegate defaults to async+wake (--sync still sync), T2-with-
     assert.match(text, /本轮为内部工作/);
     assert.match(text, /invoke_subagent/);
     assert.match(text, /co delegate/);
-    assert.doesNotMatch(text, /实际业务负责岗依原件撰写|🟢 绿灯自主闭环到底/);
+    assert.doesNotMatch(text, /实际业务负责岗依原件撰写|可直接自主闭环到底/);
   }
   assert.match(resumeNoT3, /暂停岗位不可派.*授权范围内自行完成/);
   assert.doesNotMatch(resumeNoT3, /co delegate|co steer/);
@@ -490,7 +502,7 @@ test("T12-5. T2 co delegate defaults to async+wake (--sync still sync), T2-with-
     "汇报对象：老板",
     "当前待老板确认事项 (1)",
     "立即释放回合",
-    "仅真正黄灯大改才用 co decide",
+    "仅真正需要决策者拍板的重大改动才用 co decide",
     "co report 只给老板说大白话主干结论与动作（底层细节留原件链接，硬上限 4000 字/90 行）。",
   ]) {
     assert.ok(ceoSystem.includes(phrase), phrase);
@@ -499,22 +511,22 @@ test("T12-5. T2 co delegate defaults to async+wake (--sync still sync), T2-with-
   for (const manager of [ceo, role]) {
     const sysPrompt = buildRoleSystemPrompt({ ...args, role: manager, directReports: [] });
     assert.match(sysPrompt, manager === ceo ? /CEO 全局自治/ : /仅限自主增删改直属 Tier 3 岗位/);
-    assert.match(sysPrompt, /三色自主权边界[\s\S]*🟢.*严禁发 co decide.*明确 Bug 修复、更新特性分支、本地测试验证.*🟡.*重大架构方向取舍、重大流程与核心交互变更、或合入主干\/生产发布前走 co decide.*🔴.*严禁擅动/);
-    assert.doesNotMatch(sysPrompt, /🟡.*组织编制/);
+    assert.match(sysPrompt, /自主权与审批边界[\s\S]*可直接自主闭环到底.*严禁发 co decide.*明确 Bug 修复、更新特性分支、本地测试验证.*重大架构方向取舍、重大流程与核心交互变更、或合入主干\/生产发布前先走 co decide 请示.*严禁擅动/);
+    assert.doesNotMatch(sysPrompt, /🟢|🟡|🔴|三色自主权边界/);
     for (const directReports of [[], reports]) {
       const steadyAnchor = buildResumeRoleAnchor({ ...args, role: manager, directReports });
-      assert.doesNotMatch(steadyAnchor, /🟢.*自主|🟡.*组织编制/);
+      assert.doesNotMatch(steadyAnchor, /可直接自主闭环到底|🟢|🟡|🔴/);
       const deltaAnchor = buildResumeRoleAnchor({
         ...args,
         role: manager,
         directReports,
         contextDelta: { prevHash: "aaaa11112222", nextHash: "bbbb33334444" },
       });
-      assert.match(deltaAnchor, /🟢.*自主.*明确 Bug 修复.*🟡.*重大架构方向取舍、重大流程与核心交互变更、或合入主干\/生产发布前走 co decide.*🔴.*严禁擅动/);
-      assert.doesNotMatch(deltaAnchor, /🟡.*组织编制/);
+      assert.match(deltaAnchor, /可直接自主闭环到底.*明确 Bug 修复.*重大架构方向取舍、重大流程与核心交互变更、或合入主干\/生产发布前先走 co decide 请示.*严禁擅动/);
+      assert.doesNotMatch(deltaAnchor, /🟢|🟡|🔴/);
     }
   }
-  assert.doesNotMatch(buildRoleSystemPrompt({ ...args, role: reports[0], directReports: [] }), /三色自主权边界/);
+  assert.doesNotMatch(buildRoleSystemPrompt({ ...args, role: reports[0], directReports: [] }), /自主权与审批边界/);
   // Verify company-level promptPolicy and prompts/policy.md injection + context hash sensitivity.
   const customCfg = {
     name: "Custom Corp",
@@ -658,7 +670,7 @@ test("Domain references round-trip through the role editor and reach fresh and r
   assert.doesNotMatch(fresh + resumed, /PRIVATE_REFERENCE_BODY/);
 });
 
-test("T12-7. Workspaces search indexes depth 2-4 SUMMARY.md (<=200KB), ignores plain drafts, retires >14d docs from default search, and ranks below topics/journal", async (t) => {
+test("T12-7. Workspaces search indexes depth 2-4 SUMMARY.md (<=200KB), ignores plain drafts, keeps >14d docs recallable via continuous decay, and ranks below topics/journal", async (t) => {
   const { dir, write } = company(t);
   const token = "ws-search-token";
   write(".env.local", "AGENT_COMPANY_AUTH_TOKEN=" + token);
@@ -725,13 +737,16 @@ test("T12-7. Workspaces search indexes depth 2-4 SUMMARY.md (<=200KB), ignores p
     assert.deepEqual(app.memoryStore.search(excluded, { scope: "workspaces" }), [], `${excluded} must not be indexed in workspaces`);
   }
 
-  // 3) >14d workspaces SUMMARY.md exits default search, but remains recallable via includeArchive or archive/workspaces scope
+  // 3) >14d workspaces SUMMARY.md stays recallable in default search (no 14-day hard cutoff), decays smoothly below fresh docs, and stays in workspaces scope
   const stalePath = write("workspaces/ops-lead/old-task/SUMMARY.md", "staleWorkspaceSummaryUnique 超过14天的历史工作区摘要\n");
   const oldTime = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
   fs.utimesSync(stalePath, oldTime, oldTime);
-  assert.deepEqual(app.memoryStore.search("staleWorkspaceSummaryUnique"), []);
+  const staleDefault = app.memoryStore.search("staleWorkspaceSummaryUnique");
+  assert.equal(staleDefault.length, 1);
+  assert.equal(staleDefault[0].scope, "workspaces");
+  assert.ok(staleDefault[0].score > 0);
   assert.equal(app.memoryStore.search("staleWorkspaceSummaryUnique", { includeArchive: true }).length, 1);
-  assert.equal(app.memoryStore.search("staleWorkspaceSummaryUnique", { scope: "archive" }).length, 1);
+  assert.equal(app.memoryStore.search("staleWorkspaceSummaryUnique", { scope: "archive" }).length, 0);
   assert.equal(app.memoryStore.search("staleWorkspaceSummaryUnique", { scope: "workspaces" }).length, 1);
 
   // 4) Ranking: topics (1.2) > journal (1.05/0.95) > workspaces (0.85) > archive (0.5)

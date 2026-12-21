@@ -63,6 +63,8 @@ export class CompanyDatabase {
         result_summary TEXT,
         artifacts_json TEXT DEFAULT '[]',
         verify_cmd TEXT DEFAULT '',
+        independent INTEGER NOT NULL DEFAULT 0,
+        expects_callback INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -292,6 +294,8 @@ export class CompanyDatabase {
       ["caller_session_id", "TEXT"],
       ["target_session_id", "TEXT"],
       ["resource_locks_json", "TEXT DEFAULT '[]'"],
+      ["independent", "INTEGER NOT NULL DEFAULT 0"],
+      ["expects_callback", "INTEGER NOT NULL DEFAULT 0"],
     ]) {
       if (!cols.has(col)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${col} ${type}`);
     }
@@ -331,6 +335,7 @@ export class CompanyDatabase {
       CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
       CREATE INDEX IF NOT EXISTS idx_tasks_caller_session ON tasks(caller_session_id);
       CREATE INDEX IF NOT EXISTS idx_tasks_target_session ON tasks(target_session_id);
+      CREATE INDEX IF NOT EXISTS idx_tasks_created_by_status ON tasks(created_by, status);
     `);
 
     // Cleanup any zombie 'running' runs/tasks/barriers left over from previous crash/restart
@@ -439,15 +444,17 @@ export class CompanyDatabase {
     callerSessionId = null,
     targetSessionId = null,
     resourceLocks = [],
+    independent = false,
+    expectsCallback = false,
   }) {
     const ts = this.now();
     const locksJson = JSON.stringify(Array.isArray(resourceLocks) ? resourceLocks.filter(Boolean) : []);
     this.db
       .prepare(
-        `INSERT INTO tasks (id, parent_id, objective_id, barrier_id, title, description, created_by, assigned_to, status, depth, turns, verify_cmd, caller_session_id, target_session_id, resource_locks_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO tasks (id, parent_id, objective_id, barrier_id, title, description, created_by, assigned_to, status, depth, turns, verify_cmd, caller_session_id, target_session_id, resource_locks_json, independent, expects_callback, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(id, parentId, objectiveId, barrierId, title, description, createdBy, assignedTo, depth, String(verifyCmd || ""), callerSessionId || null, targetSessionId || null, locksJson, ts, ts);
+      .run(id, parentId, objectiveId, barrierId, title, description, createdBy, assignedTo, depth, String(verifyCmd || ""), callerSessionId || null, targetSessionId || null, locksJson, independent ? 1 : 0, expectsCallback ? 1 : 0, ts, ts);
     return this.getTask(id);
   }
 
@@ -493,6 +500,36 @@ export class CompanyDatabase {
     return this.db
       .prepare("SELECT * FROM tasks WHERE parent_id = ? ORDER BY created_at ASC, id ASC")
       .all(parentId);
+  }
+
+  listTasksCreatedBy(roleId, { activeOnly = false, excludeSelf = true } = {}) {
+    if (!roleId) return [];
+    const where = ["created_by = ?"];
+    const args = [roleId];
+    if (excludeSelf) {
+      where.push("assigned_to != ?");
+      args.push(roleId);
+    }
+    if (activeOnly) {
+      where.push("status IN ('queued', 'running')");
+    }
+    return this.db
+      .prepare(`SELECT * FROM tasks WHERE ${where.join(" AND ")} ORDER BY created_at ASC, id ASC`)
+      .all(...args);
+  }
+
+  getLatestRunStartedAtByTasks(taskIds = []) {
+    const ids = [...new Set((Array.isArray(taskIds) ? taskIds : []).filter(Boolean))];
+    const map = new Map();
+    if (!ids.length) return map;
+    const placeholders = ids.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(`SELECT task_id, MAX(started_at) AS started_at FROM runs WHERE task_id IN (${placeholders}) GROUP BY task_id`)
+      .all(...ids);
+    for (const r of rows) {
+      if (r.task_id && r.started_at) map.set(r.task_id, r.started_at);
+    }
+    return map;
   }
 
   hasActiveOrRecentChildTask(parentTaskId, sinceIso) {

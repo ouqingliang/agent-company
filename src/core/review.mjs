@@ -88,6 +88,14 @@ export async function runUnbiasedReview(orch, {
   if (typeof requirement !== "string" || !requirement.trim()) {
     throw Object.assign(new Error("原始验收需求不能为空"), { status: 400 });
   }
+  if (typeof runtime !== "string" || !runtime.trim()) {
+    throw Object.assign(new Error("runtime 必须为非空字符串"), { status: 400 });
+  }
+  if (typeof model !== "string" || !model.trim()) {
+    throw Object.assign(new Error("model 必须为非空字符串"), { status: 400 });
+  }
+  const resolvedRuntime = runtime.trim();
+  const resolvedModel = model.trim();
   if (!/^\d+$/.test(String(timeoutSec)) || !Number.isSafeInteger(Number(timeoutSec))) {
     throw Object.assign(new Error("timeoutSec 必须为非负整数秒"), { status: 400 });
   }
@@ -150,7 +158,7 @@ export async function runUnbiasedReview(orch, {
     orch.broadcast("task_updated", slimTask(orch.db.updateTask(task.id, { status: TASK_STATUS.RUNNING })));
     await Promise.all(perspectives.map(async (perspective, i) => {
       const role = {
-        id: orch._uid("review-ephemeral"), name: "无偏见只读审阅官", tier: 3, runtime, model: selectedModel(model), thinking,
+        id: orch._uid("review-ephemeral"), name: "无偏见只读审阅官", tier: 3, runtime: resolvedRuntime, model: selectedModel(resolvedModel), thinking,
         guardrails: { permissionMode: "read-only", allowedTools: ["read", "grep", "find", "ls"] },
         circuitBreaker: { runTimeoutSec: Number(timeoutSec) },
       };
