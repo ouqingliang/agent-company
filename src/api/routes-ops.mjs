@@ -12,7 +12,6 @@ import { inspectKnownMounts } from "../config/company-config.mjs";
 import { isPlatformAdminRole } from "../domain/types.mjs";
 import { resolveAllowedWorkspaceFile, resolveReadableImageFile as readWorkspaceImage } from "../core/file-guard.mjs";
 import { localFileLinkPath } from "../shared/markdown-links.mjs";
-import { aggregateUsage } from "../core/usage-analytics.mjs";
 import { resolveAntigravityBinary } from "../execution/adapters/antigravity-adapter.mjs";
 import { getRuntimeDiagnostics } from "../execution/adapters/index.mjs";
 import { getAllReposStatusAsync, invalidateRepoStatusCache, syncRepo } from "../system/git-sync.mjs";
@@ -331,11 +330,12 @@ export async function handleOpsRoutes({
     if (req._authRole) {
       sendJson(res, 403, { error: "仅控制台会话可查看使用量" });
     } else {
-      const payload = aggregateUsage(db.listRunsForUsage(), {
+      const payload = db.queryUsage({
         from: url.searchParams.get("from"),
         to: url.searchParams.get("to"),
         model: url.searchParams.get("model"),
         role: url.searchParams.get("role"),
+        granularity: url.searchParams.get("granularity"),
         roles: registry.list(),
       });
       sendJson(res, 200, payload);

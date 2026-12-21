@@ -4,7 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createCompanyApp } from "../src/server.mjs";
-import { aggregateUsage, toUsageDateKey } from "../src/core/usage-analytics.mjs";
+import { CompanyDatabase } from "../src/storage/database.mjs";
+import {
+  aggregateUsage,
+  toUsageDateKey,
+  toUsageHourKey,
+  USAGE_HOURLY_MAX_DAYS,
+} from "../src/core/usage-analytics.mjs";
 import { formatBaseModelLabel, normalizeBaseModelKey, normalizeUsageModel } from "../src/shared/usage-model.mjs";
 
 function makeRow(overrides) {
@@ -305,4 +311,297 @@ test("daily trend keeps the latest 366 days when span exceeds 366 days", () => {
   assert.equal(data.daily.at(-1).totalTokens, 220);
   // Summary still reflects all matching runs.
   assert.equal(data.summary.runs, 2);
+});
+
+function assertUsageEquivalent(actual, expected, label) {
+  const stripMeta = (p) => {
+    const { queryMs, generatedAt, cacheMode, ...restMeta } = p.meta;
+    return {
+      ...p,
+      meta: restMeta,
+    };
+  };
+  const a = stripMeta(actual);
+  const b = stripMeta(expected);
+  assert.deepEqual(a, b, `Mismatch for ${label}`);
+}
+
+test("toUsageHourKey respects Asia/Shanghai cross-day boundary and non-default timezones", () => {
+  assert.equal(toUsageHourKey("2026-12-20T15:59:59.000Z"), "2026-12-20 23:00");
+  assert.equal(toUsageHourKey("2026-12-20T16:00:00.000Z"), "2026-12-21 00:00");
+  assert.equal(toUsageHourKey("2026-12-21T09:42:10.000Z"), "2026-12-21 17:00");
+  assert.equal(toUsageHourKey("2026-12-21T09:42:10.000Z", "UTC"), "2026-12-21 09:00");
+  assert.equal(toUsageHourKey("2026-12-21T00:15:00.000Z", "UTC"), "2026-12-21 00:00");
+  assert.equal(toUsageHourKey("invalid-ts"), null);
+});
+
+test("granularity auto/hour/day resolution, 24h padding, multi-day continuity, and 14-day cap", () => {
+  const rows = [
+    makeRow({ rowid: 1, input_tokens: 100, output_tokens: 10, started_at: "2026-12-01T02:10:00.000Z" }),
+    makeRow({ rowid: 2, input_tokens: 200, output_tokens: 20, started_at: "2026-12-19T16:05:00.000Z" }), // 2026-12-20 00:00 CST
+    makeRow({ rowid: 3, input_tokens: 300, cache_read_tokens: 900, output_tokens: 30, started_at: "2026-12-21T09:30:00.000Z" }), // 2026-12-21 17:00 CST
+  ];
+
+  // Single day auto -> 24 hourly buckets (00:00..23:00)
+  const single = aggregateUsage(rows, { from: "2026-12-21", to: "2026-12-21" });
+  assert.equal(single.granularity, "hour");
+  assert.equal(single.requestedGranularity, "auto");
+  assert.equal(single.series.length, 24);
+  assert.equal(single.hourly.length, 24);
+  assert.equal(single.series[0].bucket, "2026-12-21 00:00");
+  assert.equal(single.series[0].totalTokens, 0);
+  assert.equal(single.series[17].bucket, "2026-12-21 17:00");
+  assert.equal(single.series[17].rangeLabel, "2026-12-21 17:00 ~ 17:59");
+  assert.equal(single.series[17].totalTokens, 1230);
+  assert.equal(single.series[23].bucket, "2026-12-21 23:00");
+
+  // 2-day span auto -> 48 continuous hours
+  const twoDays = aggregateUsage(rows, { from: "2026-12-20", to: "2026-12-21" });
+  assert.equal(twoDays.granularity, "hour");
+  assert.equal(twoDays.series.length, 48);
+  assert.equal(twoDays.series[0].totalTokens, 220);
+  assert.equal(twoDays.series[41].totalTokens, 1230);
+
+  // 3-day span auto -> 72 continuous hours
+  const threeDays = aggregateUsage(rows, { from: "2026-12-19", to: "2026-12-21" });
+  assert.equal(threeDays.granularity, "hour");
+  assert.equal(threeDays.series.length, 72);
+
+  // 4-day span auto -> daily
+  const fourDays = aggregateUsage(rows, { from: "2026-12-18", to: "2026-12-21" });
+  assert.equal(fourDays.granularity, "day");
+  assert.equal(fourDays.series.length, 4);
+  assert.equal(fourDays.hourly.length, 0);
+
+  // Explicit granularity=hour over 21 days -> capped to latest 14 days (336 hours) with truncation notice
+  const wideHour = aggregateUsage(rows, { from: "2026-12-01", to: "2026-12-21", granularity: "hour" });
+  assert.equal(wideHour.granularity, "hour");
+  assert.equal(wideHour.series.length, USAGE_HOURLY_MAX_DAYS * 24);
+  assert.equal(wideHour.meta.seriesTruncated, true);
+  assert.equal(wideHour.meta.seriesWindowStart, "2026-12-08");
+  assert.equal(wideHour.meta.seriesWindowEnd, "2026-12-21");
+  assert.ok(wideHour.meta.seriesNote.includes("14 天"));
+  // Summary still covers full 21-day window
+  assert.equal(wideHour.summary.runs, 3);
+
+  // Invalid granularity throws 400
+  assert.throws(() => aggregateUsage(rows, { granularity: "week" }), (err) => err.status === 400);
+});
+
+test("SQLite incremental rollup matches full aggregateUsage across syncs, running runs, resets, legacy chains, and rebuilds", (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-company-usage-rollup-"));
+  const dbPath = path.join(tempDir, "rollup.db");
+  const companyDb = new CompanyDatabase(dbPath, { cleanupInterrupted: false });
+  t.after(() => {
+    companyDb.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const insertRun = companyDb.db.prepare(`
+    INSERT INTO runs (id, role_id, session_id, trigger_type, runtime, model, status, input_tokens, cache_read_tokens, output_tokens, token_accounting, duration_ms, started_at)
+    VALUES (?, ?, ?, 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const roles = [
+    { id: "ceo", name: "首席执行官", tier: 1, temporary: false, enabled: true },
+    { id: "platform-dev", name: "平台研发工程师", tier: 3, temporary: false, enabled: true },
+    { id: "researcher", name: "研究员", tier: 3, temporary: false, enabled: true },
+  ];
+  const verifyAllParity = (extraOpts = []) => {
+    const raw = companyDb.listRunsForUsage();
+    const cases = [
+      { label: "all", opts: { roles } },
+      { label: "today-auto-hour", opts: { from: "2026-12-21", to: "2026-12-21", roles } },
+      { label: "2d-auto-hour", opts: { from: "2026-12-20", to: "2026-12-21", roles } },
+      { label: "wide-explicit-hour", opts: { from: "2026-12-01", to: "2026-12-21", granularity: "hour", roles } },
+      { label: "model-filter", opts: { model: "gpt-6.3-astra", roles } },
+      { label: "role-filter", opts: { role: "platform-dev", roles } },
+      { label: "combined-filter", opts: { from: "2026-12-19", to: "2026-12-21", model: "gemini-4-neon", role: "ceo", roles } },
+      { label: "utc-tz", opts: { timeZone: "UTC", from: "2026-12-20", to: "2026-12-21", roles } },
+      { label: "ts-bound", opts: { from: "2026-12-20T16:00:00.000Z", to: "2026-12-21T10:00:00.000Z", roles } },
+      { label: "invalid-date-filter", opts: { from: "2026-12-01", to: "2026-12-21", granularity: "day", roles } },
+      ...extraOpts,
+    ];
+    for (const c of cases) {
+      assertUsageEquivalent(companyDb.queryUsage(c.opts), aggregateUsage(raw, c.opts), c.label);
+    }
+  };
+
+  // Batch 1: legacy codex without session_id + codex with session_id + agy/pi delta
+  insertRun.run("r1", "platform-dev", "", "codex", "gpt-6.2-sol", "completed", 1000, 700, 80, "cumulative", 5000, "2026-12-01T01:00:00.000Z");
+  insertRun.run("r2", "platform-dev", "", "codex", "gpt-6.2-sol", "completed", 600, 400, 40, "cumulative", 3000, "2026-12-01T01:05:00.000Z");
+  insertRun.run("r3", "platform-dev", "sess-a", "codex", "gpt-6.3-astra-high", "completed", 2000, 1500, 120, "cumulative", 6000, "2026-12-19T15:30:00.000Z");
+  insertRun.run("r4", "ceo", "sess-b", "antigravity-cli", "gemini-4-neon-high", "completed", 300, 2700, 90, "delta", 4000, "2026-12-19T16:30:00.000Z");
+
+  // Cold build
+  const cold = companyDb.queryUsage({ roles });
+  assert.equal(cold.meta.cacheMode, "full-rebuild");
+  // Warm hit
+  const warm = companyDb.queryUsage({ roles });
+  assert.equal(warm.meta.cacheMode, "incremental-hit");
+  verifyAllParity();
+
+  // Batch 2: incremental continuation of legacy chain, codex session baseline, NULL gap, and reset
+  insertRun.run("r5", "platform-dev", "", "codex", "gpt-6.2-sol", "completed", 1500, 1100, 130, "cumulative", 4000, "2026-12-20T02:00:00.000Z"); // extends r1 legacy chain
+  insertRun.run("r6", "platform-dev", "sess-a", "codex", "gpt-6.3-astra-high", "completed", 3500, 2900, 200, "cumulative", 7000, "2026-12-20T03:00:00.000Z"); // continues sess-a
+  insertRun.run("r7", "platform-dev", "sess-a", "codex", "gpt-6.3-astra-low", "completed", 4000, null, 230, "cumulative", 2000, "2026-12-20T04:00:00.000Z"); // NULL cache gap
+  insertRun.run("r8", "platform-dev", "sess-a", "codex", "gpt-6.3-astra", "completed", 4800, 4200, 280, "cumulative", 3000, "2026-12-20T05:00:00.000Z"); // post-gap
+  insertRun.run("r9", "platform-dev", "sess-a", "codex", "gpt-6.3-astra", "completed", 900, 700, 50, "cumulative", 2500, "2026-12-21T01:00:00.000Z"); // reset!
+  insertRun.run("r10", "ceo", "sess-c", "antigravity-cli", "gemini-4-neon-xhigh", "completed", 400, 3600, 100, "delta", 5000, "2026-12-21T09:10:00.000Z"); // 17:00 CST
+
+  const inc = companyDb.queryUsage({ roles });
+  assert.equal(inc.meta.cacheMode, "incremental-sync");
+  assert.equal(inc.meta.codexSessionResetCount, 1);
+  verifyAllParity();
+
+  // Running run at 10:00Z + completed run after it at 10:05Z -> watermark holds before r11!
+  insertRun.run("r11", "platform-dev", "sess-a", "codex", "gpt-6.3-astra", "running", 0, null, 0, "cumulative", 0, "2026-12-21T10:00:00.000Z");
+  insertRun.run("r12", "researcher", "", "pi", "glm-5-1119", "completed", 500, null, 80, "delta", 1500, "2026-12-21T10:05:00.000Z");
+  const withRunning = companyDb.queryUsage({ roles });
+  assert.equal(withRunning.meta.cacheMode, "incremental-hit");
+  assert.equal(withRunning.summary.runs, 12);
+  verifyAllParity();
+
+  // Quota switch changes model on running r11, then r11 finishes -> still incremental-sync (no full rebuild!)
+  companyDb.setRunModel("r11", { runtime: "codex", model: "gpt-6.3-astra-medium" });
+  companyDb.db.prepare(`
+    UPDATE runs SET status = 'completed', input_tokens = 1400, cache_read_tokens = 1100, output_tokens = 90, duration_ms = 8000, ended_at = ?
+    WHERE id = 'r11'
+  `).run("2026-12-21T10:08:00.000Z");
+  const settled = companyDb.queryUsage({ roles });
+  assert.equal(settled.meta.cacheMode, "incremental-sync");
+  verifyAllParity();
+
+  // Historical backfill (older started_at) triggers automatic rebuild
+  insertRun.run("r0", "researcher", "", "pi", "glm-5-1119", "completed", 250, null, 25, "delta", 900, "2026-11-30T23:00:00.000Z");
+  const afterBackfill = companyDb.queryUsage({ roles });
+  assert.equal(afterBackfill.meta.cacheMode, "full-rebuild");
+  verifyAllParity();
+
+  // Historical DELETE triggers automatic rebuild
+  companyDb.db.prepare("DELETE FROM runs WHERE id = 'r5'").run();
+  const afterDelete = companyDb.queryUsage({ roles });
+  assert.equal(afterDelete.meta.cacheMode, "full-rebuild");
+  verifyAllParity();
+
+  // Historical UPDATE triggers automatic rebuild
+  companyDb.db.prepare("UPDATE runs SET input_tokens = 1234 WHERE id = 'r4'").run();
+  const afterUpdate = companyDb.queryUsage({ roles });
+  assert.equal(afterUpdate.meta.cacheMode, "full-rebuild");
+  verifyAllParity();
+
+  // Dropping rollup tables and querying again rebuilds idempotently
+  companyDb.db.exec("DROP TABLE usage_hourly_rollup; DROP TABLE usage_rollup_meta; DROP TABLE usage_codex_state; DROP TABLE usage_run_deltas;");
+  const afterDrop = companyDb.queryUsage({ roles });
+  assert.equal(afterDrop.meta.cacheMode, "full-rebuild");
+  verifyAllParity();
+
+  // VACUUM may renumber rowids -> watermark_run_id check handles it cleanly
+  companyDb.db.exec("VACUUM;");
+  const afterVacuum = companyDb.queryUsage({ roles });
+  assert.ok(["incremental-hit", "full-rebuild"].includes(afterVacuum.meta.cacheMode));
+  verifyAllParity();
+});
+
+test("GET /api/usage validates granularity parameter", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-company-usage-gran-"));
+  const companyDir = path.join(tempDir, "company");
+  fs.mkdirSync(companyDir, { recursive: true });
+  fs.writeFileSync(path.join(companyDir, ".env.local"), "AGENT_COMPANY_AUTH_TOKEN=test-gran-token\n");
+  fs.writeFileSync(path.join(companyDir, "company.json"), JSON.stringify({ name: "Usage Gran Test" }));
+
+  const prevToken = process.env.AGENT_COMPANY_AUTH_TOKEN;
+  delete process.env.AGENT_COMPANY_AUTH_TOKEN;
+  const app = createCompanyApp({ companyDir, startBackground: false, dbPath: path.join(tempDir, "gran.db") });
+  t.after(() => {
+    app.close();
+    if (prevToken === undefined) delete process.env.AGENT_COMPANY_AUTH_TOKEN;
+    else process.env.AGENT_COMPANY_AUTH_TOKEN = prevToken;
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  app.db.db.prepare(`
+    INSERT INTO runs (id, role_id, session_id, trigger_type, runtime, model, status, input_tokens, cache_read_tokens, output_tokens, token_accounting, duration_ms, started_at)
+    VALUES ('g1', 'platform-dev', 'sg1', 'manual', 'antigravity-cli', 'gemini-helium-high', 'completed', 100, 900, 50, 'delta', 2000, '2026-12-21T09:15:00.000Z')
+  `).run();
+
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  const { port } = app.server.address();
+  const headers = { Authorization: "Bearer test-gran-token" };
+  const base = `http://127.0.0.1:${port}`;
+
+  const hourRes = await fetch(`${base}/api/usage?from=2026-12-21&to=2026-12-21&granularity=auto`, { headers });
+  assert.equal(hourRes.status, 200);
+  const hourBody = await hourRes.json();
+  assert.equal(hourBody.granularity, "hour");
+  assert.equal(hourBody.series.length, 24);
+  assert.equal(hourBody.series[17].totalTokens, 1050);
+
+  const dayRes = await fetch(`${base}/api/usage?from=2026-12-21&to=2026-12-21&granularity=day`, { headers });
+  assert.equal(dayRes.status, 200);
+  const dayBody = await dayRes.json();
+  assert.equal(dayBody.granularity, "day");
+  assert.equal(dayBody.series.length, 1);
+
+  const badRes = await fetch(`${base}/api/usage?granularity=minute`, { headers });
+  assert.equal(badRes.status, 400);
+});
+
+test("incremental rollup warm query is faster than full-table aggregateUsage on 5000 runs", (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-company-usage-perf-"));
+  const companyDb = new CompanyDatabase(path.join(tempDir, "perf.db"), { cleanupInterrupted: false });
+  t.after(() => {
+    companyDb.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const insert = companyDb.db.prepare(`
+    INSERT INTO runs (id, role_id, session_id, trigger_type, runtime, model, status, input_tokens, cache_read_tokens, output_tokens, token_accounting, duration_ms, started_at)
+    VALUES (?, ?, ?, 'manual', ?, ?, 'completed', ?, ?, ?, ?, ?, ?)
+  `);
+  const roles = ["ceo", "platform-dev", "platform-lead", "researcher", "qa-eng"];
+  const models = ["gemini-4-neon-high", "gemini-helium-high", "gpt-6.3-astra", "glm-5-1119"];
+  companyDb.db.exec("BEGIN");
+  const startMs = Date.parse("2026-11-22T00:00:00.000Z");
+  for (let i = 0; i < 5000; i += 1) {
+    const role = roles[i % roles.length];
+    const model = models[i % models.length];
+    const isCodex = model.startsWith("gpt-");
+    const ts = new Date(startMs + i * 500_000).toISOString();
+    insert.run(
+      `p-${i}`,
+      role,
+      isCodex ? `cs-${i % 25}` : `as-${i % 40}`,
+      isCodex ? "codex" : "antigravity-cli",
+      model,
+      isCodex ? 1000 + (i % 500) * 100 : 500,
+      isCodex ? 800 + (i % 500) * 80 : 1200,
+      isCodex ? 50 + (i % 500) * 10 : 80,
+      isCodex ? "cumulative" : "delta",
+      1500 + (i % 10) * 300,
+      ts
+    );
+  }
+  companyDb.db.exec("COMMIT");
+
+  // Prime rollup once
+  const cold = companyDb.queryUsage({ from: "2026-12-20", to: "2026-12-20" });
+  assert.equal(cold.meta.cacheMode, "full-rebuild");
+
+  const filterOpts = { from: "2026-12-18", to: "2026-12-20", model: "gemini-4-neon" };
+  const ref = aggregateUsage(companyDb.listRunsForUsage(), filterOpts);
+  const warm = companyDb.queryUsage(filterOpts);
+  assert.equal(warm.meta.cacheMode, "incremental-hit");
+  assertUsageEquivalent(warm, ref, "perf-5000-parity");
+
+  // Measure average warm vs full-scan
+  const t0 = performance.now();
+  for (let i = 0; i < 10; i += 1) aggregateUsage(companyDb.listRunsForUsage(), filterOpts);
+  const oldAvgMs = (performance.now() - t0) / 10;
+
+  const t1 = performance.now();
+  for (let i = 0; i < 10; i += 1) companyDb.queryUsage(filterOpts);
+  const newAvgMs = (performance.now() - t1) / 10;
+
+  assert.ok(newAvgMs < oldAvgMs, `Expected warm rollup (${newAvgMs.toFixed(2)}ms) < full scan (${oldAvgMs.toFixed(2)}ms)`);
+  assert.ok(newAvgMs < 10, `Expected warm filtered query < 10ms, got ${newAvgMs.toFixed(2)}ms`);
 });

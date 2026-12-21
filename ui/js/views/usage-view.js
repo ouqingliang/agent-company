@@ -81,18 +81,19 @@ function stackedBarHtml(uncached, cache, output, ratio = 1) {
   </div></div>`;
 }
 
-function buildTrendSvg(daily, metric, width) {
+function buildTrendSvg(items, metric, granularity, width) {
   const chartW = Math.max(360, Math.floor(width || 960));
-  const chartH = 264;
-  const pad = { top: 20, right: 20, bottom: 32, left: 60 };
+  const chartH = 268;
+  const pad = { top: 20, right: 20, bottom: 34, left: 60 };
   const plotW = Math.max(120, chartW - pad.left - pad.right);
   const plotH = chartH - pad.top - pad.bottom;
 
+  const isHourly = granularity === "hour";
   const valueOf = (d) => (metric === "runs" ? d.runs : metric === "duration" ? d.durationMs : d.totalTokens);
   const formatAxis = (v) =>
     metric === "runs" ? (v >= 1000 ? compactNum.format(v) : String(Math.round(v))) : metric === "duration" ? fmtDurationShort(v) : fmtTokens(v);
 
-  const rawMax = Math.max(0, ...daily.map(valueOf));
+  const rawMax = Math.max(0, ...items.map(valueOf));
   const maxVal = metric === "duration" ? niceMax(rawMax / 60000) * 60000 : niceMax(rawMax);
   const tickCount = 4;
 
@@ -107,22 +108,36 @@ function buildTrendSvg(daily, metric, width) {
     );
   }
 
-  const n = daily.length;
+  const n = items.length;
+  const isSingleDayHourly = isHourly && n <= 24;
   const slotW = plotW / Math.max(1, n);
-  const barW = Math.max(3, Math.min(34, slotW * 0.68));
-  const maxLabels = Math.max(3, Math.floor(plotW / 62));
+  const minBarW = n > 120 ? 1.5 : n > 48 ? 2 : 3;
+  const barW = Math.max(minBarW, Math.min(isSingleDayHourly ? 26 : 34, slotW * (n > 120 ? 0.78 : 0.68)));
+  const maxLabels = Math.max(4, Math.floor(plotW / (isSingleDayHourly ? 56 : 64)));
   const step = Math.max(1, Math.ceil(n / maxLabels));
 
+  const dayDividers = [];
   const bars = [];
   const xLabels = [];
+  let lastPlacedX = -Infinity;
+
   for (let i = 0; i < n; i++) {
-    const d = daily[i];
+    const d = items[i];
     const cx = pad.left + slotW * (i + 0.5);
     const x = cx - barW / 2;
     const v = valueOf(d);
 
+    const isNewDay = isHourly && i > 0 && d.date !== items[i - 1].date;
+    if (isNewDay) {
+      const divX = pad.left + slotW * i;
+      dayDividers.push(
+        `<line x1="${divX.toFixed(1)}" y1="${pad.top}" x2="${divX.toFixed(1)}" y2="${(pad.top + plotH).toFixed(1)}" class="usage-day-divider" />`
+      );
+    }
+
     let barMarkup = "";
     if (v > 0) {
+      const rx = barW >= 6 ? 3 : barW >= 3 ? 1.5 : 0;
       if (metric === "tokens") {
         const segs = [
           { key: "seg-uncached", val: d.uncachedInputTokens },
@@ -139,24 +154,49 @@ function buildTrendSvg(daily, metric, width) {
           const clampedH = Math.max(0, prevYTop - clampedY);
           if (clampedH <= 0) break;
           const isTop = sIdx === segs.length - 1;
-          barMarkup += `<rect x="${x.toFixed(1)}" y="${clampedY.toFixed(1)}" width="${barW.toFixed(1)}" height="${clampedH.toFixed(1)}" rx="${isTop ? 3 : 0}" class="usage-bar ${seg.key}" />`;
+          barMarkup += `<rect x="${x.toFixed(1)}" y="${clampedY.toFixed(1)}" width="${barW.toFixed(1)}" height="${clampedH.toFixed(1)}" rx="${isTop ? rx : 0}" class="usage-bar ${seg.key}" />`;
         }
       } else {
         const h = Math.max(2, (v / maxVal) * plotH);
         const y = pad.top + plotH - h;
         const fill = metric === "runs" ? "url(#usageGradRuns)" : "url(#usageGradDur)";
-        barMarkup = `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${fill}" class="usage-bar" />`;
+        barMarkup = `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="${rx}" fill="${fill}" class="usage-bar" />`;
       }
     }
 
+    const drillAttr = !isHourly ? ` data-bar-date="${esc(d.date)}"` : "";
+    const barClass = `usage-day-group${!isHourly ? " is-drillable" : ""}`;
     bars.push(
-      `<g class="usage-day-group" data-day-index="${i}">` +
+      `<g class="${barClass}" data-bar-index="${i}"${drillAttr}>` +
         `<rect x="${(pad.left + slotW * i).toFixed(1)}" y="${pad.top}" width="${slotW.toFixed(1)}" height="${plotH}" class="usage-hit-band" />` +
         barMarkup +
         `</g>`
     );
 
-    if (i === 0 || i === n - 1 || i % step === 0) {
+    if (isSingleDayHourly) {
+      const hourNum = d.hour ?? i;
+      const showHour = hourNum % 3 === 0 || i === n - 1;
+      if (showHour && cx - lastPlacedX >= 34) {
+        lastPlacedX = cx;
+        xLabels.push(
+          `<text x="${cx.toFixed(1)}" y="${chartH - 10}" text-anchor="middle" class="usage-axis-label">${esc(d.label || `${String(hourNum).padStart(2, "0")}:00`)}</text>`
+        );
+      }
+    } else if (isHourly) {
+      const isDayStart = i === 0 || isNewDay;
+      if (isDayStart && cx - lastPlacedX >= 48) {
+        lastPlacedX = cx;
+        const label = n <= 48 ? `${d.date.slice(5)} ${String(d.hour ?? 0).padStart(2, "0")}:00` : d.date.slice(5);
+        xLabels.push(
+          `<text x="${cx.toFixed(1)}" y="${chartH - 10}" text-anchor="middle" class="usage-axis-label">${esc(label)}</text>`
+        );
+      } else if (n <= 72 && d.hour === 12 && cx - lastPlacedX >= 42) {
+        lastPlacedX = cx;
+        xLabels.push(
+          `<text x="${cx.toFixed(1)}" y="${chartH - 10}" text-anchor="middle" class="usage-axis-label usage-axis-label-dim">12:00</text>`
+        );
+      }
+    } else if (i === 0 || i === n - 1 || i % step === 0) {
       if (i !== n - 1 && n - 1 - i < step * 0.7 && n > maxLabels) continue;
       xLabels.push(
         `<text x="${cx.toFixed(1)}" y="${chartH - 10}" text-anchor="middle" class="usage-axis-label">${esc(d.date.slice(5))}</text>`
@@ -164,7 +204,8 @@ function buildTrendSvg(daily, metric, width) {
     }
   }
 
-  return `<svg class="usage-svg" width="${chartW}" height="${chartH}" viewBox="0 0 ${chartW} ${chartH}" role="img" aria-label="按日期使用量趋势图">
+  const ariaLabel = isHourly ? "按小时使用量趋势图" : "按日期使用量趋势图";
+  return `<svg class="usage-svg" width="${chartW}" height="${chartH}" viewBox="0 0 ${chartW} ${chartH}" role="img" aria-label="${ariaLabel}">
     <defs>
       <linearGradient id="usageGradRuns" x1="0" y1="0" x2="0" y2="1">
         <stop offset="0%" stop-color="#818cf8" />
@@ -176,6 +217,7 @@ function buildTrendSvg(daily, metric, width) {
       </linearGradient>
     </defs>
     ${gridLines.join("")}
+    ${dayDividers.join("")}
     ${bars.join("")}
     ${xLabels.join("")}
   </svg>`;
@@ -253,6 +295,8 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
     to: "",
     model: "",
     role: "",
+    granularity: "auto",
+    drillReturn: null,
     metric: "tokens",
     showAllRoles: false,
     loading: false,
@@ -264,6 +308,16 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
   let lastChartWidth = 960;
   let tooltipVisible = false;
 
+  function activeSeries() {
+    if (!state.data) return [];
+    if (Array.isArray(state.data.series)) return state.data.series;
+    return state.data.daily || [];
+  }
+
+  function effectiveGranularity() {
+    return state.data?.granularity === "hour" ? "hour" : "day";
+  }
+
   function hideTooltip() {
     if (!tooltipVisible) return;
     tooltipVisible = false;
@@ -271,25 +325,29 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
     dialog.querySelectorAll(".usage-day-group.is-hovered").forEach((el) => el.classList.remove("is-hovered"));
   }
 
-  function showTooltip(event, day) {
-    if (!day) return;
+  function showTooltip(event, item) {
+    if (!item) return;
     const target = event.target.closest(".usage-day-group");
     dialog.querySelectorAll(".usage-day-group.is-hovered").forEach((el) => {
       if (el !== target) el.classList.remove("is-hovered");
     });
     target?.classList.add("is-hovered");
 
-    const estBadge = day.legacyEstimatedRuns > 0 ? `<span class="usage-tip-est">含 ${esc(fmtExact(day.legacyEstimatedRuns))} 条历史去重估算</span>` : "";
+    const isHourly = effectiveGranularity() === "hour";
+    const headLabel = item.rangeLabel || item.bucket || item.date;
+    const estBadge = item.legacyEstimatedRuns > 0 ? `<span class="usage-tip-est">含 ${esc(fmtExact(item.legacyEstimatedRuns))} 条历史去重估算</span>` : "";
+    const drillHint = !isHourly ? `<div class="usage-tip-hint">点击查看当天 24 小时分布</div>` : "";
     tooltip.innerHTML = `
-      <div class="usage-tip-head"><strong>${esc(day.date)}</strong>${estBadge}</div>
-      <div class="usage-tip-row"><span>总 Token</span><b>${esc(fmtExact(day.totalTokens))}</b></div>
-      <div class="usage-tip-row"><i class="seg-uncached"></i><span>未缓存输入</span><b>${esc(fmtExact(day.uncachedInputTokens))}</b></div>
-      <div class="usage-tip-row"><i class="seg-cache"></i><span>缓存命中读取</span><b>${esc(fmtExact(day.cacheReadTokens))}</b></div>
-      <div class="usage-tip-row"><i class="seg-output"></i><span>输出</span><b>${esc(fmtExact(day.outputTokens))}</b></div>
+      <div class="usage-tip-head"><strong>${esc(headLabel)}</strong>${estBadge}</div>
+      <div class="usage-tip-row"><span>总 Token</span><b>${esc(fmtExact(item.totalTokens))}</b></div>
+      <div class="usage-tip-row"><i class="seg-uncached"></i><span>未缓存输入</span><b>${esc(fmtExact(item.uncachedInputTokens))}</b></div>
+      <div class="usage-tip-row"><i class="seg-cache"></i><span>缓存命中读取</span><b>${esc(fmtExact(item.cacheReadTokens))}</b></div>
+      <div class="usage-tip-row"><i class="seg-output"></i><span>输出</span><b>${esc(fmtExact(item.outputTokens))}</b></div>
       <div class="usage-tip-sep"></div>
-      <div class="usage-tip-row"><span>缓存命中率</span><b>${esc(fmtPct(day.cacheHitRate))}</b></div>
-      <div class="usage-tip-row"><span>运行次数</span><b>${esc(fmtExact(day.runs))}</b></div>
-      <div class="usage-tip-row"><span>耗时</span><b>${esc(fmtDuration(day.durationMs))}</b></div>
+      <div class="usage-tip-row"><span>缓存命中率</span><b>${esc(fmtPct(item.cacheHitRate))}</b></div>
+      <div class="usage-tip-row"><span>运行次数</span><b>${esc(fmtExact(item.runs))}</b></div>
+      <div class="usage-tip-row"><span>耗时</span><b>${esc(fmtDuration(item.durationMs))}</b></div>
+      ${drillHint}
     `;
     tooltip.hidden = false;
     tooltipVisible = true;
@@ -348,20 +406,26 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
 
   function renderChartOnly() {
     const chartBox = content.querySelector('[data-u="chartBox"]');
-    if (!chartBox || !state.data?.daily?.length) return;
+    const items = activeSeries();
+    if (!chartBox || !items.length) return;
+    const gran = effectiveGranularity();
     lastChartWidth = Math.max(360, chartBox.clientWidth || lastChartWidth);
-    chartBox.innerHTML = buildTrendSvg(state.data.daily, state.metric, lastChartWidth);
+    chartBox.innerHTML = buildTrendSvg(items, state.metric, gran, lastChartWidth);
     content.querySelectorAll("[data-metric]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.metric === state.metric);
     });
+    content.querySelectorAll("[data-granularity]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.granularity === gran);
+    });
     const legend = content.querySelector('[data-u="chartLegend"]');
     if (legend) {
+      const unitLabel = gran === "hour" ? "每小时" : "每日";
       legend.innerHTML =
         state.metric === "tokens"
           ? `<span><i class="seg-uncached"></i>未缓存输入</span><span><i class="seg-cache"></i>缓存命中读取</span><span><i class="seg-output"></i>输出</span>`
           : state.metric === "runs"
-            ? `<span><i class="seg-cache"></i>每日运行次数</span>`
-            : `<span><i class="seg-uncached"></i>每日累计耗时</span>`;
+            ? `<span><i class="seg-cache"></i>${unitLabel}运行次数</span>`
+            : `<span><i class="seg-uncached"></i>${unitLabel}累计耗时</span>`;
     }
   }
 
@@ -396,6 +460,14 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
     if (!data) return;
 
     const { summary, daily, byModel, byRole, meta } = data;
+    const gran = effectiveGranularity();
+    const seriesItems = activeSeries();
+    const isHourly = gran === "hour";
+    const spanSub = isHourly
+      ? seriesItems.length <= 24
+        ? `${seriesItems.length} 小时分布`
+        : `${daily.length} 天 · ${seriesItems.length} 小时`
+      : `${daily.length} 天跨度`;
     const errorBanner = state.error
       ? `<div class="usage-notice is-warn">刷新失败：${esc(state.error)}（当前展示上次结果）</div>`
       : "";
@@ -460,7 +532,7 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
         <article class="usage-kpi">
           <span class="usage-kpi-label">运行次数</span>
           <div class="usage-kpi-value">${esc(fmtExact(summary.runs))}</div>
-          <div class="usage-kpi-sub">${esc(daily.length)} 天跨度 · 覆盖 ${esc(fmtExact(summary.cacheCoveredRuns))} 次缓存</div>
+          <div class="usage-kpi-sub">${esc(spanSub)} · 覆盖 ${esc(fmtExact(summary.cacheCoveredRuns))} 次缓存</div>
         </article>
         <article class="usage-kpi">
           <span class="usage-kpi-label">总耗时</span>
@@ -479,16 +551,38 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
         </article>
       </section>`;
 
-    const rangeLabel = daily.length ? `${daily[0].date} ~ ${daily.at(-1).date}` : "";
+    const rangeLabel = (() => {
+      if (!seriesItems.length) return "";
+      if (isHourly) {
+        const first = seriesItems[0];
+        const last = seriesItems.at(-1);
+        return first.date === last.date
+          ? `${first.date} · 00:00 ~ 23:00（${seriesItems.length} 小时）`
+          : `${first.date} 00:00 ~ ${last.date} 23:00（${seriesItems.length} 小时）`;
+      }
+      return `${seriesItems[0].date} ~ ${seriesItems.at(-1).date} · 点击任意柱子可下钻当天 24 小时`;
+    })();
+    const drillBackBtn = state.drillReturn
+      ? `<button type="button" class="sm usage-drill-back" data-u-action="drillBack">← 返回原范围</button>`
+      : "";
+    const seriesNotice =
+      meta?.seriesTruncated && meta?.seriesNote
+        ? `<div class="usage-chart-notice">${esc(meta.seriesNote)}</div>`
+        : "";
     const chartHtml = `
       <section class="usage-card usage-chart-card">
         <div class="usage-card-head">
-          <div>
-            <h3>按日期趋势</h3>
+          <div class="usage-chart-head-title">
+            <h3>${isHourly ? "按小时趋势" : "按日期趋势"}</h3>
             <span class="usage-card-sub">${esc(rangeLabel)}</span>
+            ${drillBackBtn}
           </div>
           <div class="usage-chart-tools">
             <div class="usage-legend" data-u="chartLegend"></div>
+            <div class="usage-seg" role="group" aria-label="时间粒度切换">
+              <button type="button" data-granularity="hour" class="${isHourly ? "active" : ""}">按小时</button>
+              <button type="button" data-granularity="day" class="${!isHourly ? "active" : ""}">按天</button>
+            </div>
             <div class="usage-seg" role="group" aria-label="趋势指标切换">
               <button type="button" data-metric="tokens" class="${state.metric === "tokens" ? "active" : ""}">Token</button>
               <button type="button" data-metric="runs" class="${state.metric === "runs" ? "active" : ""}">运行次数</button>
@@ -496,6 +590,7 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
             </div>
           </div>
         </div>
+        ${seriesNotice}
         <div class="usage-chart-box" data-u="chartBox"></div>
       </section>`;
 
@@ -646,6 +741,7 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
     if (state.to) params.set("to", state.to);
     if (state.model) params.set("model", state.model);
     if (state.role) params.set("role", state.role);
+    if (state.granularity && state.granularity !== "auto") params.set("granularity", state.granularity);
     const qs = params.toString();
 
     try {
@@ -667,6 +763,8 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
   }
 
   function applyPreset(preset) {
+    state.drillReturn = null;
+    state.granularity = "auto";
     state.preset = preset;
     if (preset === "today") {
       const today = shanghaiDateKey(0);
@@ -685,7 +783,35 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
     loadData();
   }
 
+  function drillIntoDate(dateKey) {
+    if (!dateKey || effectiveGranularity() === "hour") return;
+    state.drillReturn = {
+      preset: state.preset,
+      from: state.from,
+      to: state.to,
+      granularity: state.granularity,
+    };
+    state.preset = "custom";
+    state.from = dateKey;
+    state.to = dateKey;
+    state.granularity = "hour";
+    loadData();
+  }
+
+  function returnFromDrill() {
+    if (!state.drillReturn) return;
+    const prev = state.drillReturn;
+    state.drillReturn = null;
+    state.preset = prev.preset;
+    state.from = prev.from;
+    state.to = prev.to;
+    state.granularity = prev.granularity;
+    loadData();
+  }
+
   function resetFilters() {
+    state.drillReturn = null;
+    state.granularity = "auto";
     state.preset = "all";
     state.from = "";
     state.to = "";
@@ -705,7 +831,7 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
 
   const resizeObserver = new ResizeObserver(() => {
     const chartBox = content.querySelector('[data-u="chartBox"]');
-    if (chartBox && state.data?.daily?.length) {
+    if (chartBox && activeSeries().length) {
       const w = Math.floor(chartBox.clientWidth);
       if (w > 0 && Math.abs(w - lastChartWidth) > 8) renderChartOnly();
     }
@@ -722,6 +848,7 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
     if (action === "close") return close();
     if (action === "refresh") return loadData();
     if (action === "reset") return resetFilters();
+    if (action === "drillBack") return returnFromDrill();
     if (action === "toggleRoles") {
       state.showAllRoles = !state.showAllRoles;
       return render();
@@ -730,11 +857,20 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
     const preset = e.target.closest("[data-preset]")?.dataset.preset;
     if (preset) return applyPreset(preset);
 
+    const gran = e.target.closest("[data-granularity]")?.dataset.granularity;
+    if (gran && gran !== effectiveGranularity()) {
+      state.granularity = gran;
+      return loadData();
+    }
+
     const metric = e.target.closest("[data-metric]")?.dataset.metric;
     if (metric && metric !== state.metric) {
       state.metric = metric;
       return renderChartOnly();
     }
+
+    const drillDate = e.target.closest("[data-bar-date]")?.dataset.barDate;
+    if (drillDate) return drillIntoDate(drillDate);
 
     const modelKey = e.target.closest("[data-select-model]")?.dataset.selectModel;
     if (modelKey) {
@@ -750,11 +886,15 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
   });
 
   fromInput.addEventListener("change", () => {
+    state.drillReturn = null;
+    state.granularity = "auto";
     state.preset = "custom";
     state.from = fromInput.value;
     loadData();
   });
   toInput.addEventListener("change", () => {
+    state.drillReturn = null;
+    state.granularity = "auto";
     state.preset = "custom";
     state.to = toInput.value;
     loadData();
@@ -770,9 +910,10 @@ export function openUsagePanel({ opener = document.activeElement } = {}) {
 
   content.addEventListener("pointermove", (e) => {
     const grp = e.target.closest(".usage-day-group");
-    if (!grp || !state.data?.daily) return hideTooltip();
-    const idx = Number(grp.dataset.dayIndex);
-    showTooltip(e, state.data.daily[idx]);
+    const items = activeSeries();
+    if (!grp || !items.length) return hideTooltip();
+    const idx = Number(grp.dataset.barIndex);
+    showTooltip(e, items[idx]);
   });
   content.addEventListener("pointerleave", hideTooltip);
 

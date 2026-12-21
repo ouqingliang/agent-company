@@ -1539,7 +1539,30 @@ button.org-orb {
   color: var(--muted);
   margin-left: 8px;
 }
-.usage-card-head > div:first-child { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 0; }
+.usage-card-head > div:first-child { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 8px; }
+.usage-chart-head-title { align-items: center !important; }
+.usage-chart-head-title .usage-card-sub { margin-left: 0; }
+.usage-drill-back {
+  padding: 2px 9px;
+  font-size: 11px;
+  border-radius: 6px;
+  color: #c7d2fe;
+  background: rgba(99, 102, 241, 0.14);
+  border: 1px solid rgba(129, 140, 248, 0.35);
+}
+.usage-drill-back:hover {
+  background: rgba(99, 102, 241, 0.24);
+  color: #e0e7ff;
+}
+.usage-chart-notice {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
 .usage-chart-tools {
   display: flex;
   align-items: center;
@@ -1581,11 +1604,12 @@ button.org-orb {
 
 .usage-chart-box {
   width: 100%;
-  min-height: 264px;
+  min-height: 268px;
   overflow: hidden;
 }
-.usage-svg { display: block; width: 100%; height: 264px; }
+.usage-svg { display: block; width: 100%; height: 268px; }
 .usage-grid-line { stroke: rgba(148, 163, 184, 0.11); stroke-dasharray: 3 4; }
+.usage-day-divider { stroke: rgba(129, 140, 248, 0.28); stroke-dasharray: 2 3; }
 .usage-axis-base { stroke: rgba(148, 163, 184, 0.25); }
 .usage-axis-label {
   fill: #7f91af;
@@ -1593,7 +1617,9 @@ button.org-orb {
   font-family: var(--sans);
   font-variant-numeric: tabular-nums;
 }
+.usage-axis-label-dim { fill: rgba(127, 145, 175, 0.65); font-size: 10px; }
 .usage-hit-band { fill: transparent; transition: fill 0.1s ease; cursor: crosshair; }
+.usage-day-group.is-drillable .usage-hit-band { cursor: pointer; }
 .usage-day-group.is-hovered .usage-hit-band { fill: rgba(129, 140, 248, 0.08); }
 .usage-bar { transition: opacity 0.12s ease; pointer-events: none; }
 .usage-day-group.is-hovered .usage-bar { opacity: 0.92; filter: brightness(1.12); }
@@ -1760,6 +1786,11 @@ button.org-orb {
 .usage-tip-row i { width: 7px; height: 7px; border-radius: 2px; flex-shrink: 0; }
 .usage-tip-row b { margin-left: auto; color: var(--text); font-weight: 600; }
 .usage-tip-sep { height: 1px; background: var(--u-border-soft); margin: 3px 0; }
+.usage-tip-hint {
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: #a5b4fc;
+}
 
 @media (max-width: 1180px) {
   .usage-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }

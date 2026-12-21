@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
+import { ensureUsageRollupSchema, queryUsageFromDb, rebuildUsageRollup } from "../core/usage-analytics.mjs";
 
 const PENDING_STARTUP_TASKS = "pending_startup_interrupted_tasks";
 
@@ -337,6 +338,8 @@ export class CompanyDatabase {
       CREATE INDEX IF NOT EXISTS idx_tasks_target_session ON tasks(target_session_id);
       CREATE INDEX IF NOT EXISTS idx_tasks_created_by_status ON tasks(created_by, status);
     `);
+
+    ensureUsageRollupSchema(this.db);
 
     // Cleanup any zombie 'running' runs/tasks/barriers left over from previous crash/restart
     if (cleanupInterrupted) {
@@ -1613,6 +1616,14 @@ export class CompanyDatabase {
         ORDER BY started_at, rowid
       `)
       .all();
+  }
+
+  queryUsage(options = {}) {
+    return queryUsageFromDb(this.db, options);
+  }
+
+  rebuildUsageRollup() {
+    return rebuildUsageRollup(this.db);
   }
 
   getStats() {
