@@ -257,3 +257,19 @@ test("internal barrier and self-heal runs recover from missing or non-directory 
   await app.orchestrator.executeRoleRun({roleId:"ceo",prompt:"recover fixture",cwd:lost,triggerType:"subordinate_self_heal"});
   assertFallback(calls().at(-1),lost,dir,"公司目录");
 });
+
+test("stateless runs ignore stale default-session cwd and default-session runs do not persist ad-hoc cwd", async t => {
+  const {app,dir,valid,calls} = await fixture(t);
+  const lost = path.join(dir,"deleted-task-dir");
+  const defaultDir = path.join(dir,"lead-workspace");
+  app.db.ensureDefaultRoleSession("lead",{runtime:"codex",cwd:lost});
+  app.db.updateRoleSession("sess-default-lead",{cwd:lost});
+  await app.orchestrator.runAutonomousTask({
+    roleId:"lead",triggerId:"digest",triggerName:"摘要",reason:"delta",prompt:"stateless fixture",cwd:null,stateless:true,
+  });
+  assert.equal(calls().at(-1).cwd,defaultDir);
+  app.db.updateRoleSession("sess-default-lead",{cwd:""});
+  await app.orchestrator.executeRoleRun({roleId:"lead",prompt:"adhoc dir fixture",cwd:valid});
+  assert.equal(calls().at(-1).cwd,valid);
+  assert.equal(app.db.getRoleSession("sess-default-lead").cwd,"");
+});

@@ -361,7 +361,10 @@ export class AutonomyScheduler {
         this.orchestrator.getActiveWork().count || this.gcRunning || paths.dbPath !== path.join(paths.runtimeDir, "company.db")) return;
     const receipt = path.join(paths.runtimeDir, "runtime-gc-last.json");
     const day = now.toLocaleDateString("sv-SE");
-    if (this.gcAttemptDay === day || now - (fs.statSync(receipt, { throwIfNoEntry: false })?.mtimeMs || 0) < 7 * 86400000) return;
+    const dbBytes = fs.statSync(paths.dbPath, { throwIfNoEntry: false })?.size || 0;
+    const dueByAge = now - (fs.statSync(receipt, { throwIfNoEntry: false })?.mtimeMs || 0) >= 7 * 86400000;
+    const dueBySize = dbBytes >= 240 * 1024 * 1024;
+    if (this.gcAttemptDay === day || (!dueByAge && !dueBySize)) return;
     this.gcAttemptDay = day;
     this.gcRunning = true;
     execFile(process.execPath, [path.join(paths.codeDir, "scripts/runtime-gc.mjs"), "--apply"],
