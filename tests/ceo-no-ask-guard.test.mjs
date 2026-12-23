@@ -42,8 +42,22 @@ test("NO-ASK-1. Trailing deferral samples hit >=90% and real red-line/clarificat
   const missed = deferrals.filter((text) => !detectCeoTrailingAsk(text).hit);
   assert.equal(missed.length, 0, `Expected 100% recall on real deferrals, missed: ${JSON.stringify(missed)}`);
 
-  // 24 anonymized real positive/exempt samples (decision cards, red lines, destructive ops, external replies, choices, code blocks, meta-statements).
+  // Additional edge cases caught by independent review:
+  const reviewDeferrals = [
+    "本次权限内小改无需走 `co decide`。\n\n您看要不要我直接办完？",
+    "QA 验收完，DB 也要同步，您看要不要我顺手办完？",
+    "所以要不要我直接把这项补上？",
+    "CUDA 环境已确认，GB 级缓存还在。\n\n要不要我直接帮您清掉？",
+  ];
+  const reviewMissed = reviewDeferrals.filter((text) => !detectCeoTrailingAsk(text).hit);
+  assert.equal(reviewMissed.length, 0, `Review edge deferrals missed: ${JSON.stringify(reviewMissed)}`);
+
+  // 24 anonymized real positive/exempt samples (decision cards, red lines, destructive ops, external replies, choices, code blocks, meta-statements) + declarative sentences.
   const positives = [
+    "排查发现初始化需要先加载配置，已修完。",
+    "缓存失效需要直接回源，已修复。",
+    "本次改动需要一并更新索引，已完成。",
+    "这两个任务需要一起跑，已补齐。",
     "代码已过审。\n\n已为您发了一张合入主干并平稳升级的确认卡，您点头后我就安排合入并在业务空闲时平滑重启。",
     "422 项测试全部通过。\n\n已给您发了合入主干并平稳升级的确认卡，您看效果满意点头我就安排上线。",
     "仅 2 文件 7 行改动。\n\n确认卡已发，您点头我立刻安排合入并平稳重启生效。",
@@ -131,9 +145,51 @@ test("NO-ASK-2. owner_chat retries once on trailing ask, heals or passes through
   const leadChat = await sendOwnerMessageToRole(orch, "lead", "状态？", { cwd });
   assert.equal(calls.length, 6);
   assert.match(leadChat.reply.content, /您看要不要我直接办完/);
+
+  // Case E: retry ownerFacing=true, uses isolated child retryTaskId, non-ABORTED failure keeps original reply
+  let retryOpts = null;
+  orch.executeRoleRun = async (opts) => {
+    if (opts.triggerType === "ceo_no_ask_retry") {
+      retryOpts = opts;
+      throw new Error("simulated transient error");
+    }
+    return { runId: "run-parent-err", sessionId: "s1", roleSessionId: opts.sessionId, text: "漏项说明。\n\n您看要不要我直接办完？" };
+  };
+  const errFallback = await sendOwnerMessageToRole(orch, "ceo", "报错兜底", { cwd });
+  assert.equal(retryOpts.ownerFacing, true);
+  assert.notEqual(retryOpts.taskId, errFallback.task.id);
+  assert.equal(errFallback.reply.content, "漏项说明。\n\n您看要不要我直接办完？");
+  assert.notEqual(app.db.getTask(errFallback.task.id).status, "failed");
+
+  // Case F: retry empty text keeps original reply
+  orch.executeRoleRun = async (opts) => {
+    if (opts.triggerType === "ceo_no_ask_retry") return { runId: "run-empty", text: "   " };
+    return { runId: "run-parent-empty", sessionId: "s1", roleSessionId: opts.sessionId, text: "漏项。\n\n您点个头，我就办完。" };
+  };
+  const emptyFallback = await sendOwnerMessageToRole(orch, "ceo", "空回炉", { cwd });
+  assert.match(emptyFallback.reply.content, /您点个头/);
+
+  // Case G: ABORTED during retry propagates
+  orch.executeRoleRun = async (opts) => {
+    if (opts.triggerType === "ceo_no_ask_retry") throw Object.assign(new Error("aborted"), { code: "ABORTED" });
+    return { runId: "run-parent-abort", sessionId: "s1", roleSessionId: opts.sessionId, text: "漏项。\n\n您看要不要我直接办完？" };
+  };
+  await assert.rejects(() => sendOwnerMessageToRole(orch, "ceo", "中止测试", { cwd }), { code: "ABORTED" });
+
+  // Case H: already reported via co report for task.id -> skip retry
+  let hRetries = 0;
+  orch.executeRoleRun = async (opts) => {
+    if (opts.triggerType === "ceo_no_ask_retry") { hRetries++; return { text: "bad" }; }
+    app.db.addMessage({ channel: "ceo", sender: "ceo", recipient: "owner", taskId: opts.taskId, kind: "report", content: "正式汇报已发。" });
+    return { runId: "run-reported", sessionId: "s1", roleSessionId: opts.sessionId, text: "您看要不要我直接办完？" };
+  };
+  const alreadyRep = await sendOwnerMessageToRole(orch, "ceo", "已发报告", { cwd });
+  assert.equal(hRetries, 0);
+  assert.equal(alreadyRep.reply.content, "正式汇报已发。");
+  orch.executeRoleRun = origMock;
 });
 
-test("NO-ASK-3. co report blocks 1st trailing ask with 400 and allows 2nd hit passthrough; CEO resumeAnchor includes <=40ch anchor", async (t) => {
+test("NO-ASK-3. co report blocks 1st hit, clears retry key on clean submit, and callback rewrite handles no-ask without contradiction", async (t) => {
   const { app, cwd } = makeFixture(t);
   const orch = app.orchestrator;
   const task = app.db.createTask({ id: "task-noask-1", title: "测试汇报", description: "校验反问门禁", createdBy: "owner", assignedTo: "ceo" });
@@ -141,9 +197,41 @@ test("NO-ASK-3. co report blocks 1st trailing ask with 400 and allows 2nd hit pa
   assert.throws(() => orch.publishCeoReport({ content: bad, taskId: task.id }), { status: 400 });
   const second = orch.publishCeoReport({ content: bad, taskId: task.id });
   assert.equal(second.ok, true);
+  // 1st hit blocked -> 2nd clean clears retry key -> 3rd bad (null taskId / global key) MUST be blocked again
+  assert.throws(() => orch.publishCeoReport({ content: bad }), { status: 400 });
+  assert.equal(orch.publishCeoReport({ content: "两件事已办完。" }).ok, true);
+  assert.throws(() => orch.publishCeoReport({ content: bad }), { status: 400 });
   const evs = app.db.listRoleEvents("ceo").map((e) => e.event_type);
   assert.ok(evs.includes("auto_chat_no_ask_blocked"));
   assert.ok(evs.includes("auto_chat_no_ask_passthrough"));
+
+  // Callback report trailing ask triggers non-contradictory edit hint + auto_chat_no_ask_blocked; isReportRewrite exempt; existingAlertId still checks noAsk
+  let rewritePrompt = "";
+  const origExec = orch.executeRoleRun;
+  orch.executeRoleRun = async (opts) => {
+    if (opts.triggerType === "ceo_report_gate_rewrite") {
+      rewritePrompt = opts.prompt;
+      return { runId: "run-rw", text: "巡检漏项已查明，后续按默认口径跟进。" };
+    }
+    return origExec.call(orch, opts);
+  };
+  const cbTask = app.db.createTask({ id: "task-cb-noask", title: "回调汇报", description: "test", createdBy: "lead", assignedTo: "ceo" });
+  const cbRes = await orch.publishCeoCallbackReport({ content: bad }, { taskId: cbTask.id });
+  assert.equal(cbRes.ok, true);
+  assert.equal(cbRes.healed, true);
+  assert.match(rewritePrompt, /客观陈述/);
+  assert.doesNotMatch(rewritePrompt, /请现在直接办完或派单/);
+  assert.ok(app.db.listRoleEvents("ceo").some((e) => e.event_type === "auto_chat_no_ask_blocked" && e.summary.includes("回调汇报")));
+
+  // Restart recovery with existingAlertId still treats unchanged no-ask draft as fallback (not healed)
+  const alert = app.db.addCeoInboxItem({ fromRole: "system", taskId: "task-cb-rec", summary: "noask", title: "warn" });
+  const recRes = await orch.publishCeoCallbackReport({ content: bad }, { taskId: "task-cb-rec", existingAlertId: alert.id });
+  assert.equal(recRes.healed, false);
+  assert.equal(recRes.fallback, true);
+  // isReportRewrite bypasses no-ask re-blocking
+  const rwBypass = await orch.publishCeoCallbackReport({ content: bad }, { isReportRewrite: true });
+  assert.equal(rwBypass.ok, true);
+  orch.executeRoleRun = origExec;
 
   const ceo = app.registry.get("ceo");
   const lead = app.registry.get("lead");

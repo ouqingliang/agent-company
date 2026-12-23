@@ -2,15 +2,6 @@ import { EMPLOYEE_STATUS, INBOX_PRIORITY } from "../domain/types.mjs";
 import { OWNER_DIRECT_TITLE } from "../domain/task-view.mjs";
 import { CEO_NO_ASK_RETRY_PROMPT, detectCeoTrailingAsk } from "./report-gate.mjs";
 
-function hasDecisionCreatedSince(orch, sinceIso) {
-  if (!sinceIso || !orch?.stateStore?.listDecisions) return false;
-  try {
-    return orch.stateStore.listDecisions({ limit: 20 }).some((d) => d?.created_at && d.created_at >= sinceIso);
-  } catch {
-    return false;
-  }
-}
-
 function publishRoleMessage(orch, roleId, message) {
   if (roleId === "ceo") orch.broadcast("ceo_message", message);
   orch.broadcast("role_message", { roleId, message }, "owner");
@@ -252,8 +243,9 @@ export async function sendOwnerMessageToRole(orch, roleId, text, { sessionId = n
     });
 
     let content = result.text || (ceo ? "(CEO 已完成处理)" : "(已完成处理)");
-    if (ceo && result.text) {
-      const noAskCheck = detectCeoTrailingAsk(result.text, { hasDecision: hasDecisionCreatedSince(orch, task.created_at) });
+    const alreadyReported = ceo && Boolean(orch.db.getCeoReportByTask(task.id));
+    if (ceo && result.text && !alreadyReported) {
+      const noAskCheck = detectCeoTrailingAsk(result.text, { hasDecision: orch._hasRecentCeoDecision(task.id) });
       if (noAskCheck.hit) {
         const eventRunId = result.runId || task.id;
         orch.db.addRunEvent(eventRunId, "ceo", "auto_chat_no_ask_blocked", `末尾反问自检命中：${noAskCheck.matched}`, {
@@ -261,31 +253,45 @@ export async function sendOwnerMessageToRole(orch, roleId, text, { sessionId = n
           channel: "owner_chat",
           matched: noAskCheck.matched,
         });
+        // Use a dedicated child task so a retry error never marks the completed parent failed or kills its children.
+        const retryTask = orch.db.createTask({
+          id: orch._uid("task"),
+          parentId: task.id,
+          title: "末尾反问自检回炉",
+          description: `命中：${noAskCheck.matched}`,
+          createdBy: "system",
+          assignedTo: "ceo",
+          targetSessionId: platformSessionId,
+          depth: 0,
+        });
+        orch.broadcast("task_updated", retryTask);
         try {
           const retryRes = await orch.executeRoleRun({
             roleId: "ceo",
             sessionId: platformSessionId,
             prompt: `${CEO_NO_ASK_RETRY_PROMPT}\n\n上一条草稿：\n${result.text}`,
-            taskId: task.id,
+            taskId: retryTask.id,
             triggerType: "ceo_no_ask_retry",
+            ownerFacing: true,
             newSession: false,
             cwd,
             depth: 0,
           });
           const retryText = String(retryRes?.text || "").trim();
           if (retryText) {
-            const recheck = detectCeoTrailingAsk(retryText, { hasDecision: hasDecisionCreatedSince(orch, task.created_at) });
+            const recheck = detectCeoTrailingAsk(retryText, { hasDecision: orch._hasRecentCeoDecision(task.id) });
             content = retryText;
             orch.db.addRunEvent(
               retryRes.runId || eventRunId,
               "ceo",
               recheck.hit ? "auto_chat_no_ask_passthrough" : "auto_chat_no_ask_healed",
               recheck.hit ? `二次自检仍命中(${recheck.matched})，已放行防死循环` : "回炉改写后已消除末尾反问",
-              { taskId: task.id, channel: "owner_chat", matched: recheck.matched || null }
+              { taskId: task.id, retryTaskId: retryTask.id, channel: "owner_chat", matched: recheck.matched || null }
             );
           } else {
             orch.db.addRunEvent(eventRunId, "ceo", "auto_chat_no_ask_passthrough", "回炉结果为空，保留原稿放行", {
               taskId: task.id,
+              retryTaskId: retryTask.id,
               channel: "owner_chat",
             });
           }
@@ -293,6 +299,7 @@ export async function sendOwnerMessageToRole(orch, roleId, text, { sessionId = n
           if (retryErr?.code === "ABORTED") throw retryErr;
           orch.db.addRunEvent(eventRunId, "ceo", "auto_chat_no_ask_passthrough", `回炉异常(${retryErr.message})，保留原稿放行`, {
             taskId: task.id,
+            retryTaskId: retryTask.id,
             channel: "owner_chat",
           });
         }

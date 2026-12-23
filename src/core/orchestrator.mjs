@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { resolveCompanyWorkDir } from "../config/company-config.mjs";
 import { defaultRoleSessionId } from "../storage/database.mjs";
 import { isOwnerDirectRun, isOwnerDirectTask, OWNER_DIRECT_TITLE, roleApiView, slimTask } from "../domain/task-view.mjs";
-import { CEO_NO_ASK_RETRY_PROMPT, detectCeoTrailingAsk, sanitizeCeoReportContent, validateCeoReportContent } from "./report-gate.mjs";
+import { CEO_NO_ASK_EDIT_HINT, CEO_NO_ASK_RETRY_PROMPT, detectCeoTrailingAsk, sanitizeCeoReportContent, validateCeoReportContent } from "./report-gate.mjs";
 export { detectCeoTrailingAsk, sanitizeCeoReportContent, validateCeoReportContent };
 import {
   BARRIER_STATUS,
@@ -87,6 +87,7 @@ const isOwnerDirectTurn = (roleId, triggerType, notifyRole) =>
 const QUEUE_PRIORITY = new Map([
   ["steer", 25],
   ["owner_chat", 15],
+  ["ceo_no_ask_retry", 15],
   ["delegation", 10],
   ["peer_ask", 8],
   ["async_delegate_callback", 3],
@@ -2547,7 +2548,7 @@ export class CompanyOrchestrator extends EventEmitter {
     // someone else sends the correction. Privacy flags are handled separately.
     const ownerFacing = opts.ownerFacing ?? (opts.triggerType === "owner_chat" ||
       (opts.triggerType === "steer" && opts.notifyRole === "owner") ||
-      ["ceo_daily_briefing", "ceo_urgent_triage", "ceo_report_gate_rewrite"].includes(opts.triggerType));
+      ["ceo_daily_briefing", "ceo_urgent_triage", "ceo_report_gate_rewrite", "ceo_no_ask_retry"].includes(opts.triggerType));
     let turn = { ...opts, ownerFacing };
     for (;;) {
       // Settle once per execution, before drain and before the queue fans the
@@ -3418,9 +3419,9 @@ export class CompanyOrchestrator extends EventEmitter {
     if (!check.ok) throw Object.assign(new Error(check.violations.join("；")), { status: 400, violations: check.violations });
     const hasDecision = this._hasRecentCeoDecision(cleanTaskId);
     const noAsk = detectCeoTrailingAsk(content, { hasDecision });
+    this._noAskRetriedTasks ??= new Set();
+    const retryKey = cleanTaskId || `global:${sessionId || "ceo"}`;
     if (noAsk.hit) {
-      this._noAskRetriedTasks ??= new Set();
-      const retryKey = cleanTaskId || `global:${sessionId || "ceo"}`;
       const runId = cleanTaskId || this._uid("report");
       if (!this._noAskRetriedTasks.has(retryKey)) {
         if (this._noAskRetriedTasks.size > 500) this._noAskRetriedTasks.clear();
@@ -3439,6 +3440,8 @@ export class CompanyOrchestrator extends EventEmitter {
         channel: "report",
         matched: noAsk.matched,
       });
+    } else {
+      this._noAskRetriedTasks.delete(retryKey);
     }
     const resolvedSessionId = this._resolveCeoOutputSessionId(sessionId, cleanTaskId);
     const message = this._writeCeoReport(check.content, cleanTaskId, resolvedSessionId, progress ? "chat" : "report");
@@ -3468,15 +3471,14 @@ export class CompanyOrchestrator extends EventEmitter {
     const runId = pending?.runId || callback.runId || taskId || this._uid("report");
     let alertId = pending?.alertId || callback.existingAlertId;
     const options = { paths: this.paths, companyConfig: this.configStore.loadConfig() };
-    let final = validateCeoReportContent(content, {
-      ...options,
-      title,
-      checkNoAsk: !callback.isReportRewrite && !alertId,
-      hasDecision: this._hasRecentCeoDecision(taskId),
-    });
+    const noAskOptions = { checkNoAsk: !callback.isReportRewrite, hasDecision: this._hasRecentCeoDecision(taskId) };
+    let final = validateCeoReportContent(content, { ...options, ...noAskOptions, title });
     let healed = Boolean(alertId && final.ok);
     if (!final.ok && !(taskId && this.db.getCeoReportByTask(taskId))) {
       const summary = final.violations.join("；");
+      const rewriteSummary = final.noAskHit
+        ? final.violations.map((v) => (v.includes("末尾含权限内反问") ? `${CEO_NO_ASK_EDIT_HINT}（命中：${final.noAskMatched}）` : v)).join("；")
+        : summary;
       if (!alertId) {
         const alert = this.db.transaction(() => {
           this.db.addRunEvent(runId, "ceo", "auto_report_gate_blocked", summary, { taskId });
@@ -3494,8 +3496,8 @@ export class CompanyOrchestrator extends EventEmitter {
         alertId = alert.id;
         this.broadcast("ceo_inbox_updated", alert);
         if (!callback.isReportRewrite && !this.disposed && !this.isDraining() && this.registry.get("ceo")) {
-          const rewritten = await this._rewriteCeoReport({ content, title, taskId, summary, sessionId });
-          final = validateCeoReportContent(rewritten, options);
+          const rewritten = await this._rewriteCeoReport({ content, title, taskId, summary: rewriteSummary, sessionId });
+          final = validateCeoReportContent(rewritten, { ...options, ...noAskOptions });
           healed = final.ok;
         }
       }
