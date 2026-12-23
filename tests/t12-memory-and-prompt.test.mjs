@@ -465,8 +465,8 @@ test("T12-5. T2 co delegate defaults to async+wake (--sync still sync), T2-with-
     assert.match(text, /一次闭环授权，只给目标、边界与验收/);
     assert.doesNotMatch(text, /董事长|包办多步调研、排查或改代码/);
   }
-  for (const text of ceoPrompts) assert.match(text, /轻量收尾可直接就地闭环/);
-  assert.doesNotMatch(withT3, /轻量收尾可直接就地闭环/);
+  for (const text of ceoPrompts) assert.match(text, /轻量收尾直接就地闭环/);
+  assert.doesNotMatch(withT3, /轻量收尾直接就地闭环/);
   for (const text of [withT3, ...ceoPrompts, prompt(role, []), prompt(reports[0], [])]) {
     assert.match(text, /实际业务负责岗依原件撰写.*讲清因果、差异与结论.*co doc-lint.*勿为写稿唤醒无关部门/);
     assert.doesNotMatch(text, /严禁让 Codex 写给人看的文档或回复|T2 Neon 亲自写/);
@@ -493,8 +493,10 @@ test("T12-5. T2 co delegate defaults to async+wake (--sync still sync), T2-with-
     assert.match(text, /本轮为内部工作/);
     assert.match(text, /invoke_subagent/);
     assert.match(text, /co delegate/);
-    assert.doesNotMatch(text, /实际业务负责岗依原件撰写|可直接自主闭环到底/);
+    assert.doesNotMatch(text, /实际业务负责岗依原件撰写|默认全部直接办完再报结果/);
   }
+  assert.match(resumeCeo, /权限内事直接办完再报结果，禁结尾反问要不要办；仅红线走co decide。/);
+  assert.doesNotMatch(resumeWithT3, /禁结尾反问要不要办/);
   assert.match(resumeNoT3, /暂停岗位不可派.*授权范围内自行完成/);
   assert.doesNotMatch(resumeNoT3, /co delegate|co steer/);
   const ceoSystem = buildRoleSystemPrompt({ ...args, role: ceo, directReports: [role] });
@@ -511,18 +513,20 @@ test("T12-5. T2 co delegate defaults to async+wake (--sync still sync), T2-with-
   for (const manager of [ceo, role]) {
     const sysPrompt = buildRoleSystemPrompt({ ...args, role: manager, directReports: [] });
     assert.match(sysPrompt, manager === ceo ? /CEO 全局自治/ : /仅限自主增删改直属 Tier 3 岗位/);
-    assert.match(sysPrompt, /自主权与审批边界[\s\S]*可直接自主闭环到底.*严禁发 co decide.*明确 Bug 修复、更新特性分支、本地测试验证.*重大架构方向取舍、重大流程与核心交互变更、或合入主干\/生产发布前先走 co decide 请示.*严禁擅动/);
+    assert.match(sysPrompt, /自主权与审批边界[\s\S]*默认全部直接办完再报结果.*明确 Bug 修复.*禁结尾反问要不要办.*仅 3 类红线（重大架构方向取舍、重大流程与核心交互变更、合入主干或生产发布）前先走 co decide 请示.*严禁擅动/);
     assert.doesNotMatch(sysPrompt, /🟢|🟡|🔴|三色自主权边界/);
     for (const directReports of [[], reports]) {
       const steadyAnchor = buildResumeRoleAnchor({ ...args, role: manager, directReports });
-      assert.doesNotMatch(steadyAnchor, /可直接自主闭环到底|🟢|🟡|🔴/);
+      assert.doesNotMatch(steadyAnchor, /默认全部直接办完再报结果|🟢|🟡|🔴/);
+      if (manager === ceo) assert.match(steadyAnchor, /禁结尾反问要不要办/);
+      else assert.doesNotMatch(steadyAnchor, /禁结尾反问要不要办/);
       const deltaAnchor = buildResumeRoleAnchor({
         ...args,
         role: manager,
         directReports,
         contextDelta: { prevHash: "aaaa11112222", nextHash: "bbbb33334444" },
       });
-      assert.match(deltaAnchor, /可直接自主闭环到底.*明确 Bug 修复.*重大架构方向取舍、重大流程与核心交互变更、或合入主干\/生产发布前先走 co decide 请示.*严禁擅动/);
+      assert.match(deltaAnchor, /默认全部直接办完再报结果.*明确 Bug 修复.*仅 3 类红线（重大架构方向取舍、重大流程与核心交互变更、合入主干或生产发布）前先走 co decide 请示.*严禁擅动/);
       assert.doesNotMatch(deltaAnchor, /🟢|🟡|🔴/);
     }
   }

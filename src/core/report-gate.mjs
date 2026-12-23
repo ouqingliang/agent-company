@@ -49,8 +49,54 @@ function* reportImages(text, options) {
   }
 }
 
+const CEO_NO_ASK_FENCED = /```[\s\S]*?```|~~~[\s\S]*?~~~/g;
+const CEO_NO_ASK_INLINE = /`[^`\r\n]*`/g;
+const CEO_NO_ASK_QUOTE_LINE = /^[ \t]*>.*$/gm;
+const CEO_ALREADY_DECIDED_RE = /确认卡已发|已(?:为您|给您)?发了一张[^。\n]*确认卡|已发起[^。\n]*决策|请在上方确认卡片|co\s+decide/i;
+const CEO_NEGATED_META_RE = /不再问您(?:点头|要不要)|无需您点头|没问您|禁(?:止)?(?:反问|问您点头)|问您点头[，,]?(?:真正高危|反而)|不再反问|不是反问/;
+// Exempt genuine hard red-lines, destructive actions, external-facing replies, and paid choices.
+const CEO_REDLINE_EXEMPT_RE = /生产集群|生产服务|线上生产|线上服务|线上共享|合入主干|合并主干|主干[并和]?(?:平稳)?升级|平稳升级|平稳重启|正式发布|外群|重要群|群里按上面这段直接回|飞书\s*APK|删除|删掉|清盘|清除|卸载|重装|物理重启|直接重启|硬重启|购买|付款|花钱|入\s*1\s*折|Steam/i;
+// Exempt real owner-preference scheduling or explicit A-vs-B /拍板 choices.
+const CEO_CHOICE_EXEMPT_RE = /早上几点推给您最方便|几点.*最方便|什么时候.*最方便|选\s*\*?\*?A\*?\*?\s*还是\s*\*?\*?B|A[\s：:]+[\s\S]{4,80}B[\s：:]+|您怎么拍板|只需要拍板|只需要定/;
+const CEO_DEFERRAL_PATTERNS = [
+  /您看[，,\s]*要不要(?:我|先|直接|顺手|让)/,
+  /您看[^。\n]{0,60}(?:行不行|对不对路|准不准|合不合适|改薄吗|整理行不行|拉齐[？?]?|安排[^。\n]{0,20}吗[？?]?)/,
+  /(?:您|如果(?:您)?)[^。\n]{0,12}(?:点个?头|说一声|认可|不反对)[，,\s]*我?(?:就|立刻|马上|顺手|先)/,
+  /(?<![（(以及])(?:需不需|需要|要不要)(?:我)?(?:直接|先|顺手|帮您|把这两件事|一并|一起)/,
+  /您要(?:清掉|解决|处理|同步|修复|补齐|办完|改掉|清理)[^。\n]{0,24}的话[，,\s]*我(?:就|先|直接|马上|立刻|把)/,
+  /如果您(?:想|要|定下来|觉得可以)[^。\n]{0,28}[，,]\s*(?:告诉我一声)?我(?:就|马上|立刻|先|直接)[^。\n]{0,20}(?:？|\?|吗|行不行|要不要)/,
+  /顺手(?:先)?(?:帮您|查|补|加|清|改|办)[^。\n]{0,28}(?:吗|要不要|行不行|？|\?)/,
+  /您看[^。\n]{0,36}(?:要不要|是否要|是否直接)/,
+];
+
+export const CEO_NO_ASK_RETRY_PROMPT =
+  "[系统自检提醒] 你上一条回复结尾命中了权限内分内事反问/征询句式。若该事项未触及绝对红线（未授权线上生产/主干合入升级/外群正式回复/发飞书 APK/删数据/真实选型取舍），请现在直接办完或派单，再仅用结果回复老板；若确属红线需要老板拍板，请改走 `co decide` 后再简短告知。仅重试这一次。";
+
+export function detectCeoTrailingAsk(content, { hasDecision = false } = {}) {
+  if (hasDecision) return { hit: false, reason: "has_decision" };
+  const raw = String(content || "");
+  if (!raw.trim()) return { hit: false, reason: "empty" };
+  const cleaned = raw.replace(CEO_NO_ASK_FENCED, "").replace(CEO_NO_ASK_QUOTE_LINE, "").replace(CEO_NO_ASK_INLINE, " ");
+  const nonEmptyLines = cleaned.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && l !== "---");
+  if (!nonEmptyLines.length) return { hit: false, reason: "empty" };
+  const rawParas = cleaned.trim().split(/\n\s*\n+/).map((p) => p.trim()).filter((p) => p && p !== "---");
+  const lastPara = rawParas.at(-1) || "";
+  const tailLines = nonEmptyLines.slice(-2).join("\n");
+  const tail = lastPara.length <= 260 ? lastPara : tailLines.slice(-260);
+  if (CEO_ALREADY_DECIDED_RE.test(raw)) return { hit: false, reason: "already_decided" };
+  if (CEO_NEGATED_META_RE.test(tail)) return { hit: false, reason: "negated_meta" };
+  if (CEO_REDLINE_EXEMPT_RE.test(tail)) return { hit: false, reason: "redline_exempt" };
+  if (CEO_CHOICE_EXEMPT_RE.test(tail)) return { hit: false, reason: "choice_exempt" };
+  for (const pattern of CEO_DEFERRAL_PATTERNS) {
+    const match = tail.match(pattern);
+    if (match) return { hit: true, reason: "trailing_ask", matched: match[0], tail };
+  }
+  return { hit: false, reason: "no_match" };
+}
+
 export function validateCeoReportContent(content, {
   title = "", paths = null, companyConfig = null, maxChars = null, maxLines = null,
+  checkNoAsk = false, hasDecision = false,
 } = {}) {
   const { effectiveMaxChars, effectiveMaxLines } = resolveReportLimits(companyConfig, maxChars, maxLines);
   const termsTable = resolveReportTerms(companyConfig);
@@ -76,7 +122,11 @@ export function validateCeoReportContent(content, {
       violations.push(`本地图片 ${link.target}：${link.error}`);
     }
   }
-  return { ok: violations.length === 0, violations, content: prefix + body.trim() };
+  const noAsk = checkNoAsk ? detectCeoTrailingAsk(body, { hasDecision }) : null;
+  if (noAsk?.hit) {
+    violations.push(`末尾含权限内反问/征询句式（${noAsk.matched}）：请先直接办完或派单再报结果，确属红线改走决策卡`);
+  }
+  return { ok: violations.length === 0, violations, content: prefix + body.trim(), noAskHit: Boolean(noAsk?.hit), noAskMatched: noAsk?.matched || null };
 }
 
 export function sanitizeCeoReportContent(content, { title = "", maxChars = null, maxLines = null, ...options } = {}) {

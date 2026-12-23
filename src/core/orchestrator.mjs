@@ -7,8 +7,8 @@ import { EventEmitter } from "node:events";
 import { resolveCompanyWorkDir } from "../config/company-config.mjs";
 import { defaultRoleSessionId } from "../storage/database.mjs";
 import { isOwnerDirectRun, isOwnerDirectTask, OWNER_DIRECT_TITLE, roleApiView, slimTask } from "../domain/task-view.mjs";
-import { sanitizeCeoReportContent, validateCeoReportContent } from "./report-gate.mjs";
-export { sanitizeCeoReportContent, validateCeoReportContent };
+import { CEO_NO_ASK_RETRY_PROMPT, detectCeoTrailingAsk, sanitizeCeoReportContent, validateCeoReportContent } from "./report-gate.mjs";
+export { detectCeoTrailingAsk, sanitizeCeoReportContent, validateCeoReportContent };
 import {
   BARRIER_STATUS,
   BARRIER_TRIGGER_MODE,
@@ -3400,12 +3400,46 @@ export class CompanyOrchestrator extends EventEmitter {
     });
   }
 
+  _hasRecentCeoDecision(taskId = null) {
+    try {
+      const task = taskId ? this.db.getTask(taskId) : null;
+      const sinceIso = task?.created_at || new Date(Date.now() - 10 * 60_000).toISOString();
+      return this.stateStore.listDecisions({ limit: 20 }).some((d) => d?.created_at && d.created_at >= sinceIso);
+    } catch {
+      return false;
+    }
+  }
+
   publishCeoReport(report, callback = null) {
     if (callback) return this.publishCeoCallbackReport(report, callback);
     const { content, title = "", taskId = null, sessionId = null, progress = false } = report;
+    const cleanTaskId = this.resolveLiveTaskId(taskId, sessionId || defaultRoleSessionId("ceo"));
     const check = validateCeoReportContent(content, { title, paths: this.paths, companyConfig: this.configStore.loadConfig() });
     if (!check.ok) throw Object.assign(new Error(check.violations.join("；")), { status: 400, violations: check.violations });
-    const cleanTaskId = this.resolveLiveTaskId(taskId, sessionId || defaultRoleSessionId("ceo"));
+    const hasDecision = this._hasRecentCeoDecision(cleanTaskId);
+    const noAsk = detectCeoTrailingAsk(content, { hasDecision });
+    if (noAsk.hit) {
+      this._noAskRetriedTasks ??= new Set();
+      const retryKey = cleanTaskId || `global:${sessionId || "ceo"}`;
+      const runId = cleanTaskId || this._uid("report");
+      if (!this._noAskRetriedTasks.has(retryKey)) {
+        if (this._noAskRetriedTasks.size > 500) this._noAskRetriedTasks.clear();
+        this._noAskRetriedTasks.add(retryKey);
+        this.db.addRunEvent(runId, "ceo", "auto_chat_no_ask_blocked", `末尾反问自检命中：${noAsk.matched}`, {
+          taskId: cleanTaskId,
+          channel: "report",
+          matched: noAsk.matched,
+        });
+        const msg = `${CEO_NO_ASK_RETRY_PROMPT}（命中：${noAsk.matched}）`;
+        throw Object.assign(new Error(msg), { status: 400, violations: [msg] });
+      }
+      this._noAskRetriedTasks.delete(retryKey);
+      this.db.addRunEvent(runId, "ceo", "auto_chat_no_ask_passthrough", `二次自检仍命中(${noAsk.matched})，已放行防死循环`, {
+        taskId: cleanTaskId,
+        channel: "report",
+        matched: noAsk.matched,
+      });
+    }
     const resolvedSessionId = this._resolveCeoOutputSessionId(sessionId, cleanTaskId);
     const message = this._writeCeoReport(check.content, cleanTaskId, resolvedSessionId, progress ? "chat" : "report");
     this.broadcast("ceo_message", message);
@@ -3434,13 +3468,25 @@ export class CompanyOrchestrator extends EventEmitter {
     const runId = pending?.runId || callback.runId || taskId || this._uid("report");
     let alertId = pending?.alertId || callback.existingAlertId;
     const options = { paths: this.paths, companyConfig: this.configStore.loadConfig() };
-    let final = validateCeoReportContent(content, { ...options, title });
+    let final = validateCeoReportContent(content, {
+      ...options,
+      title,
+      checkNoAsk: !callback.isReportRewrite && !alertId,
+      hasDecision: this._hasRecentCeoDecision(taskId),
+    });
     let healed = Boolean(alertId && final.ok);
     if (!final.ok && !(taskId && this.db.getCeoReportByTask(taskId))) {
       const summary = final.violations.join("；");
       if (!alertId) {
         const alert = this.db.transaction(() => {
           this.db.addRunEvent(runId, "ceo", "auto_report_gate_blocked", summary, { taskId });
+          if (final.noAskHit) {
+            this.db.addRunEvent(runId, "ceo", "auto_chat_no_ask_blocked", `回调汇报末尾反问命中：${final.noAskMatched}`, {
+              taskId,
+              channel: "callback_report",
+              matched: final.noAskMatched,
+            });
+          }
           const item = this.db.addCeoInboxItem({ fromRole: "system", taskId, summary, title: "⚠️ 汇报门禁已拦截违规正文，请按规范精炼重发" });
           if (key) this.db.setSchedulerState(key, JSON.stringify({ taskId, runId, content, title, barrierId, settledTaskIds, inboxItemId, sessionId, alertId: item.id }));
           return item;

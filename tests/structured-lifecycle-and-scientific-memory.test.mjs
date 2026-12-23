@@ -575,7 +575,7 @@ test("6. co review --runtime / --model passthrough + validation, and prompt-buil
   });
   assert.doesNotMatch(ceoPrompt, /🟢|🟡|🔴|绿灯|黄灯|红灯|三色自主权/);
   assert.match(ceoPrompt, /自主权与审批边界/);
-  assert.match(ceoPrompt, /可直接自主闭环到底/);
+  assert.match(ceoPrompt, /默认全部直接办完再报结果/);
   assert.match(ceoPrompt, /co task children/);
   assert.match(ceoPrompt, /co abort --children/);
 
