@@ -2149,6 +2149,19 @@ export class CompanyOrchestrator extends EventEmitter {
     return cwd ?? (role?.defaultDir || resolveCompanyWorkDir(this.paths.companyDir, config.defaultCwd) || process.cwd());
   }
 
+  _inheritedSessionCwd(session, stateless) {
+    if (stateless || !session?.cwd) return null;
+    if (session.kind !== "default") return session.cwd;
+    try {
+      if (fs.statSync(session.cwd).isDirectory()) return session.cwd;
+    } catch {
+      // Stale default-session cwd (deleted or inaccessible); clear and fall back.
+    }
+    this.db.updateRoleSession(session.id, { cwd: "" });
+    session.cwd = "";
+    return null;
+  }
+
   _rolePromptInputs(role, companyConfig) {
     return {
       role, companyConfig,
@@ -2233,7 +2246,7 @@ export class CompanyOrchestrator extends EventEmitter {
       _roleSession: resolvedSession,
     };
     if (runOpts.taskId && targetRole) {
-      const cwd = this._roleCwd(targetRole, runOpts.cwd || (runOpts.stateless ? null : resolvedSession?.cwd));
+      const cwd = this._roleCwd(targetRole, runOpts.cwd || this._inheritedSessionCwd(resolvedSession, runOpts.stateless));
       this.db.db.prepare("UPDATE tasks SET cwd=? WHERE id=? AND cwd IS NOT ?").run(cwd, runOpts.taskId, cwd);
     }
     const execId = this._registerActiveExecution({
@@ -2492,7 +2505,7 @@ export class CompanyOrchestrator extends EventEmitter {
     const roleSession = runOpts._roleSession || this.db.getRoleSession(platformSessionId);
     const requiredLocks = role
       ? this._computeRequiredLocks(role, {
-          cwd: runOpts.cwd || (runOpts.stateless ? null : roleSession?.cwd) || null,
+          cwd: runOpts.cwd || this._inheritedSessionCwd(roleSession, runOpts.stateless) || null,
           resourceLocks: runOpts.resourceLocks || [],
           roleSession,
           meetingSignal: runOpts.meetingSignal,
@@ -2917,7 +2930,7 @@ export class CompanyOrchestrator extends EventEmitter {
     }
 
     try {
-      const { cwd: effectiveCwd, promptPrefix } = this._resolveRunWorkingDir(role, cwd || (stateless ? null : platformSession.cwd) || null, triggerType, liveConfig);
+      const { cwd: effectiveCwd, promptPrefix } = this._resolveRunWorkingDir(role, cwd || this._inheritedSessionCwd(platformSession, stateless) || null, triggerType, liveConfig);
       if (newSession && !stateless) {
         this._bumpSessionEpoch(isDefaultSession ? roleId : platformSessionId);
         startSessionEpoch = this._getSessionEpoch(roleId, platformSessionId);
@@ -2932,7 +2945,7 @@ export class CompanyOrchestrator extends EventEmitter {
         role, directReports, rules: fingerprintWorkspaceRules(this.paths, effectiveCwd, role.domainRefs),
         policy,
       });
-      providerSession = { sessionId: platformSessionId, roleId, runtime: role.runtime, contextHash, cwd: cwd && !isDefaultSession ? effectiveCwd : undefined };
+      providerSession = { sessionId: platformSessionId, roleId, runtime: role.runtime, contextHash, cwd: cwd ? effectiveCwd : undefined };
       const systemPrompt = buildRoleSystemPrompt({ ...promptInputs, ownerFacing, cwd: effectiveCwd, otherSessions, activeSubtasks, policy });
       const prevHash = activeCtxHash;
       const resumeAnchor = buildResumeRoleAnchor({
@@ -3063,7 +3076,7 @@ export class CompanyOrchestrator extends EventEmitter {
         const lastSummary = directOwner ? "直连会话已完成" : sessionSummary(finalOutput, policy.ownerTitle);
         this.db.updateRoleSession(platformSessionId, {
           lastSummary, summaryNormalized: true,
-          ...(cwd && !isDefaultSession ? { cwd: effectiveCwd } : {}),
+          ...(cwd ? { cwd: effectiveCwd } : {}),
         });
       }
 

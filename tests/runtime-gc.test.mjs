@@ -124,3 +124,46 @@ test("weekly maintenance runs the native collector once in the idle window and w
   app.scheduler.checkWeeklyMaintenance(now);
   assert.equal(app.scheduler.gcRunning, false);
 });
+
+test("idle GC triggers at 240 MiB with a fresh receipt, skips below threshold, and deduplicates same-day restarts", async t => {
+  const { createCompanyApp } = await import("../src/server.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "size-runtime-gc-"));
+  const app = createCompanyApp({ companyDir: dir, startBackground: false });
+  t.after(() => { app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  fs.mkdirSync(path.join(dir, "workspaces"), { recursive: true });
+  const receipt = path.join(dir, "runtime/runtime-gc-last.json");
+  const dbPath = path.join(dir, "runtime/company.db");
+  const now = new Date();
+  now.setHours(3, 0, 0, 0);
+  const yesterday = new Date(now.getTime() - 86400000);
+  fs.writeFileSync(receipt, JSON.stringify({ apply: true }));
+  fs.utimesSync(receipt, yesterday, yesterday);
+
+  const realStatSync = fs.statSync;
+  let fakeDbBytes = 240 * 1024 * 1024 - 1;
+  let statCalls = 0;
+  t.mock.method(fs, "statSync", (p, opts) => {
+    statCalls++;
+    const st = realStatSync.call(fs, p, opts);
+    if (p === dbPath && st) return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { size: fakeDbBytes });
+    return st;
+  });
+
+  app.scheduler.checkWeeklyMaintenance(now);
+  assert.ok(!app.scheduler.gcRunning);
+
+  fakeDbBytes = 240 * 1024 * 1024;
+  app.scheduler.checkWeeklyMaintenance(now);
+  assert.equal(app.scheduler.gcRunning, true);
+  for (let n = 0; app.scheduler.gcRunning && n < 300; n++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(JSON.parse(fs.readFileSync(receipt, "utf8")).apply, true);
+
+  const callsBeforeDedup = statCalls;
+  app.scheduler.checkWeeklyMaintenance(now);
+  assert.equal(app.scheduler.gcRunning, false);
+  assert.equal(statCalls, callsBeforeDedup);
+
+  app.scheduler.gcAttemptDay = null;
+  app.scheduler.checkWeeklyMaintenance(now);
+  assert.equal(app.scheduler.gcRunning, false);
+});

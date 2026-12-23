@@ -359,12 +359,15 @@ export class AutonomyScheduler {
     const { paths } = this.orchestrator;
     if (!this.enabled || now.getHours() < 2 || now.getHours() >= 6 || this.orchestrator.isDraining() ||
         this.orchestrator.getActiveWork().count || this.gcRunning || paths.dbPath !== path.join(paths.runtimeDir, "company.db")) return;
-    const receipt = path.join(paths.runtimeDir, "runtime-gc-last.json");
     const day = now.toLocaleDateString("sv-SE");
+    if (this.gcAttemptDay === day) return;
+    const receipt = path.join(paths.runtimeDir, "runtime-gc-last.json");
+    const receiptStat = fs.statSync(receipt, { throwIfNoEntry: false });
+    if (receiptStat && new Date(receiptStat.mtimeMs).toLocaleDateString("sv-SE") === day) return;
     const dbBytes = fs.statSync(paths.dbPath, { throwIfNoEntry: false })?.size || 0;
-    const dueByAge = now - (fs.statSync(receipt, { throwIfNoEntry: false })?.mtimeMs || 0) >= 7 * 86400000;
+    const dueByAge = now - (receiptStat?.mtimeMs || 0) >= 7 * 86400000;
     const dueBySize = dbBytes >= 240 * 1024 * 1024;
-    if (this.gcAttemptDay === day || (!dueByAge && !dueBySize)) return;
+    if (!dueByAge && !dueBySize) return;
     this.gcAttemptDay = day;
     this.gcRunning = true;
     execFile(process.execPath, [path.join(paths.codeDir, "scripts/runtime-gc.mjs"), "--apply"],
