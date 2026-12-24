@@ -64,6 +64,24 @@ if [ "$FAIL" -ne 0 ]; then exit 1; fi
 echo "PASS: filesystem clean (non-root, writable .local/.local/share/.config, zero secrets, zero hardcoded host paths)"
 '
 
+echo "=== Chromium Shared Libraries Check ==="
+docker run --rm --entrypoint sh "$IMAGE" -c '
+set -eu
+LIBS="libnss3.so libnssutil3.so libnspr4.so libasound.so.2 libatk-1.0.so.0 libatk-bridge-2.0.so.0 libcups.so.2 libdbus-1.so.3 libdrm.so.2 libfontconfig.so.1 libgbm.so.1 libpango-1.0.so.0 libXcomposite.so.1 libXdamage.so.1 libXfixes.so.3 libxkbcommon.so.0 libXrandr.so.2"
+CACHE="$(ldconfig -p)"
+MISSING=""
+for lib in $LIBS; do
+  if ! echo "$CACHE" | grep -qF "$lib "; then
+    MISSING="$MISSING $lib"
+  fi
+done
+if [ -n "$MISSING" ]; then
+  echo "FAIL: missing Chromium shared libraries:$MISSING"
+  exit 1
+fi
+echo "PASS: all 17 Chromium shared libraries present in ldconfig cache"
+'
+
 echo "=== Runtime Binaries Smoke ==="
 docker run --rm --entrypoint sh "$IMAGE" -c '
 set -eu
