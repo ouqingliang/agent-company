@@ -419,7 +419,7 @@ test("T9-4. modals.js & main.js reader contract: non-blocking side panel, refres
     filePanelContent,
   };
   globalThis.document = {
-    body: { classList: makeClassList(bodyClasses) },
+    body: { classList: makeMockClassList(bodyClasses) },
     getElementById: (id) => elMap[id] || null,
   };
 
