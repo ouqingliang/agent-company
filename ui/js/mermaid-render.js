@@ -314,6 +314,10 @@ function mountCachedEntry(el, cached, source, key, theme) {
   else mountFallbackIntoStage(el, source, cached.error, key);
 }
 
+function mermaidCacheKey(theme, source) {
+  return `${theme}:${hashSource(source)}`;
+}
+
 // Synchronously restores already-rendered SVGs or fallback error banners after chatList innerHTML rebuild
 // so scroll height stays identical and scrollTop is never double-compensated.
 export function hydrateCachedMermaid(root = typeof document !== "undefined" ? document : null) {
@@ -322,7 +326,7 @@ export function hydrateCachedMermaid(root = typeof document !== "undefined" ? do
   let restored = 0;
   for (const el of root.querySelectorAll(".md-mermaid[data-mermaid-source]")) {
     const source = el.dataset.mermaidSource || "";
-    const key = `${theme}:${hashSource(source)}`;
+    const key = mermaidCacheKey(theme, source);
     if (el.dataset.mermaidRendered === key) continue;
     const cached = renderedSvgCache.get(key);
     if (!cached) continue;
@@ -339,7 +343,7 @@ export function renderMermaidBlocks(root = typeof document !== "undefined" ? doc
   const theme = resolveMermaidTheme();
   const pending = blocks.filter((el) => {
     const src = el.dataset.mermaidSource || "";
-    const key = `${theme}:${hashSource(src)}`;
+    const key = mermaidCacheKey(theme, src);
     return Boolean(src.trim()) && el.dataset.mermaidRendered !== key;
   });
   if (!pending.length) return Promise.resolve();
@@ -364,7 +368,7 @@ export function renderMermaidBlocks(root = typeof document !== "undefined" ? doc
     for (const el of pending) {
       if (!el.isConnected) continue;
       const source = el.dataset.mermaidSource || "";
-      const key = `${theme}:${hashSource(source)}`;
+      const key = mermaidCacheKey(theme, source);
       if (el.dataset.mermaidRendered === key) continue;
 
       const check = validateMermaidSource(source);

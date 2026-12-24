@@ -185,7 +185,7 @@ export function renderMarkdown(raw, { baseDir = "" } = {}) {
   text = text.replace(fencedCodeWithLang, (_, lang, code) => {
     const idx = fencedBlocks.length;
     const cleanCode = code.replace(/\n$/, "");
-    if (String(lang || "").trim().toLowerCase() === "mermaid") {
+    if (String(lang || "").toLowerCase() === "mermaid") {
       fencedBlocks.push(
         `<div class="md-mermaid" data-mermaid-source="${cleanCode}"><div class="md-mermaid-stage"><pre class="md-code-block md-mermaid-fallback"><code>${cleanCode}</code></pre></div></div>`
       );

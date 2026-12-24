@@ -683,15 +683,13 @@ export function updateChatMessage(roleId, message) {
   if (list?.dataset?.role !== roleId) return;
   const pinned = getPinnedChatList();
   const previous = list.querySelector(`.msg[data-msg-id="${CSS.escape(String(message.id))}"]`);
-  if (previous) {
-    previous.outerHTML = chatMessageHtml(message, roleId);
-    const updated = list.querySelector(`.msg[data-msg-id="${CSS.escape(String(message.id))}"]`);
-    if (updated) hydrateCachedMermaid(updated);
-  } else {
+  if (previous) previous.outerHTML = chatMessageHtml(message, roleId);
+  else {
     list.querySelector("[data-chat-empty]")?.remove();
     list.insertAdjacentHTML("beforeend", chatMessageHtml(message, roleId));
-    hydrateCachedMermaid(list.lastElementChild);
   }
+  const mounted = list.querySelector(`.msg[data-msg-id="${CSS.escape(String(message.id))}"]`);
+  if (mounted) hydrateCachedMermaid(mounted);
   renderInlineLiveTurn(roleId);
   if (pinned) list.scrollTop = list.scrollHeight;
 }
@@ -923,15 +921,18 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
         if (full.fullLength !== undefined) targetMsg.fullLength = full.fullLength;
       }
       if (!isShowing()) return;
-      const msgEl = btn.closest(".msg");
-      const bodyEl = msgEl?.querySelector(".msg-body");
+      const curList = document.getElementById("chatList");
+      const msgEl = btn.isConnected
+        ? btn.closest(".msg")
+        : curList?.querySelector(`.msg[data-msg-id="${CSS.escape(String(msgId))}"]`);
+      const bodyEl = msgEl?.isConnected ? msgEl.querySelector(".msg-body") : null;
       if (bodyEl && full) {
         if (full.kind === "activity") bodyEl.textContent = full.content;
         else {
           bodyEl.innerHTML = renderMarkdown(full.content);
           hydrateCachedMermaid(bodyEl);
         }
-        btn.closest(".msg-expand-wrap")?.remove();
+        msgEl.querySelector(".msg-expand-wrap")?.remove();
       } else {
         render();
       }
