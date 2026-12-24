@@ -922,10 +922,10 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
       }
       if (!isShowing()) return;
       const curList = document.getElementById("chatList");
-      const msgEl = btn.isConnected
+      const msgEl = btn.isConnected !== false
         ? btn.closest(".msg")
         : curList?.querySelector(`.msg[data-msg-id="${CSS.escape(String(msgId))}"]`);
-      const bodyEl = msgEl?.isConnected ? msgEl.querySelector(".msg-body") : null;
+      const bodyEl = msgEl && msgEl.isConnected !== false ? msgEl.querySelector(".msg-body") : null;
       if (bodyEl && full) {
         if (full.kind === "activity") bodyEl.textContent = full.content;
         else {
