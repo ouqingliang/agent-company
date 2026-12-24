@@ -589,7 +589,7 @@ try {
     for (const t of out.tasks) {
       console.log(`  - ${t.taskId} -> ${t.toRole} | ${t.title}`);
     }
-    console.log(`批次全部完成或任一失败时将自动聚合各下属结果并唤醒你；查询：\`co barrier ${out.barrierId}\``);
+    console.log(`批次全部完成或任一失败时将自动聚合各下属结果并唤醒你；请立即结束当前回合释放会话以接收回调，勿在本回合长跑阻塞；查询：\`co barrier ${out.barrierId}\``);
     process.exit(0);
   }
 

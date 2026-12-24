@@ -214,7 +214,7 @@ test("T2 launch and Codex resume follow live duties, pauses, hires and removal",
     assert.match(text, /dev（开发，Tier 3，在岗，临时） 运行回归/);
     assert.equal(text.match(/运行回归/g).length, 1);
   }
-  assert.match(coldWithDev, /一线实战主力.*在岗直属 T3/);
+  assert.match(coldWithDev, /技术负责人.*预计 2 分钟内.*在岗直属 T3/);
   assert.ok(coldWithDev.indexOf("运行回归") < coldWithDev.indexOf("实际业务负责岗依原件撰写"));
   assert.match(resumedWithDev, /co delegate.*co steer/);
   const hired = hash();
@@ -474,10 +474,11 @@ test("T12-5. T2 co delegate defaults to async+wake (--sync still sync), T2-with-
   for (const phrase of ["co schedule", "invoke_subagent", "原单回调足够时不再派回检", "偏题或卡死时止损", "勿重复指派"]) {
     assert.ok(withT3.includes(phrase), phrase);
   }
-  assert.match(withT3, /技术负责人兼一线实战主力.*端到端结果负责.*直接自己动手一步做完.*严禁当纯传话调度器/);
-  assert.match(withT3, /仅在.*多路并行、长时间重跑或必须专职隔离.*按需派给在岗直属 T3 并一次给清目标与验收/);
+  assert.match(withT3, /技术负责人，直接对端到端结果负责.*预计 2 分钟内能闭环.*不层层转派/);
+  assert.match(withT3, /多路并行、长跑验证、专职隔离或大块研发默认一次派给在岗直属 T3.*仅下属卡壳一轮未解或紧耦合小缺口才亲自接手补位/);
+  assert.match(withT3, /一旦发出 co batch \/ co delegate --async，主回合立即收口释放会话接收回调，严禁在同回合跑长脚本死堵下属回执/);
   assert.match(withT3, /暂停岗位不可派.*抽查下属原件.*复用已核实结果.*不重复施工/);
-  assert.doesNotMatch(withT3, /你像 CEO 一样统筹本部门|默认由专员动手|通用 T3 做传话|职能拆分或硬核并行|<300s|>=600s/);
+  assert.doesNotMatch(withT3, /你像 CEO 一样统筹本部门|一线实战主力|严禁当纯传话调度器|通用 T3 做传话|职能拆分或硬核并行|<300s|>=600s/);
   for (const text of [prompt(role, []), prompt(role, [{ id: "lead", tier: 2 }])]) {
     assert.match(text, /暂停岗位不可派.*授权范围内自行完成/);
     assert.doesNotMatch(text, /co delegate|co steer|通用 T3 做传话|董事长|让 Codex 写给人看的|<300s/);

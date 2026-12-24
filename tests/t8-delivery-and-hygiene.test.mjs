@@ -455,6 +455,10 @@ test("T8-3. Level 3 queue coalescing merges repeated callbacks & evicts barrier_
     assert.ok(mergedRun.prompt_preview.includes("SECOND_CALLBACK_SEGMENT"));
     assert.ok(mergedRun.prompt_preview.includes("---"));
     assert.equal(app.db.listRunsByRole("ops-lead", 10).length, 2, "Independent delegation runs must stay 2");
+    const blockedEvents = app.db.db
+      .prepare("SELECT payload_json FROM run_events WHERE role_id = 'ceo' AND event_type = 'status' AND payload_json LIKE '%callback_queued_behind_active_turn%'")
+      .all();
+    assert.ok(blockedEvents.length >= 1, "Expected callback_queued_behind_active_turn status event when callbacks queue behind busy session");
   } finally {
     app.close();
     fs.rmSync(base, { recursive: true, force: true });
