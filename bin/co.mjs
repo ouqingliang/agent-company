@@ -181,14 +181,19 @@ const BUILTIN_COMMANDS = new Set([
 
 const JSON_BOOL_COMMANDS = new Set(["mem", "decide", "task", "abort", "doc-lint"]);
 
+const LONG_FLAG_RE = /^--[a-zA-Z0-9][a-zA-Z0-9-]*(?:=[\s\S]*)?$/;
+const SHORT_FLAG_RE = /^-[a-zA-Z][a-zA-Z0-9]*(?:=[\s\S]*)?$/;
+
 function isOptionLike(arg) {
-  return typeof arg === "string" && (ALL_KNOWN_FLAGS.has(arg) || arg.startsWith("--"));
+  return (
+    typeof arg === "string" &&
+    (arg === "--" || ALL_KNOWN_FLAGS.has(arg) || LONG_FLAG_RE.test(arg) || SHORT_FLAG_RE.test(arg))
+  );
 }
 
 export function parseFlags(args, { jsonOutput = false } = {}) {
   const pos = [];
   const flags = {};
-  const blankOrMissingFlags = new Set();
   let afterDoubleDash = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -236,14 +241,12 @@ export function parseFlags(args, { jsonOutput = false } = {}) {
       if (a === "--ref-file" || a === "--target-file" || a === "--lock") {
         if (isMissingValue) throw new Error(`参数 ${a} 缺少值`);
         (flags[key] ??= []).push(...(value.includes(",") ? value.split(",").map((s) => s.trim()) : [value]));
-      } else if (blankOrMissingFlags.has(key)) {
+      } else if (key in flags && !String(flags[key]).trim()) {
         throw new Error(`参数 ${a} 缺少值或为空`);
       } else if (isMissingValue) {
         if (key in flags) throw new Error(`参数 ${a} 缺少值`);
-        blankOrMissingFlags.add(key);
         flags[key] = "";
       } else {
-        if (!String(value).trim()) blankOrMissingFlags.add(key);
         flags[key] = value;
       }
     } else if (isOptionLike(a)) {

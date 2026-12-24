@@ -43,6 +43,8 @@ test("parseFlags rejects unknown flags with hints and rejects '=' syntax on know
   assert.throws(() => parseFlags(["dev", "--target", "b.md"]), /未知参数: --target（请改用 --target-file）/);
   assert.throws(() => parseFlags(["dev", "--cwd=/tmp"]), /未知参数: --cwd=\/tmp（请改用 --dir）/);
   assert.throws(() => parseFlags(["dev", "--bogus"]), /^Error: 未知参数: --bogus$/);
+  assert.throws(() => parseFlags(["--json", "-x", "list"], { jsonOutput: true }), /^Error: 未知参数: -x$/);
+  assert.throws(() => parseFlags(["--json", "-h=true", "list"], { jsonOutput: true }), /布尔参数 -h 不接受 "=" 赋值/);
   assert.throws(() => parseFlags(["dev", "--dir=/tmp"]), /参数 --dir 不支持 "=" 写法，请改用 --dir <值>/);
   assert.throws(() => parseFlags(["dev", "--async=true"]), /布尔参数 --async 不接受 "=" 赋值/);
   assert.throws(() => parseFlags(["--json=true"], { jsonOutput: true }), /布尔参数 --json 不接受 "=" 赋值/);
@@ -75,6 +77,10 @@ test("parseFlags supports '--' separator and preserves negative numbers, stdin '
   assert.deepEqual(parseFlags(["-", "-1", "--async"]), {
     pos: ["-", "-1"],
     flags: { async: true },
+  });
+  assert.deepEqual(parseFlags(["--text", "---\ntitle: 示例\n---\n正文", "--json"], { jsonOutput: true }), {
+    pos: [],
+    flags: { text: "---\ntitle: 示例\n---\n正文", json: true },
   });
   assert.deepEqual(parseFlags(["q", "--json"], { jsonOutput: true }), {
     pos: ["q"],
@@ -137,6 +143,10 @@ test("CLI rejects unknown flags and --file/positional conflicts across subcomman
   await expectCoError(["report", "正文", "--title", "", "--title", "   "], /参数 --title 缺少值或为空/, env);
   await expectCoError(["report", "正文", "--title", "--title", ""], /参数 --title 缺少值或为空/, env);
   await expectCoError(["decide", "--json", "list", "keyword"], /用法: co decide list/, env);
+  await expectCoError(["decide", "--json", "-x", "list"], /未知参数: -x/, env);
+  await expectCoError(["decide", "--json", "-h=true", "list"], /布尔参数 -h 不接受 "=" 赋值/, env);
+  const frontMatter = await runCo(["doc-lint", "--text", "---\ntitle: 示例\n---\n正文", "--json"], env);
+  assert.equal(JSON.parse(frontMatter.stdout).ok, true);
   await expectCoError(["doc-lint", "--json=true", taskFile], /布尔参数 --json 不接受 "=" 赋值/, env);
   await expectCoError(["mem", "--scope", "all", "search", "q", "--json=true"], /布尔参数 --json 不接受 "=" 赋值/, env);
   await expectCoError(["doc-lint", taskFile, jsonFile], /用法: co doc-lint/, env);
