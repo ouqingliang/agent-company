@@ -179,23 +179,10 @@ const BUILTIN_COMMANDS = new Set([
   "doc-lint",
 ]);
 
+const JSON_BOOL_COMMANDS = new Set(["mem", "decide", "task", "abort", "doc-lint"]);
+
 function isOptionLike(arg) {
   return typeof arg === "string" && (ALL_KNOWN_FLAGS.has(arg) || arg.startsWith("--"));
-}
-
-function firstPositional(args) {
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "--") return args[i + 1] || "";
-    if (BOOL_FLAGS.has(a) || a === "--interrupt") continue;
-    if (VAL_FLAGS.has(a)) {
-      if (args[i + 1] !== undefined && !isOptionLike(args[i + 1])) i++;
-      continue;
-    }
-    if (isOptionLike(a)) continue;
-    return a;
-  }
-  return "";
 }
 
 export function parseFlags(args, { jsonOutput = false } = {}) {
@@ -249,15 +236,14 @@ export function parseFlags(args, { jsonOutput = false } = {}) {
       if (a === "--ref-file" || a === "--target-file" || a === "--lock") {
         if (isMissingValue) throw new Error(`参数 ${a} 缺少值`);
         (flags[key] ??= []).push(...(value.includes(",") ? value.split(",").map((s) => s.trim()) : [value]));
+      } else if (blankOrMissingFlags.has(key)) {
+        throw new Error(`参数 ${a} 缺少值或为空`);
       } else if (isMissingValue) {
         if (key in flags) throw new Error(`参数 ${a} 缺少值`);
         blankOrMissingFlags.add(key);
         flags[key] = "";
-      } else if (!String(value).trim()) {
-        blankOrMissingFlags.add(key);
-        flags[key] = value;
       } else {
-        if (blankOrMissingFlags.has(key)) throw new Error(`参数 ${a} 缺少值或为空`);
+        if (!String(value).trim()) blankOrMissingFlags.add(key);
         flags[key] = value;
       }
     } else if (isOptionLike(a)) {
@@ -303,6 +289,7 @@ const decideListUsage = "co decide list [--pending|--status pending|confirmed|di
 const reportUsage = 'co report ("<正文>" | --file <path>) [--title "<标题>"] [--progress]';
 const delegateUsage = 'co delegate <roleId> ("<task>" | --file <path>) [--ref-file <原件，可重复>] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--barrier <id>] [--new] [--async|--sync] [--wake|--no-wake] [--soft-timeout <d>] [--verify "<cmd>"]';
 const scheduleAddUsage = 'co schedule add <roleId> ("<task>" | --file <path>) (--at ... | --in ... | --every ... | --daily HH:MM) [--when-file <path>] [--notify <roleId>] [--title ...] [--dir <p>] [--session <id>] [--new] [--silent|--no-silent]';
+const batchUsage = 'co batch (--file <tasks.json> | --json \'<json>\') [--title "<批次标题>"] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--ref-file <默认原件，可重复>] [--mode all_or_any_fail|all_settled|each_done|first_hit] [--soft-timeout <d>] [--verify "<cmd>"]';
 const meetingUsage = `  co meeting start "<议题>" --participants "岗位:视角,岗位" [--host <岗位>] [--temp-experts "专家,专家"] [--rounds 2] [--ref-file <路径>] [--dir <目录>] [--sync]
   co meeting list [--status <状态>] | show <id> | say <id> "<发言>" [--interject] | close <id> | abort <id>`;
 
@@ -317,7 +304,7 @@ function printUsage() {
 ${meetingUsage}
   ${scheduleAddUsage}
   co schedule list [--all | --status pending|fired|cancelled|failed]（默认活跃派单及内置周期） | get <id> | cancel <id>
-  co batch --file <tasks.json> | --json '<json>' [--title "<批次标题>"] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--ref-file <默认原件，可重复>] [--mode all_or_any_fail|all_settled|each_done|first_hit] [--soft-timeout <d>] [--verify "<cmd>"]
+  ${batchUsage}
   co barrier list | <barrierId> | create "<标题>" [--count <N>] [--mode ...] | seal <barrierId>
   co steer <roleId> "<纠偏指令>" [--session <id>] [--queue]  立即打断并保会话纠偏（加 --queue 则等本轮跑完再执行）
   co abort <roleId> [--task <taskId>] [--run <runId>] [--session <id>] [--reason "..."]  默认级联止损其名下在途后代子任务树（--task 可撤回排队任务）
@@ -394,15 +381,7 @@ try {
     }
     throw new Error(`未知子命令: ${cmd}`);
   }
-  const subCmd = cmd === "mem" || cmd === "decide" || cmd === "task" ? firstPositional(rest) : "";
-  const { pos, flags } = parseFlags(rest, {
-    jsonOutput:
-      (cmd === "mem" && subCmd === "search") ||
-      (cmd === "decide" && subCmd === "list") ||
-      (cmd === "task" && ["children", "mine"].includes(subCmd)) ||
-      cmd === "abort" ||
-      cmd === "doc-lint",
-  });
+  const { pos, flags } = parseFlags(rest, { jsonOutput: JSON_BOOL_COMMANDS.has(cmd) });
   if (flags.help) {
     if (cmd === "meeting") console.log(meetingUsage);
     else printUsage();
@@ -558,7 +537,7 @@ try {
     } else if (posJson) {
       rawSpec = JSON.parse(posJson);
     } else {
-      throw new Error('用法: co batch --file <tasks.json> | --json \'<json>\' [--title "<批次标题>"] [--mode all_or_any_fail|all_settled] [--soft-timeout <d>]');
+      throw new Error(`用法: ${batchUsage}`);
     }
     const tasks = Array.isArray(rawSpec) ? rawSpec : rawSpec?.tasks;
     if (!Array.isArray(tasks) || tasks.length === 0) {
