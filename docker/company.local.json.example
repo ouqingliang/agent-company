@@ -1,0 +1,61 @@
+{
+  "defaultCwd": "/workspace",
+  "port": 4310,
+  "knownDirs": [
+    {
+      "alias": "agent-company",
+      "path": "/app",
+      "desc": "Agent Company 平台代码目录（容器内置）"
+    },
+    {
+      "alias": "agent-hq",
+      "path": "/workspace/agent-hq",
+      "desc": "公司本体与记忆库（外部卷挂载）"
+    },
+    {
+      "alias": "moore-research",
+      "path": "/workspace/deepseek-moore-agent",
+      "desc": "私有研究库（按需挂载）"
+    },
+    {
+      "alias": "starinfer",
+      "path": "/workspace/repos/starinfer",
+      "desc": "StarInfer 推理引擎仓（按需挂载）"
+    },
+    {
+      "alias": "sglang-taas",
+      "path": "/workspace/repos/sglang-taas",
+      "desc": "SGLang-TaaS 研发仓（按需挂载）"
+    },
+    {
+      "alias": "ktaas-agent",
+      "path": "/workspace/repos/ktaas-agent",
+      "desc": "KTaaS Agent 研发仓（按需挂载）"
+    },
+    {
+      "alias": "ktaas-emg",
+      "path": "/workspace/repos/ktaas-emg",
+      "desc": "KTaaS EMG 研发仓（按需挂载）"
+    },
+    {
+      "alias": "legacy-runs",
+      "path": "/workspace/runs",
+      "desc": "历史运行产物只读挂载（按需挂载）"
+    },
+    {
+      "alias": "host-tools",
+      "path": "/workspace/tools",
+      "desc": "宿主机共享工具只读挂载（按需挂载）"
+    }
+  ],
+  "runtimeDefaults": {
+    "codexBin": "codex",
+    "antigravityBin": "agy",
+    "piBin": "/app/node_modules/.bin/pi",
+    "geminiBin": "gemini"
+  },
+  "objectiveDigestTimes": [
+    "12:00",
+    "16:00"
+  ]
+}

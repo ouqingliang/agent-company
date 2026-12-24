@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { execFile, spawn } from "node:child_process";
@@ -272,12 +273,142 @@ function credentials(probe, ctx, now, indexName) {
   return state(warnings ? "yellow" : "green", nearest ? expiry(nearest, 0, now).ttlText : "权限合规", nearest);
 }
 
+function hasUserSystemd() {
+  if (process.platform !== "linux") return false;
+  const runtimeDir = process.env.XDG_RUNTIME_DIR;
+  return Boolean(runtimeDir && fs.existsSync(path.join(runtimeDir, "systemd", "private")));
+}
+
+export function resolveServiceManager(ctx = {}) {
+  const explicit = ctx.serviceManager ?? process.env.AGENT_COMPANY_SERVICE_MANAGER;
+  if (explicit === "systemd" || explicit === "process") return explicit;
+  // Preserve existing host/mock unit tests that inject runCmd without declaring a manager.
+  if (typeof ctx.runCmd === "function") return "systemd";
+  return hasUserSystemd() ? "systemd" : "process";
+}
+
+function supervisorDir(ctx) {
+  const envDir = process.env.AGENT_SUPERVISOR_DIR?.trim();
+  return path.resolve(envDir || path.join(ctx.paths.companyDir, "runtime", "services", ".supervisor"));
+}
+
+function qrPidsDir(ctx) {
+  return path.join(ctx.paths.companyDir, "runtime", "services", ".pids");
+}
+
+function isSafeUnit(unit) {
+  return UNIT.test(text(unit)) && path.basename(unit) === unit && !unit.includes("..");
+}
+
+function isPidAliveNonZombie(pid, expectedStarted = null) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      if (fields[0] === "Z" || fields[0] === "X") return false;
+      if (expectedStarted != null && String(fields[19]) !== String(expectedStarted)) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+function readPrivateJsonFile(filePath) {
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.size > 64 * 1024) return null;
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function probeSupervisorUnit(service, unit, ctx) {
+  const data = readPrivateJsonFile(path.join(supervisorDir(ctx), `${unit}.json`));
+  if (!data) return null;
+  if (data.state === "active") {
+    return isPidAliveNonZombie(data.pid, data.started)
+      ? state("green", "进程托管运行")
+      : state("red", "进程已退出");
+  }
+  if (data.state === "disabled") return state("yellow", "容器未启用");
+  if (data.state === "starting" || data.state === "reloading") return state("yellow", "状态切换中");
+  if (data.state === "inactive") return service.optional ? state("yellow", "按需下线") : state("red", "未运行");
+  return state("red", "未运行");
+}
+
+async function probeNonSystemdUnit(service, unit, ctx) {
+  if (PROTECTED.has(unit) && ctx.paths?.listenPort) {
+    const token = ctx.authToken ?? process.env.AGENT_COMPANY_AUTH_TOKEN;
+    const url = `http://127.0.0.1:${ctx.paths.listenPort}/api/health`;
+    try {
+      const res = await (ctx.fetch || fetch)(url, {
+        redirect: "error",
+        signal: AbortSignal.timeout(2500),
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      const ok = res.ok && (await res.json())?.ok === true;
+      return ok ? state("green", "容器托管运行") : state("red", "探活未通过");
+    } catch {
+      return state("red", "探活未通过");
+    }
+  }
+  const supervised = probeSupervisorUnit(service, unit, ctx);
+  if (supervised) return supervised;
+  const pidInfo = readPrivateJsonFile(path.join(qrPidsDir(ctx), `${unit}.pid`));
+  if (pidInfo && isPidAliveNonZombie(pidInfo.pid, pidInfo.started)) return state("green", "进程托管运行");
+  return service.optional ? state("yellow", "按需下线") : state("yellow", "无容器托管");
+}
+
+function sendSupervisorCommand(ctx, action, unit, timeoutMs = 10_000) {
+  const sockPath = process.env.AGENT_SUPERVISOR_SOCK?.trim() || path.join(supervisorDir(ctx), "control.sock");
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(sockPath);
+    let buf = "";
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const timer = setTimeout(() => finish(new Error("supervisor timeout")), timeoutMs);
+    socket.on("error", err => finish(err));
+    socket.on("connect", () => {
+      socket.write(JSON.stringify({ action, unit }) + "\n");
+    });
+    socket.on("data", chunk => {
+      buf += chunk.toString("utf8");
+      if (buf.length > 64 * 1024) return finish(new Error("supervisor response too large"));
+      const nl = buf.indexOf("\n");
+      if (nl === -1) return;
+      try {
+        const res = JSON.parse(buf.slice(0, nl));
+        finish(null, res);
+      } catch (err) {
+        finish(err);
+      }
+    });
+    socket.on("end", () => {
+      if (!settled) finish(new Error("supervisor closed without response"));
+    });
+  });
+}
+
 async function probeService(service, ctx, now, refresh, cache) {
   if (typeof service.check === "function") return service.check(ctx, refresh);
   const p = service.probe ?? {};
   switch (p.type) {
     case "systemd_user": {
-      if (!UNIT.test(text(p.unit))) break;
+      if (!isSafeUnit(p.unit)) break;
+      if (resolveServiceManager(ctx) === "process") {
+        return probeNonSystemdUnit(service, p.unit, ctx);
+      }
       const { stdout } = await (ctx.runCmd || run)("systemctl",
         ["--user", "show", p.unit, "--property=ActiveState"], { timeout: 2500 });
       const active = /^ActiveState=(.*)$/m.exec(stdout)?.[1]?.trim();
@@ -345,8 +476,104 @@ async function probeService(service, ctx, now, refresh, cache) {
 
 const instances = new WeakMap();
 function runtime(ctx) {
-  if (!instances.has(ctx.paths)) instances.set(ctx.paths, { actions: new Map(), qrStarting: new Map() });
+  if (!instances.has(ctx.paths)) instances.set(ctx.paths, { actions: new Map(), qrStarting: new Map(), qrChildren: new Map() });
   return instances.get(ctx.paths);
+}
+
+function writePrivatePidFile(dir, unit, record) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const target = path.join(dir, `${unit}.pid`);
+  const tmp = `${target}.${randomUUID()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(record) + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, target);
+  return target;
+}
+
+function removeMatchingPidFile(filePath, pid, started) {
+  const existing = readPrivateJsonFile(filePath);
+  if (!existing || existing.pid !== pid || (started != null && existing.started !== started)) return;
+  try { fs.unlinkSync(filePath); } catch {}
+}
+
+async function stopQrProcess(rt, ctx, unit) {
+  if (!isSafeUnit(unit)) return;
+  const dir = qrPidsDir(ctx);
+  const pidFile = path.join(dir, `${unit}.pid`);
+  const tracked = rt.qrChildren.get(unit);
+  const disk = readPrivateJsonFile(pidFile);
+  const pid = tracked?.pid ?? disk?.pid;
+  const started = tracked?.started ?? disk?.started ?? null;
+  if (pid && isPidAliveNonZombie(pid, started)) {
+    const signalGroup = sig => {
+      if (process.platform === "linux" && started != null) {
+        const cur = procIdentity(pid);
+        if (!cur || String(cur.started) !== String(started)) return;
+      }
+      if (process.platform !== "win32") signalProcess(-pid, sig);
+      signalProcess(pid, sig);
+    };
+    signalGroup("SIGTERM");
+    for (let i = 0; i < 60 && isPidAliveNonZombie(pid, started); i++) await delay(50);
+    if (isPidAliveNonZombie(pid, started)) {
+      signalGroup("SIGKILL");
+      for (let i = 0; i < 40 && isPidAliveNonZombie(pid, started); i++) await delay(25);
+    }
+  }
+  rt.qrChildren.delete(unit);
+  if (pid) removeMatchingPidFile(pidFile, pid, started);
+  else { try { fs.unlinkSync(pidFile); } catch {} }
+}
+
+async function startQrProcess(rt, ctx, id, unit, statusPath, command) {
+  await stopQrProcess(rt, ctx, unit);
+  rt.qrStarting.set(id, { stamp: stamp(safeFile(statusPath, ".json", ctx)), at: (ctx.now || Date.now)() });
+  const env = { ...process.env, AGENT_HQ_DIR: ctx.paths.companyDir, AGENT_COMPANY_DIR: ctx.paths.companyDir };
+  delete env.AGENT_COMPANY_AUTH_TOKEN;
+  delete env.AGENT_COMPANY_WORKER_TOKEN;
+  const child = spawn(command.bin, command.args, {
+    cwd: ctx.paths.companyDir,
+    env,
+    detached: process.platform !== "win32",
+    stdio: "ignore",
+  });
+  await new Promise((resolve, reject) => {
+    const onErr = err => reject(err);
+    child.once("error", onErr);
+    child.once("spawn", () => {
+      child.off("error", onErr);
+      resolve();
+    });
+  });
+  const started = process.platform === "linux" && child.pid ? procIdentity(child.pid)?.started ?? null : null;
+  const pidFile = writePrivatePidFile(qrPidsDir(ctx), unit, {
+    pid: child.pid,
+    started,
+    unit,
+    startedAt: new Date((ctx.now || Date.now)()).toISOString(),
+  });
+  const entry = { child, pid: child.pid, started, pidFile };
+  rt.qrChildren.set(unit, entry);
+  // Keep exit listener so Node reaps the child automatically and prevents zombie processes.
+  child.once("exit", () => {
+    if (rt.qrChildren.get(unit) === entry) rt.qrChildren.delete(unit);
+    removeMatchingPidFile(pidFile, entry.pid, entry.started);
+  });
+  child.unref();
+}
+
+export function disposeServiceProcesses(paths) {
+  const rt = instances.get(paths);
+  if (!rt) return;
+  for (const [unit, entry] of rt.qrChildren) {
+    try {
+      if (isPidAliveNonZombie(entry.pid, entry.started)) {
+        if (process.platform !== "win32") signalProcess(-entry.pid, "SIGTERM");
+        signalProcess(entry.pid, "SIGTERM");
+      }
+      removeMatchingPidFile(entry.pidFile, entry.pid, entry.started);
+    } catch {}
+    rt.qrChildren.delete(unit);
+  }
 }
 
 function serviceActionBusy(rt, id) {
@@ -741,23 +968,35 @@ async function performServiceAction(id, action, ctx, body) {
   }
   rt.actions.set(id, null);
   try {
+    const manager = resolveServiceManager(ctx);
     if (qr) {
       const { script, systemdUnit: unit, statusPath } = service.qrLogin;
       const trustedScript = service._trustedScript;
       if (!trustedScript || text(script) !== trustedScript) return fail(403, "扫码脚本未经基线授权");
       const command = scriptCommand(script, service.qrLogin.args, ctx);
-      if (!command || !UNIT.test(text(unit))) return fail(403, "扫码登录配置无效");
-      await cmd("systemctl", ["--user", "stop", unit], { timeout: 5000 }).catch(() => {});
-      rt.qrStarting.set(id, { stamp: stamp(safeFile(statusPath ?? service.probe?.path, ".json", ctx)), at: (ctx.now || Date.now)() });
-      const env = { ...process.env, AGENT_HQ_DIR: ctx.paths.companyDir, AGENT_COMPANY_DIR: ctx.paths.companyDir };
-      // The user manager launches the child, so CLI environment alone is not inherited.
-      await cmd("systemd-run", ["--user", "--unit=" + unit, "--collect", "--property=Type=exec",
-        "--setenv=AGENT_HQ_DIR=" + env.AGENT_HQ_DIR, "--setenv=AGENT_COMPANY_DIR=" + env.AGENT_COMPANY_DIR,
-        "--", command.bin, ...command.args], { env, timeout: 5000 });
+      if (!command || !isSafeUnit(unit)) return fail(403, "扫码登录配置无效");
+      if (manager === "process") {
+        await startQrProcess(rt, ctx, id, unit, statusPath ?? service.probe?.path, command);
+      } else {
+        await cmd("systemctl", ["--user", "stop", unit], { timeout: 5000 }).catch(() => {});
+        rt.qrStarting.set(id, { stamp: stamp(safeFile(statusPath ?? service.probe?.path, ".json", ctx)), at: (ctx.now || Date.now)() });
+        const env = { ...process.env, AGENT_HQ_DIR: ctx.paths.companyDir, AGENT_COMPANY_DIR: ctx.paths.companyDir };
+        // The user manager launches the child, so CLI environment alone is not inherited.
+        await cmd("systemd-run", ["--user", "--unit=" + unit, "--collect", "--property=Type=exec",
+          "--setenv=AGENT_HQ_DIR=" + env.AGENT_HQ_DIR, "--setenv=AGENT_COMPANY_DIR=" + env.AGENT_COMPANY_DIR,
+          "--", command.bin, ...command.args], { env, timeout: 5000 });
+      }
+    } else if (manager === "process") {
+      if (!isSafeUnit(service.systemdUnit)) return fail(403, "服务单元配置无效");
+      const resp = await sendSupervisorCommand(ctx, action, service.systemdUnit);
+      if (!resp?.ok) return fail(resp?.status || 502, displayText(resp?.error) || "容器服务控制失败");
     } else await cmd("systemctl", ["--user", action, service.systemdUnit], { timeout: 10_000 });
     return { ok: true, status: 200 };
-  } catch {
+  } catch (err) {
     if (qr) rt.qrStarting.delete(id);
+    if (err?.code === "ENOENT" || err?.code === "ECONNREFUSED") {
+      return fail(503, "当前容器未启用进程托管控制通道");
+    }
     return fail(502, "服务操作失败，请检查本机运行状态");
   } finally { rt.actions.delete(id); invalidateLists(ctx); }
 }

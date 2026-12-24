@@ -1,0 +1,61 @@
+# Agent Company containerized deployment (external brain & credentials mounted explicitly).
+# Copy .env.example to .env and adjust paths/ports before running `docker compose up -d`.
+services:
+  agent-company:
+    image: ${AGENT_COMPANY_IMAGE:-agent-company:dev}
+    container_name: ${CONTAINER_NAME:-agent-company}
+    user: "${PUID:-2020}:${PGID:-2020}"
+    restart: unless-stopped
+    stop_grace_period: 15s
+    ports:
+      # Bind to loopback by default; place behind TLS/Tailscale/reverse proxy for remote access.
+      - "127.0.0.1:${HOST_PORT:-4310}:${PORT:-4310}"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "${PORT:-4310}"
+      AGENT_COMPANY_SERVICE_MANAGER: "process"
+      AGENT_COMPANY_CODE_DIR: "/app"
+      AGENT_COMPANY_CO_MJS: "/app/bin/co.mjs"
+      AGENT_ROOT: "/workspace"
+      AGENT_HQ_DIR: "/workspace/agent-hq"
+      AGENT_COMPANY_DIR: "/workspace/agent-hq"
+      AGENT_RUNS_DIR: "/workspace/runs"
+      AGENT_REPOS_DIR: "/workspace/repos"
+      AGENT_GAMES_DIR: "/workspace/games"
+      ENABLE_MIHOMO: "${ENABLE_MIHOMO:-0}"
+      ENABLE_TAILSCALED: "${ENABLE_TAILSCALED:-0}"
+      ENABLE_APK_SERVICE: "${ENABLE_APK_SERVICE:-0}"
+      TAILSCALED_SOCKS5_ADDR: "${TAILSCALED_SOCKS5_ADDR:-127.0.0.1:11055}"
+      TAILSCALED_HTTP_ADDR: "${TAILSCALED_HTTP_ADDR:-127.0.0.1:11056}"
+      HTTP_PROXY: "${HTTP_PROXY:-}"
+      HTTPS_PROXY: "${HTTPS_PROXY:-}"
+      NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1,::1}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      # Core company brain & runtime state (SQLite DB, memory, roles, checks, tools, .env.local, company.local.json)
+      - "${HOST_AGENT_HQ_DIR:-./data/agent-hq}:/workspace/agent-hq"
+      # Optional business code / research repos / historical runs (uncomment on target host as needed)
+      # - "${HOST_REPOS_DIR}:/workspace/repos"
+      # - "${HOST_MOORE_RESEARCH_DIR}:/workspace/deepseek-moore-agent"
+      # - "${HOST_RUNS_DIR}:/workspace/runs:ro"
+      # - "${HOST_TOOLS_DIR}:/workspace/tools:ro"
+      # - "${HOST_GAMES_DIR}:/workspace/games:ro"
+
+      # External credentials & CLI state (keep 0700/0600 on host; NEVER bake into image)
+      - "${HOST_GEMINI_DIR:-./data/empty-gemini}:/home/agent/.gemini"
+      - "${HOST_CODEX_DIR:-./data/empty-codex}:/home/agent/.codex"
+      # - "${HOST_SSH_DIR}:/home/agent/.ssh:ro"
+      # - "${HOST_KUBE_DIR}:/home/agent/.kube:ro"
+      # - "${HOST_GH_DIR}:/home/agent/.config/gh:ro"
+      # - "${HOST_BU_MANAGE_DIR}:/home/agent/.config/bu-manage"
+      # - "${HOST_BAAS_DIR}:/home/agent/.baas"
+      # - "${HOST_LARK_CLI_DIR}:/home/agent/.lark-cli"
+      # - "${HOST_MIHOMO_DIR}:/home/agent/.config/mihomo:ro"
+      # - "${HOST_TAILSCALE_STATE_DIR}:/home/agent/.local/share/tailscale"
+
+      # Optional Docker socket (DISABLED by default — grants host-root equivalent control if enabled!)
+      # - "/var/run/docker.sock:/var/run/docker.sock"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

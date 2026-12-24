@@ -1,4 +1,5 @@
 import { disposePiLogin } from "./services/pi-login.mjs";
+import { disposeServiceProcesses } from "./services/service-registry.mjs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -138,6 +139,7 @@ export function createCompanyApp({
   server.setTimeout(0);
 
   const close = () => {
+    disposeServiceProcesses(paths);
     disposePiLogin(paths);
     clearTimeout(metricsTimer);
     if (recoveryTimer) {

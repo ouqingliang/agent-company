@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
+import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { createCompanyApp } from "../src/server.mjs";
-import { getServiceQrState, listServices, loadServiceRegistry, runServiceAction } from "../src/services/service-registry.mjs";
+import { disposeServiceProcesses, getServiceQrState, listServices, loadServiceRegistry, runServiceAction } from "../src/services/service-registry.mjs";
 
 delete process.env.AGENT_COMPANY_AUTH_TOKEN;
 delete process.env.AGENT_COMPANY_WORKER_TOKEN;
@@ -784,4 +786,105 @@ test("QR receipt recomputes legacy mixed success and limits site hints to baseli
   assert.equal(read({ a: "ok", b: "ok" }).verified, true);
   const expired = read({ a: "ok" }, { session_expires_at: at(-1) });
   assert.deepEqual([expired.status, expired.verified, expired.pending], ["expired", false, false]);
+});
+
+test("process (non-systemd) service manager probes supervisor/health, controls via Unix socket, and runs/stops QR login cleanly", async t => {
+  const { ctx, file, write, setup } = fixture(t);
+  ctx.serviceManager = "process";
+  ctx.paths.listenPort = 4399;
+  ctx.fetch = async url => {
+    assert.equal(url, "http://127.0.0.1:4399/api/health");
+    return Response.json({ ok: true });
+  };
+  const supDir = path.join(ctx.paths.companyDir, "runtime", "services", ".supervisor");
+  fs.mkdirSync(supDir, { recursive: true, mode: 0o700 });
+  const sockPath = path.join(supDir, "control.sock");
+  const prevSock = process.env.AGENT_SUPERVISOR_SOCK;
+  process.env.AGENT_SUPERVISOR_SOCK = sockPath;
+  t.after(() => {
+    if (prevSock === undefined) delete process.env.AGENT_SUPERVISOR_SOCK;
+    else process.env.AGENT_SUPERVISOR_SOCK = prevSock;
+  });
+
+  const received = [];
+  const server = net.createServer(conn => {
+    let buf = "";
+    conn.on("data", chunk => {
+      buf += chunk.toString("utf8");
+      const nl = buf.indexOf("\n");
+      if (nl === -1) return;
+      const req = JSON.parse(buf.slice(0, nl));
+      received.push(req);
+      conn.end(JSON.stringify({ ok: true, status: 200 }) + "\n");
+    });
+  });
+  await new Promise(resolve => server.listen(sockPath, resolve));
+  t.after(() => server.close());
+
+  write("runtime/services/.supervisor/proxy.service.json", { unit: "proxy.service", state: "active", pid: process.pid });
+  write("runtime/services/.supervisor/apk.service.json", { unit: "apk.service", state: "disabled", optional: true });
+  write("runtime/services/.supervisor/dead.service.json", { unit: "dead.service", state: "active", pid: 999999 });
+  setup(
+    service("agent-company", "systemd_user", { unit: "agent-company.service" }, { selfProtected: true }),
+    service("proxy", "systemd_user", { unit: "proxy.service" }, { controlLevel: "green_controllable", systemdUnit: "proxy.service" }),
+    service("apk", "systemd_user", { unit: "apk.service" }, { optional: true }),
+    service("dead", "systemd_user", { unit: "dead.service" }),
+    service("unmanaged", "systemd_user", { unit: "unmanaged.service" }),
+    login,
+  );
+  const rows = await listServices(ctx, true);
+  assert.deepEqual(
+    rows.map(r => [r.id, r.status, r.ttlText]),
+    [
+      ["agent-company", "green", "容器托管运行"],
+      ["proxy", "green", "进程托管运行"],
+      ["apk", "yellow", "容器未启用"],
+      ["dead", "red", "进程已退出"],
+      ["unmanaged", "yellow", "无容器托管"],
+      ["login", "yellow", "待状态文件"],
+    ],
+  );
+
+  // Controllable service goes through supervisor socket; protected unit stays blocked.
+  assert.equal((await runServiceAction("agent-company", "stop", ctx)).status, 403);
+  assert.equal((await runServiceAction("proxy", "restart", ctx)).ok, true);
+  assert.deepEqual(received, [{ action: "restart", unit: "proxy.service" }]);
+
+  // QR login spawns directly without systemd-run and cleans up cleanly on re-trigger & dispose.
+  const qrScript = [
+    'import fs from "node:fs";',
+    'import path from "node:path";',
+    'const dir = process.env.AGENT_HQ_DIR;',
+    'const statusFile = path.join(dir, "status.json");',
+    'fs.writeFileSync(statusFile, JSON.stringify({ status: "waiting_for_scan", pid: process.pid, hasAuthToken: Boolean(process.env.AGENT_COMPANY_AUTH_TOKEN), expires_at: "2099-01-01T00:00:00Z" }));',
+    'setInterval(() => {}, 10000);',
+  ].join("\n");
+  write("tools/console-qr-login.mjs", qrScript);
+  assert.equal((await runServiceAction("login", "start_qr_login", ctx)).ok, true);
+  const pidFile = file("runtime/services/.pids/login-once.pid");
+  let firstPid = null;
+  for (let i = 0; i < 40; i++) {
+    if (fs.existsSync(file("status.json")) && fs.existsSync(pidFile)) {
+      firstPid = JSON.parse(fs.readFileSync(pidFile, "utf8")).pid;
+      break;
+    }
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.ok(Number.isInteger(firstPid) && firstPid > 0);
+  const st = JSON.parse(fs.readFileSync(file("status.json"), "utf8"));
+  assert.equal(st.pid, firstPid);
+  assert.equal(st.hasAuthToken, false);
+
+  // Re-trigger replaces the first process cleanly; dispose terminates the second cleanly.
+  assert.equal((await runServiceAction("login", "start_qr_login", ctx)).ok, true);
+  const secondPid = JSON.parse(fs.readFileSync(pidFile, "utf8")).pid;
+  assert.notEqual(secondPid, firstPid);
+  assert.throws(() => process.kill(firstPid, 0));
+
+  disposeServiceProcesses(ctx.paths);
+  for (let i = 0; i < 40; i++) {
+    try { process.kill(secondPid, 0); await new Promise(r => setTimeout(r, 50)); }
+    catch { break; }
+  }
+  assert.throws(() => process.kill(secondPid, 0));
 });

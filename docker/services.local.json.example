@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "services": [
+    {
+      "id": "ops-credentials-catalog",
+      "probe": {
+        "type": "cred_meta",
+        "path": "tools/ops-credentials-index.json"
+      }
+    }
+  ]
+}
