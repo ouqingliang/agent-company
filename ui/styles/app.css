@@ -153,17 +153,10 @@ textarea { font-family: var(--mono); resize: vertical; line-height: 1.5; }
   }
 }
 @media (min-width: 769px) and (max-width: 1080px) {
-  body.file-panel-open .file-panel {
-    position: fixed;
-    top: 44px;
-    right: 0;
-    bottom: 0;
-    width: min(var(--file-panel-w), 72vw);
-    max-width: 72vw;
-    z-index: 45;
-    box-shadow: -8px 0 28px rgba(0, 0, 0, 0.45);
+  body.file-panel-open .workspace {
+    grid-template-columns: minmax(380px, 1fr) 4px minmax(320px, min(var(--file-panel-w), 48vw));
   }
-  body.file-panel-open .file-panel-resizer { display: none; }
+  body.file-panel-open :is(.sidebar, #resizerLeft) { display: none; }
 }
 .file-panel[hidden], .file-panel-resizer[hidden] { display: none; }
 .file-panel {

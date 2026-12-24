@@ -387,6 +387,15 @@ test("T9-3. renderMarkdown makes local text/config/code/patch links & inline cod
   assert.match(html, /<pre class="md-code-block"><code># 代码块内不要变成标题\n\| 不是表格 \|\n\[not-link\]\(file:\/\/\/fake\.md\)<\/code><\/pre>/);
 });
 
+function makeMockClassList(set = new Set()) {
+  return {
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    toggle: (c, f) => (f === undefined ? (set.has(c) ? (set.delete(c), false) : (set.add(c), true)) : f ? (set.add(c), true) : (set.delete(c), false)),
+    contains: (c) => set.has(c),
+  };
+}
+
 test("T9-4. modals.js & main.js reader contract: non-blocking side panel, refresh/race-safety, text/markdown/binary rendering & global .md-doc-link delegation", async () => {
   assert.equal(typeof openMarkdownReaderModal, "function");
   assert.equal(openMarkdownReaderModal, openFilePanel);
@@ -397,15 +406,9 @@ test("T9-4. modals.js & main.js reader contract: non-blocking side panel, refres
   const prevFetch = globalThis.fetch;
   const backdropClasses = new Set();
   const bodyClasses = new Set();
-  const makeClassList = (set) => ({
-    add: (c) => set.add(c),
-    remove: (c) => set.delete(c),
-    toggle: (c, force) => (force === undefined ? (set.has(c) ? (set.delete(c), false) : (set.add(c), true)) : force ? (set.add(c), true) : (set.delete(c), false)),
-    contains: (c) => set.has(c),
-  });
-  const modalContent = { innerHTML: "", classList: makeClassList(new Set()) };
-  const modalBackdrop = { classList: makeClassList(backdropClasses) };
-  const filePanel = { hidden: true, classList: makeClassList(new Set()) };
+  const modalContent = { innerHTML: "", classList: makeMockClassList() };
+  const modalBackdrop = { classList: makeMockClassList(backdropClasses) };
+  const filePanel = { hidden: true, classList: makeMockClassList() };
   const filePanelResizer = { hidden: true };
   const filePanelContent = { innerHTML: "", querySelector: () => null };
   const elMap = {
@@ -812,11 +815,14 @@ test("T9-8. Offline Mermaid rendering contract, strict security mode, SVG saniti
   assert.equal(darkCfg.flowchart.htmlLabels, true);
   assert.equal(buildMermaidConfig("default").theme, "default");
 
-  // Source pre-validation blocks external resources, directives & dangerous HTML before mermaid.render()
+  // Source pre-validation blocks external resources (incl. relative/protocol-relative img nodes, frontmatter config), directives & dangerous HTML before mermaid.render()
   assert.equal(validateMermaidSource('flowchart LR\n  A["OK<br/>换行"] --> B').ok, true);
   for (const unsafe of [
     'flowchart LR\n  A["<img src=https://evil.example/x.png>"]',
     'flowchart LR\n  A["<image href=https://evil.example/x.png/>"]',
+    'flowchart LR\n  A@{ img: "/local/leak.png", label: "x" }',
+    'flowchart LR\n  A["//evil.example/x.png"]',
+    '---\nconfig:\n  theme: base\n---\nflowchart LR\n  A-->B',
     'flowchart LR\n  A["click"]\n  style A background:url(https://evil.example/bg.png)',
     '%%{init: {"securityLevel": "loose"}}%%\nflowchart LR\n  A-->B',
     'flowchart LR\n  A["<script>alert(1)</script>"]',
@@ -828,14 +834,14 @@ test("T9-8. Offline Mermaid rendering contract, strict security mode, SVG saniti
   // Without browser DOMParser, sanitizeMermaidSvg refuses to emit unparsed SVG (real DOMParser branch is tested in headless Chromium)
   assert.equal(sanitizeMermaidSvg("<svg><text>OK</text></svg>"), "");
 
-  // File panel width clamping reserves >=420px for main conversation pane on desktop
+  // File panel width clamping reserves >=420px for main conversation pane on desktop & >=380px on 769-1080px two-pane mode
   assert.equal(clampFilePanelWidth(120, 1440, 290), 320);
   assert.equal(clampFilePanelWidth(520, 1440, 290), 520);
   assert.equal(clampFilePanelWidth(1200, 1440, 440), 1440 - 440 - 420 - 8);
   assert.equal(clampFilePanelWidth(1200, 1440, 0), Math.floor(1440 * 0.56));
-  assert.equal(clampFilePanelWidth(900, 800, 0), Math.floor(800 * 0.72));
+  assert.equal(clampFilePanelWidth(900, 800, 0), Math.floor(800 * 0.48));
 
-  // Drag lifecycle cleanup: closing panel or window blur cancels active resize and stops width mutation
+  // Drag lifecycle cleanup: Esc cancels active resize even while focus stays in TEXTAREA (without closing panel)
   const prevDocDrag = globalThis.document;
   const prevWinDrag = globalThis.window;
   const prevLS = globalThis.localStorage;
@@ -843,23 +849,20 @@ test("T9-8. Offline Mermaid rendering contract, strict security mode, SVG saniti
   const savedPrefs = {};
   const dragBodyClasses = new Set();
   const handleClasses = new Set();
-  const makeCls = (set) => ({
-    add: (c) => set.add(c),
-    remove: (c) => set.delete(c),
-    toggle: (c, f) => (f === undefined ? (set.has(c) ? (set.delete(c), false) : (set.add(c), true)) : f ? (set.add(c), true) : (set.delete(c), false)),
-    contains: (c) => set.has(c),
-  });
-  const resizerEl = { classList: makeCls(handleClasses), onmousedown: null };
+  const resizerEl = { classList: makeMockClassList(handleClasses), onmousedown: null };
   const panelEl = { hidden: false };
+  const modalEl = { classList: makeMockClassList() };
+  const lbEl = { classList: makeMockClassList() };
   globalThis.localStorage = {
     getItem: () => JSON.stringify(savedPrefs),
     setItem: (_, v) => Object.assign(savedPrefs, JSON.parse(v)),
   };
   globalThis.document = {
+    activeElement: { tagName: "TEXTAREA" },
     documentElement: { style: { setProperty: () => {} } },
-    body: { classList: makeCls(dragBodyClasses) },
+    body: { classList: makeMockClassList(dragBodyClasses) },
     querySelector: () => ({ getBoundingClientRect: () => ({ width: 290 }) }),
-    getElementById: (id) => (id === "filePanelResizer" ? resizerEl : id === "filePanel" ? panelEl : null),
+    getElementById: (id) => (id === "filePanelResizer" ? resizerEl : id === "filePanel" ? panelEl : id === "modalBackdrop" ? modalEl : id === "imgLightbox" ? lbEl : null),
   };
   globalThis.window = {
     innerWidth: 1440,
@@ -869,18 +872,31 @@ test("T9-8. Offline Mermaid rendering contract, strict security mode, SVG saniti
     },
     removeEventListener: (ev, fn) => winListeners.get(ev)?.delete(fn),
   };
+  let closedPanelDuringInputEsc = 0;
   initDesktopLayout();
+  initKeyboardShortcuts({
+    onSelectCeo: () => {},
+    onSwitchTab: () => {},
+    onRefresh: () => {},
+    onCloseModal: () => {},
+    onCloseFilePanel: () => { closedPanelDuringInputEsc += 1; },
+  });
   resizerEl.onmousedown({ preventDefault: () => {} });
   assert.equal(dragBodyClasses.has("resizing"), true);
   assert.equal(handleClasses.has("dragging"), true);
   for (const fn of [...(winListeners.get("mousemove") || [])]) fn({ clientX: 1440 - 600 });
   assert.equal(savedPrefs.filePanelWidth, 600);
-  cancelActiveResize();
+  // Press Escape while focused inside TEXTAREA -> cancels resize, keeps panel open
+  for (const fn of [...(winListeners.get("keydown") || [])]) fn({ key: "Escape", preventDefault: () => {} });
   assert.equal(dragBodyClasses.has("resizing"), false);
   assert.equal(handleClasses.has("dragging"), false);
+  assert.equal(closedPanelDuringInputEsc, 0);
   for (const fn of [...(winListeners.get("mousemove") || [])]) fn({ clientX: 1440 - 800 });
-  assert.equal(savedPrefs.filePanelWidth, 600, "width must not change after resize cancelled");
-  // Also verify blur stops resize
+  assert.equal(savedPrefs.filePanelWidth, 600, "width must not change after Escape cancelled resize");
+  // Also verify cancelActiveResize & blur stop resize
+  resizerEl.onmousedown({ preventDefault: () => {} });
+  cancelActiveResize();
+  assert.equal(dragBodyClasses.has("resizing"), false);
   resizerEl.onmousedown({ preventDefault: () => {} });
   for (const fn of [...(winListeners.get("blur") || [])]) fn();
   assert.equal(dragBodyClasses.has("resizing"), false);

@@ -111,14 +111,24 @@ function saveLayoutPrefs(patch) {
 
 export const MIN_MAIN_WIDTH = 420;
 export const MIN_FILE_PANEL_WIDTH = 320;
+export const STICK_BOTTOM_THRESHOLD_PX = 24;
 const RESIZERS_WIDTH = 8;
+
+export function withChatScrollAnchor(chatList, mutate) {
+  const el = chatList && typeof chatList.scrollHeight === "number" ? chatList : null;
+  const stickBottom = Boolean(el && el.scrollHeight - el.scrollTop - el.clientHeight <= STICK_BOTTOM_THRESHOLD_PX);
+  mutate();
+  if (stickBottom && el) {
+    el.scrollTop = el.scrollHeight;
+  }
+}
 
 export function clampFilePanelWidth(width, viewportWidth = 1440, sidebarWidth = 0) {
   const vp = Number(viewportWidth) || 1440;
   const sb = Math.max(0, Number(sidebarWidth) || 0);
   const availForPanel = vp - sb - MIN_MAIN_WIDTH - RESIZERS_WIDTH;
   const maxW = vp <= 1080
-    ? Math.max(MIN_FILE_PANEL_WIDTH, Math.floor(vp * 0.72))
+    ? Math.max(MIN_FILE_PANEL_WIDTH, Math.min(Math.floor(vp * 0.48), vp - 380))
     : Math.max(MIN_FILE_PANEL_WIDTH, Math.min(Math.floor(vp * 0.56), availForPanel));
   return Math.max(MIN_FILE_PANEL_WIDTH, Math.min(maxW, Math.round(Number(width) || 520)));
 }
@@ -185,7 +195,9 @@ export function initDesktopLayout() {
       e.preventDefault();
       startResize(handle, event => {
         const width = Math.max(210, Math.min(440, event.clientX));
-        document.documentElement.style.setProperty("--sidebar-w", `${width}px`);
+        withChatScrollAnchor(document.getElementById("chatList"), () => {
+          document.documentElement.style.setProperty("--sidebar-w", `${width}px`);
+        });
         saveLayoutPrefs({ sidebarWidth: width });
       });
     };
@@ -198,7 +210,9 @@ export function initDesktopLayout() {
       startResize(fileHandle, event => {
         const vpW = window.innerWidth || 1440;
         const width = clampFilePanelWidth(vpW - event.clientX, vpW, getEffectiveSidebarWidth());
-        document.documentElement.style.setProperty("--file-panel-w", `${width}px`);
+        withChatScrollAnchor(document.getElementById("chatList"), () => {
+          document.documentElement.style.setProperty("--file-panel-w", `${width}px`);
+        });
         saveLayoutPrefs({ filePanelWidth: width });
       });
     };
@@ -219,6 +233,11 @@ export function initKeyboardShortcuts({
     const key = e.key.toLowerCase();
 
     if (e.key === "Escape") {
+      if (activeResizeCleanup) {
+        e.preventDefault();
+        cancelActiveResize();
+        return;
+      }
       const lightbox = document.getElementById("imgLightbox");
       if (lightbox && lightbox.classList.contains("open")) {
         e.preventDefault();

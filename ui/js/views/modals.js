@@ -3,7 +3,7 @@ import { store } from "../store.js";
 import { esc, renderMarkdown } from "../markdown.js";
 import { renderMermaidBlocks } from "../mermaid-render.js";
 import { api } from "../api.js";
-import { cancelActiveResize, isDesktopApp, showToast } from "../desktop-ux.js";
+import { cancelActiveResize, isDesktopApp, showToast, withChatScrollAnchor } from "../desktop-ux.js";
 import {
   FALLBACK_RUNTIME_CATALOG,
   applyModelChange,
@@ -411,9 +411,11 @@ export function closeFilePanel() {
   cancelActiveResize();
   const panel = $("filePanel");
   const resizer = $("filePanelResizer");
-  if (panel) panel.hidden = true;
-  if (resizer) resizer.hidden = true;
-  document.body?.classList?.remove("file-panel-open");
+  withChatScrollAnchor($("chatList"), () => {
+    if (panel) panel.hidden = true;
+    if (resizer) resizer.hidden = true;
+    document.body?.classList?.remove("file-panel-open");
+  });
 }
 
 export async function openFilePanel(filePath, { baseDir = "", history = [] } = {}) {
@@ -424,9 +426,11 @@ export async function openFilePanel(filePath, { baseDir = "", history = [] } = {
   const resizer = $("filePanelResizer");
   const contentEl = $("filePanelContent");
 
-  if (panel) panel.hidden = false;
-  if (resizer) resizer.hidden = false;
-  document.body?.classList?.add("file-panel-open");
+  withChatScrollAnchor($("chatList"), () => {
+    if (panel) panel.hidden = false;
+    if (resizer) resizer.hidden = false;
+    document.body?.classList?.add("file-panel-open");
+  });
 
   const renderShell = (headerExtra, bodyHtml, { resolvedPath = targetPath, showCopyContent = false } = {}) => {
     if (contentEl) {

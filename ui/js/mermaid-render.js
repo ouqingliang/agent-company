@@ -1,7 +1,7 @@
 import { esc } from "./markdown.js";
+import { withChatScrollAnchor } from "./desktop-ux.js";
 
 const MERMAID_SCRIPT_URL = "/vendor/mermaid.min.js";
-const STICK_BOTTOM_THRESHOLD_PX = 24;
 const DARK_THEME_VARS = {
   background: "transparent",
   fontFamily: '"Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif',
@@ -38,11 +38,13 @@ const ALLOWED_HTML_TAGS = new Set([
   "div", "span", "p", "br", "b", "strong", "i", "em", "u", "small", "sub", "sup", "code", "ul", "ol", "li",
 ]);
 const FORBIDDEN_SOURCE_PATTERNS = [
+  /^\s*---(?:\r?\n|$)/,
+  /@\{[^}]*\bimg\s*:/i,
   /<\s*(?:script|iframe|object|embed|link|meta|img|image|audio|video|source|form|input|button|textarea|select)\b/i,
   /\bon[a-z]+\s*=/i,
   /\b(?:javascript|vbscript|file)\s*:/i,
   /\bdata\s*:\s*text\/html/i,
-  /\bhttps?:\/\//i,
+  /(?:https?:)?\/\//i,
   /@import\b/i,
   /\burl\s*\(\s*['"]?\s*(?!#)/i,
   /%%\s*\{[\s\S]*?\}\s*%%/,
@@ -69,7 +71,6 @@ export function resolveMermaidTheme() {
   if (typeof document !== "undefined") {
     const dt = document.documentElement?.dataset?.theme || "";
     if (dt === "light" || document.body?.classList?.contains("theme-light")) return "default";
-    if (dt === "dark" || document.body?.classList?.contains("theme-dark")) return "dark";
   }
   return "dark";
 }
@@ -103,13 +104,31 @@ function sanitizeStyleText(cssText) {
   return String(cssText || "")
     .replace(/@import\b[^;]*;?/gi, "")
     .replace(/url\s*\(\s*['"]?\s*(?!#)[^)]*\)/gi, "none")
-    .replace(/expression\s*\([^)]*\)/gi, "none");
+    .replace(/expression\s*\([^)]*\)/gi, "none")
+    .replace(/\bposition\s*:\s*(?:fixed|absolute)/gi, "position:static")
+    .replace(/(^|[},])\s*(?:html|body|\*|:root)(?=\s*[{,:>])/gi, "$1 .ac-mermaid-blocked");
 }
 
 function isSafeRefValue(val) {
   const v = String(val || "").trim();
   if (!v) return false;
   return v.startsWith("#");
+}
+
+function sanitizeElementAttrs(el) {
+  for (const attr of [...el.attributes]) {
+    const name = attr.name.toLowerCase();
+    const val = String(attr.value || "");
+    if (name.startsWith("on") || name === "src" || name === "srcset" || name === "action" || name === "formaction") {
+      el.removeAttribute(attr.name);
+    } else if (name === "href" || name === "xlink:href") {
+      if (!isSafeRefValue(val)) el.removeAttribute(attr.name);
+    } else if (name === "style") {
+      el.setAttribute(attr.name, sanitizeStyleText(val));
+    } else if (/url\s*\(\s*['"]?\s*(?!#)/i.test(val) || /(?:https?:)?\/\//i.test(val) || /javascript:|vbscript:|data:text\/html/i.test(val)) {
+      el.removeAttribute(attr.name);
+    }
+  }
 }
 
 export function sanitizeMermaidSvg(svgText) {
@@ -121,6 +140,7 @@ export function sanitizeMermaidSvg(svgText) {
   if (!svgEl) return "";
 
   const walk = (el) => {
+    sanitizeElementAttrs(el);
     for (const child of [...el.children]) {
       const tag = child.tagName.toLowerCase();
       const inHtml = child.namespaceURI === "http://www.w3.org/1999/xhtml";
@@ -132,30 +152,9 @@ export function sanitizeMermaidSvg(svgText) {
       if (tag === "style") {
         child.textContent = sanitizeStyleText(child.textContent);
       }
-      for (const attr of [...child.attributes]) {
-        const name = attr.name.toLowerCase();
-        const val = String(attr.value || "");
-        if (name.startsWith("on") || name === "src" || name === "srcset" || name === "action" || name === "formaction") {
-          child.removeAttribute(attr.name);
-        } else if (name === "href" || name === "xlink:href") {
-          if (!isSafeRefValue(val)) child.removeAttribute(attr.name);
-        } else if (name === "style") {
-          child.setAttribute(attr.name, sanitizeStyleText(val));
-        } else if (/url\s*\(\s*['"]?\s*(?!#)/i.test(val) || /javascript:|vbscript:|data:text\/html/i.test(val)) {
-          child.removeAttribute(attr.name);
-        }
-      }
       walk(child);
     }
   };
-  for (const attr of [...svgEl.attributes]) {
-    const name = attr.name.toLowerCase();
-    if (name.startsWith("on") || name === "href" || name === "xlink:href") {
-      svgEl.removeAttribute(attr.name);
-    } else if (name === "style") {
-      svgEl.setAttribute(attr.name, sanitizeStyleText(attr.value));
-    }
-  }
   walk(svgEl);
   return svgEl.outerHTML;
 }
@@ -191,24 +190,12 @@ function loadMermaid() {
   return mermaidLoadPromise;
 }
 
-function withChatScrollAnchor(el, mutate) {
-  const chatList = el?.closest?.("#chatList");
-  const stickBottom = Boolean(
-    chatList && chatList.scrollHeight - chatList.scrollTop - chatList.clientHeight <= STICK_BOTTOM_THRESHOLD_PX
-  );
-  mutate();
-  if (stickBottom && chatList) {
-    chatList.scrollTop = chatList.scrollHeight;
-  }
-}
-
 function showFallback(container, source, reason) {
   const stage = container.querySelector(".md-mermaid-stage") || container;
   const note = reason ? `<div class="md-mermaid-error">⚠️ Mermaid 图表渲染失败，已回退显示源码：${esc(reason)}</div>` : "";
-  withChatScrollAnchor(container, () => {
+  withChatScrollAnchor(container?.closest?.("#chatList"), () => {
     stage.innerHTML = `${note}<pre class="md-code-block md-mermaid-fallback"><code>${esc(source)}</code></pre>`;
-    container.classList.add("md-mermaid-failed");
-    container.classList.remove("md-mermaid-ready");
+    container.dataset.mermaidState = "failed";
   });
 }
 
@@ -275,7 +262,7 @@ export function renderMermaidBlocks(root = typeof document !== "undefined" ? doc
         const safeSvg = sanitizeMermaidSvg(result?.svg || "");
         if (!safeSvg) throw new Error("SVG 输出为空或未通过安全校验");
         const stage = el.querySelector(".md-mermaid-stage") || el;
-        withChatScrollAnchor(el, () => {
+        withChatScrollAnchor(el?.closest?.("#chatList"), () => {
           stage.innerHTML = `<div class="md-mermaid-svg-wrap">${safeSvg}</div><button type="button" class="sm md-mermaid-zoom" title="放大查看图表">⤢ 放大</button>`;
           const zoomBtn = stage.querySelector(".md-mermaid-zoom");
           if (zoomBtn) {
@@ -285,8 +272,7 @@ export function renderMermaidBlocks(root = typeof document !== "undefined" ? doc
             };
           }
           el.dataset.mermaidRendered = key;
-          el.classList.add("md-mermaid-ready");
-          el.classList.remove("md-mermaid-failed");
+          el.dataset.mermaidState = "ready";
         });
       } catch (err) {
         try {
