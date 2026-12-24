@@ -123,6 +123,14 @@ function findViewportAnchor(chatList) {
     return null;
   }
   const listTop = chatList.getBoundingClientRect().top;
+  // Prefer fine-grained block/link anchors inside long messages so reflow stays anchored to what the user is reading.
+  const candidates = chatList.querySelectorAll(".msg-body a, .msg-body p, .msg-body li, .msg-body pre, .msg-body table, .msg-body .md-mermaid, .msg");
+  for (const node of candidates) {
+    const r = node.getBoundingClientRect();
+    if (r.top >= listTop - 1 && r.bottom > listTop + 1) {
+      return { node, top: r.top };
+    }
+  }
   for (const node of chatList.querySelectorAll(".msg")) {
     const r = node.getBoundingClientRect();
     if (r.bottom > listTop + 1) {
@@ -134,6 +142,7 @@ function findViewportAnchor(chatList) {
 
 export function withChatScrollAnchor(chatList, mutate, { mutatedEl = null } = {}) {
   const el = chatList && typeof chatList.scrollHeight === "number" ? chatList : null;
+  const prevScrollTop = el ? el.scrollTop : 0;
   const stickBottom = isChatPinnedToBottom(el);
   const canMeasure = Boolean(el && typeof el.getBoundingClientRect === "function");
   let mutatedAbove = false;
@@ -153,12 +162,13 @@ export function withChatScrollAnchor(chatList, mutate, { mutatedEl = null } = {}
   if (stickBottom) {
     el.scrollTop = el.scrollHeight;
   } else if (mutatedAbove && mutatedEl.isConnected) {
+    // Compute from pre-mutation prevScrollTop so browser scrollTop clamping during shrink never double-subtracts delta.
     const delta = mutatedEl.getBoundingClientRect().height - beforeMutatedHeight;
-    if (Math.abs(delta) > 0.5) el.scrollTop += delta;
+    if (Math.abs(delta) > 0.5) el.scrollTop = Math.max(0, prevScrollTop + delta);
   } else if (anchor && anchor.node.isConnected) {
     const nextTop = anchor.node.getBoundingClientRect().top;
     const delta = nextTop - anchor.top;
-    if (Math.abs(delta) > 0.5) el.scrollTop += delta;
+    if (Math.abs(delta) > 0.5) el.scrollTop = Math.max(0, prevScrollTop + delta);
   }
 }
 

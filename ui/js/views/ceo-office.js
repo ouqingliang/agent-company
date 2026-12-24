@@ -682,13 +682,14 @@ export function updateChatMessage(roleId, message) {
   const list = document.getElementById("chatList");
   if (list?.dataset?.role !== roleId) return;
   const pinned = getPinnedChatList();
-  const previous = list.querySelector(`.msg[data-msg-id="${CSS.escape(String(message.id))}"]`);
+  const msgSel = `.msg[data-msg-id="${CSS.escape(String(message.id))}"]`;
+  const previous = list.querySelector(msgSel);
   if (previous) previous.outerHTML = chatMessageHtml(message, roleId);
   else {
     list.querySelector("[data-chat-empty]")?.remove();
     list.insertAdjacentHTML("beforeend", chatMessageHtml(message, roleId));
   }
-  const mounted = list.querySelector(`.msg[data-msg-id="${CSS.escape(String(message.id))}"]`);
+  const mounted = list.querySelector(msgSel);
   if (mounted) hydrateCachedMermaid(mounted);
   renderInlineLiveTurn(roleId);
   if (pinned) list.scrollTop = list.scrollHeight;

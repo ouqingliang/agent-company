@@ -44,7 +44,6 @@ const ALLOWED_XMLNS_VALUES = new Set([
 ]);
 const FORBIDDEN_SOURCE_PATTERNS = [
   /^\s*---\s*(?:\r?\n|$)/,
-  /@\{[^}]*(?:["']?\bimg\b["']?\s*:|\\|\/)/i,
   /<\s*(?:script|iframe|object|embed|link|meta|img|image|audio|video|source|form|input|button|textarea|select)\b/i,
   /\bon[a-z]+\s*=/i,
   /\b(?:javascript|vbscript|file)\s*:/i,
@@ -54,6 +53,40 @@ const FORBIDDEN_SOURCE_PATTERNS = [
   /\burl\s*\(\s*['"]?\s*(?!#)/i,
   /%%\s*\{[\s\S]*?\}\s*%%/,
 ];
+
+// Quote-aware scan for Mermaid v11 @{ ... } attribute blocks and JSON-style participant configs
+// so string literals containing '}' cannot bypass img/icon/escape checks and trailing <br/> is never mis-rejected.
+function hasUnsafeAttributeBlock(raw) {
+  const s = String(raw || "");
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] !== "@" || s[i + 1] !== "{") continue;
+    let j = i + 2;
+    let quote = "";
+    while (j < s.length) {
+      const ch = s[j];
+      if (quote) {
+        if (ch === "\\") {
+          return true; // block YAML/string escapes inside @{...}
+        }
+        if (ch === quote) quote = "";
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === "}") {
+        break;
+      } else if (ch === "\\" || ch === "/") {
+        return true;
+      }
+      j += 1;
+    }
+    const block = s.slice(i + 2, j);
+    if (/["']?\b(?:img|icon)\b["']?\s*:/i.test(block)) return true;
+    i = j;
+  }
+  // Sequence diagram participant/actor icon or image attributes (e.g., participant A@{ "icon": ... } or "image": ...)
+  if (/^\s*(?:participant|actor)\b[^\n]*["']?\b(?:img|icon|image|src)\b["']?\s*:/im.test(s)) return true;
+  if (/^\s*(?:participant|actor)\b[^\n]*@\{/im.test(s)) return true;
+  return false;
+}
 const MAX_SVG_CACHE = 64;
 const renderedSvgCache = new Map();
 
@@ -99,6 +132,9 @@ export function buildMermaidConfig(theme = resolveMermaidTheme()) {
 export function validateMermaidSource(source) {
   const raw = String(source || "");
   if (!raw.trim()) return { ok: false, reason: "图表内容为空" };
+  if (hasUnsafeAttributeBlock(raw)) {
+    return { ok: false, reason: "检测到不允许的外部资源、指令或 HTML 标签" };
+  }
   for (const pat of FORBIDDEN_SOURCE_PATTERNS) {
     if (pat.test(raw)) {
       return { ok: false, reason: "检测到不允许的外部资源、指令或 HTML 标签" };

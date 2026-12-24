@@ -819,6 +819,7 @@ test("T9-8. Offline Mermaid rendering contract, strict security mode, SVG saniti
   assert.equal(validateMermaidSource('flowchart LR\n  A["OK<br/>换行"] --> B').ok, true);
   assert.equal(validateMermaidSource('flowchart LR\n  A@{ shape: rect } --> B["入口<br/>SSO"]').ok, true);
   assert.equal(validateMermaidSource('flowchart LR\n  A@{ shape: rect }\n  A --> B\n  %% a/b').ok, true);
+  assert.equal(validateMermaidSource('sequenceDiagram\n  participant A as Alice\n  A->>B: hi').ok, true);
   for (const unsafe of [
     'flowchart LR\n  A["<img src=https://evil.example/x.png>"]',
     'flowchart LR\n  A["<image href=https://evil.example/x.png/>"]',
@@ -830,6 +831,8 @@ test("T9-8. Offline Mermaid rendering contract, strict security mode, SVG saniti
     '---\u00A0\nconfig:\n  theme: base\n---\nflowchart LR\n  A-->B',
     '---\u3000\nconfig:\n  theme: base\n---\nflowchart LR\n  A-->B',
     'flowchart LR\n  A@{ "im\\u0067": "/leak.png", label: "x" }',
+    'flowchart LR\n  A@{ label: "a}b", img: "/leak.png" }',
+    'sequenceDiagram\n  participant A@{ "icon": "custom" }',
     '---\nconfig:\n  theme: base\n---\nflowchart LR\n  A-->B',
     'flowchart LR\n  A["click"]\n  style A background:url(https://evil.example/bg.png)',
     '%%{init: {"securityLevel": "loose"}}%%\nflowchart LR\n  A-->B',
