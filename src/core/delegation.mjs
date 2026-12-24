@@ -246,6 +246,7 @@ export function loadRefFileAnchors(refFiles = [], {
   totalBytes = 32 * 1024,
 } = {}) {
   const sections = new Map();
+  const truncatedFiles = [];
   let remaining = totalBytes;
   for (const file of splitStringList(refFiles, "文件列表", true)) {
     const checked = resolveAllowedWorkspaceFile(file, { cwd: cwd || fallbackCwd, paths, companyConfig });
@@ -266,6 +267,7 @@ export function loadRefFileAnchors(refFiles = [], {
         remaining -= read;
         const body = new TextDecoder().decode(buf.subarray(0, read), { stream: read < stat.size });
         const clipped = read < stat.size ? `（已截取前 ${read}/${stat.size} 字节）` : "";
+        if (read < stat.size) truncatedFiles.push({ path: absolute, read, size: stat.size });
         sections.set(absolute, `### ${absolute}${clipped}\n${body}`);
       } finally {
         fs.closeSync(fd);
@@ -274,7 +276,10 @@ export function loadRefFileAnchors(refFiles = [], {
       throw Object.assign(new Error(`无法读取原始文件 ${file}：${err.message}`), { status: 400 });
     }
   }
-  return sections.size ? [sectionTitle, ...sections.values()].join("\n\n") : "";
+  const warning = truncatedFiles.length
+    ? `> 截断告警：${truncatedFiles.length} 个文件未完整内联（${truncatedFiles.map((f) => `${f.path}: ${f.read}/${f.size} 字节`).join("；")}）。请勿视为完整原件，需按切片补传或只读查证原文件。`
+    : "";
+  return sections.size ? [sectionTitle, warning, ...sections.values()].filter(Boolean).join("\n\n") : "";
 }
 
 const TIER_INSTRUCTIONS = {

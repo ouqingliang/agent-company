@@ -51,6 +51,36 @@ export function checkAntigravityCli(env = process.env, { binOverride = null } = 
   }
 }
 
+export const ANTIGRAVITY_READ_ONLY_SETTINGS = JSON.stringify({
+  permissions: {
+    allow: [
+      "command(git status)",
+      "command(git diff)",
+      "command(git log)",
+      "command(git show)",
+      "command(git rev-parse)",
+      "command(rg)",
+      "command(grep)",
+      "command(ls)",
+      "command(cat)",
+      "command(head)",
+      "command(tail)",
+      "command(wc)",
+      "command(stat)",
+      "command(sha256sum)",
+      "command(readlink)",
+    ],
+    deny: [
+      "write_file(*)",
+      "command(regex:.*--output(=|\\s|$).*)",
+      "command(regex:.*--ext-diff\\b.*)",
+      "command(regex:.*--textconv\\b.*)",
+      "command(regex:.*--pre(=|\\s|$).*)",
+      "command(regex:.*(^|[\\s/'\"])(\\.env(\\.|$|[\\s'\"/])|\\.ssh(/|$|[\\s'\"])|\\.aws(/|$|[\\s'\"])|id_rsa(\\.|$|[\\s'\"/])|id_ed25519(\\.|$|[\\s'\"/])|secrets(/|$|[\\s'\"])|antigravity-oauth-token([\\s'\"]|$)).*)",
+    ],
+  },
+});
+
 export function buildAntigravityArgs({ role, sessionId = null, extraDirs = [] }) {
   const args = ["--input-format", "stream-json", "--output-format", "stream-json"];
   const modelId = String(role?.model || "").trim();
@@ -63,7 +93,7 @@ export function buildAntigravityArgs({ role, sessionId = null, extraDirs = [] })
   for (const dir of extraDirs || []) args.push("--add-dir", dir);
 
   const permissionMode = role?.guardrails?.permissionMode || "full";
-  if (permissionMode === "read-only") args.push("--mode", "plan");
+  if (permissionMode === "read-only") args.push("--mode", "plan", "--settings", ANTIGRAVITY_READ_ONLY_SETTINGS);
   else if (permissionMode === "full") args.push("--mode", "auto", "--dangerously-skip-permissions");
   else {
     throw new Error(`Antigravity does not support the role's ${permissionMode} tool policy`);
@@ -100,6 +130,7 @@ export async function runAntigravityWorker({
       windowsHide: true,
     });
     let result = null;
+    let deniedEmptyError = null;
     let turnStarted = false;
     let turnMayHaveActed = false;
     let lastAssistantText = "";
@@ -222,16 +253,26 @@ export async function runAntigravityWorker({
           lastAssistantText = "";
           usageByStep.clear();
 
-          const ok = result?.status === "SUCCESS" && Boolean(result?.conversation_id);
+          const deniedActions = Array.isArray(result?.denied_actions) ? result.denied_actions : [];
+          const deniedSummary = deniedActions.map((item) => item?.action || item?.display_name).filter(Boolean).join(", ");
+          const deniedEmpty = result?.status === "SUCCESS" && !payload.text.trim() && deniedActions.length > 0;
+          const ok = result?.status === "SUCCESS" && Boolean(result?.conversation_id) && !deniedEmpty;
+          const turnErr = deniedEmpty
+            ? Object.assign(
+                new Error(`Antigravity CLI 无头模式自动拒绝了需授权操作 (${deniedSummary || "unknown"})，未产出回复${stderr.trim() ? `：${stderr.trim()}` : ""}`),
+                { mayHaveActed: turnMayHaveActed, workerTransient: false }
+              )
+            : providerFailure(result?.error?.message || result?.error || "Antigravity injected turn failed", turnMayHaveActed, result?.error?.code, result?.error?.status);
           if (turnQueue.length > 0 && (ok || !turn.isPrimary)) {
             if (ok) turn.resolve(payload);
-            else turn.reject(providerFailure(result?.error?.message || result?.error || "Antigravity injected turn failed", turnMayHaveActed, result?.error?.code, result?.error?.status));
+            else turn.reject(turnErr);
             if (turnQueue[0] && !turnQueue[0].startedAt) turnQueue[0].startedAt = Date.now();
             turnMayHaveActed = false;
             turnStarted = false;
             result = null;
             return;
           }
+          if (deniedEmpty) deniedEmptyError = turnErr;
           pendingFinalTurn = { turn, payload: ok ? payload : null };
           ending = true;
           try { onLiveChannel?.(null); } catch {}
@@ -279,7 +320,9 @@ export async function runAntigravityWorker({
         cleanupProcess(null);
         return;
       }
-      const error = result?.status === "ERROR"
+      const error = deniedEmptyError
+        ? deniedEmptyError
+        : result?.status === "ERROR"
         ? providerFailure(result.error?.message || result.error || "Antigravity turn failed", turnMayHaveActed, result.error?.code, result.error?.status)
         : workerExitFailure("Antigravity CLI", stderr.trim(), code, exitSignal, turnMayHaveActed,
           turnStarted || turnQueue[0]?.isPrimary === false);

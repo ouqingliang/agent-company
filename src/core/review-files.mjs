@@ -6,7 +6,7 @@ import { resolveAllowedWorkspaceDir } from "./file-guard.mjs";
 const { refFiles, targetFiles, cwd, callerCwd, ...options } = workerData;
 try {
   const directory = resolveAllowedWorkspaceDir(cwd, { ...options, cwd: callerCwd ?? process.cwd() });
-  const fileOptions = { ...options, cwd: directory };
+  const fileOptions = { ...options, cwd: directory, perFileBytes: 24 * 1024, totalBytes: 64 * 1024 };
   const refs = loadRefFileAnchors(refFiles, fileOptions);
   const targets = loadRefFileAnchors(targetFiles, { ...fileOptions, sectionTitle: "## 待审交付文件" });
   parentPort.postMessage({ cwd: directory, refs, targets });

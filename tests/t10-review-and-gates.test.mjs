@@ -185,6 +185,7 @@ test("T10-2. Reference snapshots reach sync, async and batched workers; invalid 
   const clipped = loadRefFileAnchors(big, { cwd: dir });
   assert.deepEqual(clipped.match(/^[ABCD]+$/gm).map((s) => s.length), [12288, 12288, 8192]);
   assert.match(clipped, /0\/16384 字节/);
+  assert.match(clipped, /^> 截断告警：4 个文件未完整内联/m);
   assert.throws(() => loadRefFileAnchors([...big, "absent"], { cwd: dir }), { status: 400 });
   assert.throws(() => loadRefFileAnchors([...big, "base.md", "second.md"], { cwd: dir }), { status: 400 });
   const beforeTasks = app.db.listTasks().length;
@@ -318,8 +319,18 @@ test("T10-3. CLI/API run independent stateless read-only viewpoints, aggregate f
   const fallback = calls()[1].prompt;
   assert.match(fallback, /\?\? extra\.md/);
   assert.match(fallback, /\+工作区修改/);
+  assert.match(fallback, /## Git 状态 \/ 差异（⚠️ 已截断，仅含前 \d+ 字节，最多 24 KiB）/);
   assert.doesNotMatch(fallback, /应在截断之外/);
   assert.ok(Buffer.byteLength(fallback.split("最多 24 KiB）\n")[1]) <= 24 * 1024);
+
+  // Review target/ref files use larger 24 KiB/file budget and still warn explicitly when clipped.
+  write("mid.log", "m".repeat(16 * 1024));
+  write("huge.log", "h".repeat(30 * 1024));
+  await post(endpoint, { ...opts, targetFiles: ["mid.log", "huge.log"] });
+  const targetPrompt = calls().at(-1).prompt;
+  assert.ok(!targetPrompt.includes("mid.log（已截取"), "16 KiB review file must not clip under 24 KiB review budget");
+  assert.match(targetPrompt, /截断告警：1 个文件未完整内联/);
+  assert.match(targetPrompt, /huge\.log.*已截取前 24576\/30720 字节/);
   const timed = await post(endpoint, { ...opts, model: "gpt-6.2-sol", perspectives: "时限", timeoutSec: 1 });
   assert.equal(timed.data.verdict, "REJECT");
   assert.match(timed.data.reviews[0].text, /超时/);

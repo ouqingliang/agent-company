@@ -1671,6 +1671,17 @@ test("28. L0 Pre-Tool Transient Retry: Codex retries pre-tool startup/routing fa
     role: { model: "gemini-4-custom", thinking: "off", guardrails: { permissionMode: "full" } },
   });
   assert.equal(customOffArgs.includes("--effort"), false, "thinking=off must omit --effort");
+  const roArgs = buildAntigravityArgs({
+    role: { model: "gemini-helium-low", thinking: "off", guardrails: { permissionMode: "read-only" } },
+  });
+  assert.equal(roArgs[roArgs.indexOf("--mode") + 1], "plan");
+  assert.equal(roArgs.includes("--dangerously-skip-permissions"), false, "read-only must never skip permissions");
+  const roSettingsIdx = roArgs.indexOf("--settings");
+  assert.ok(roSettingsIdx >= 0, "read-only must pass --settings allow/deny policy");
+  const roSettings = JSON.parse(roArgs[roSettingsIdx + 1]);
+  assert.ok(roSettings.permissions.allow.includes("command(git diff)"));
+  assert.ok(roSettings.permissions.allow.includes("command(rg)"));
+  assert.ok(roSettings.permissions.deny.includes("write_file(*)"));
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-codex-retry-"));
   try {
@@ -3006,5 +3017,38 @@ process.exit(0);
     try {
       fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     } catch {}
+  }
+});
+
+test("runAntigravityWorker rejects empty SUCCESS response when denied_actions is non-empty", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-agy-denied-"));
+  try {
+    const driver = path.join(tmp, "fake-agy.mjs");
+    fs.writeFileSync(
+      driver,
+      `import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+rl.on("line", () => {
+  console.error("agy: no output produced — tool auto-denied");
+  console.log(JSON.stringify({ event: "step_update", step_update: { step_index: 1, state: "DONE", type: "TOOL", tool_name: "run_command" } }));
+  console.log(JSON.stringify({ event: "result", result: { conversation_id: "conv-1", status: "SUCCESS", response: "", denied_actions: [{ action: "command", display_name: "Bash" }] } }));
+  rl.close();
+});
+`,
+      "utf8"
+    );
+    const bin = path.join(tmp, "fake-agy");
+    fs.writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${driver}" "$@"\n`, { mode: 0o755 });
+    const role = { id: "reviewer", name: "Reviewer", model: "gemini-helium-low", guardrails: { permissionMode: "read-only" } };
+    await assert.rejects(
+      () => runAntigravityWorker({ role, prompt: "review", cwd: tmp, antigravityBin: bin, triggerType: "unbiased_review", env: process.env }),
+      (err) => {
+        assert.match(err.message, /自动拒绝.*command/);
+        assert.equal(err.workerTransient, false);
+        return true;
+      }
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
