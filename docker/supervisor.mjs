@@ -15,6 +15,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 
 const CODE_DIR = path.resolve(process.env.AGENT_COMPANY_CODE_DIR || path.resolve(import.meta.dirname, ".."));
@@ -43,7 +44,7 @@ function writeUnitState(unit, payload) {
   try {
     fs.mkdirSync(SUPERVISOR_DIR, { recursive: true, mode: 0o700 });
     const target = path.join(SUPERVISOR_DIR, `${unit}.json`);
-    const tmp = `${target}.${process.pid}.tmp`;
+    const tmp = `${target}.${randomUUID()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify({ unit, updatedAt: new Date().toISOString(), ...payload }) + "\n", { mode: 0o600 });
     fs.renameSync(tmp, target);
   } catch (err) {
@@ -57,7 +58,7 @@ function buildServices() {
   const tailscaleDir = process.env.TAILSCALED_STATE_DIR || path.join(HOME_DIR, ".local", "share", "tailscale");
   const apkScript = path.join(COMPANY_DIR, "tools", "serve-single-apk.mjs");
 
-  const commonEnv = {
+  const coreEnv = {
     ...process.env,
     AGENT_COMPANY_CODE_DIR: CODE_DIR,
     AGENT_HQ_DIR: COMPANY_DIR,
@@ -67,32 +68,40 @@ function buildServices() {
     AGENT_COMPANY_SERVICE_MANAGER: "process",
   };
 
+  // Strip control-plane tokens and supervisor socket paths from sidecar processes.
+  const sidecarEnv = { ...process.env };
+  for (const key of [
+    "AGENT_COMPANY_AUTH_TOKEN",
+    "AGENT_COMPANY_WORKER_TOKEN",
+    "AGENT_SUPERVISOR_SOCK",
+    "AGENT_SUPERVISOR_DIR",
+  ]) {
+    delete sidecarEnv[key];
+  }
+
   return [
     {
       unit: "agent-company.service",
-      required: true,
       optional: false,
       enabled: true,
       bin: process.execPath,
       args: [path.join(CODE_DIR, "src", "watchdog.mjs")],
       cwd: CODE_DIR,
-      env: commonEnv,
+      env: coreEnv,
       restartBackoffMs: 2000,
     },
     {
       unit: "mihomo-oql.service",
-      required: false,
       optional: true,
       enabled: process.env.ENABLE_MIHOMO === "1" && fs.existsSync(mihomoConfig),
       bin: process.env.MIHOMO_BIN || "mihomo",
       args: ["-d", mihomoDir, "-f", mihomoConfig],
       cwd: mihomoDir,
-      env: commonEnv,
+      env: sidecarEnv,
       restartBackoffMs: 5000,
     },
     {
       unit: "tailscaled-oql.service",
-      required: false,
       optional: true,
       enabled: process.env.ENABLE_TAILSCALED === "1",
       bin: process.env.TAILSCALED_BIN || "tailscaled",
@@ -105,19 +114,18 @@ function buildServices() {
         `--statedir=${tailscaleDir}`,
       ],
       cwd: tailscaleDir,
-      env: commonEnv,
+      env: sidecarEnv,
       preStart: () => fs.mkdirSync(tailscaleDir, { recursive: true, mode: 0o700 }),
       restartBackoffMs: 5000,
     },
     {
       unit: "apk-download-ra1.service",
-      required: false,
       optional: true,
       enabled: process.env.ENABLE_APK_SERVICE === "1" && fs.existsSync(apkScript),
       bin: process.execPath,
       args: [apkScript],
       cwd: COMPANY_DIR,
-      env: commonEnv,
+      env: sidecarEnv,
       restartBackoffMs: 3000,
     },
   ];
@@ -242,16 +250,20 @@ async function handleControl(req) {
 }
 
 function startControlServer() {
-  fs.mkdirSync(SUPERVISOR_DIR, { recursive: true, mode: 0o700 });
   try { fs.unlinkSync(SOCK_PATH); } catch {}
   const server = net.createServer(conn => {
     let buf = "";
+    let handled = false;
     conn.setTimeout(5000, () => conn.destroy());
     conn.on("data", async chunk => {
+      if (handled) return;
       buf += chunk.toString("utf8");
       if (buf.length > 16 * 1024) return conn.destroy();
       const nl = buf.indexOf("\n");
       if (nl === -1) return;
+      handled = true;
+      // Allow enough time for stopUnit's 8s SIGTERM + 2s SIGKILL grace window.
+      conn.setTimeout(15_000, () => conn.destroy());
       let resp;
       try {
         resp = await handleControl(JSON.parse(buf.slice(0, nl)));

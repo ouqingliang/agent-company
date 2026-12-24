@@ -6,26 +6,45 @@ echo "=== Image Metadata ==="
 docker image inspect --format 'Image={{.RepoTags}} Id={{.Id}} Size={{.Size}} User={{.Config.User}} Entrypoint={{.Config.Entrypoint}}' "$IMAGE"
 docker images --format 'HumanSize={{.Size}}' "$IMAGE" | head -n 1
 
+echo "=== Config Env Leak Check ==="
+ENV_DUMP="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE")"
+if echo "$ENV_DUMP" | grep -Eqi '^(AGENT_COMPANY_AUTH_TOKEN|AGENT_COMPANY_WORKER_TOKEN|SGLANG_LICENSE_KEY|GH_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY)=.+'; then
+  echo "FAIL: secret env var baked into image Config.Env!"
+  exit 1
+fi
+echo "PASS: Config.Env clean"
+
 echo "=== History Leak Check ==="
 HIST="$(docker history --no-trunc "$IMAGE")"
-echo "$HIST" | head -n 30
 if echo "$HIST" | grep -Eqi 'BEGIN [A-Z ]*PRIVATE KEY|SGLANG_LICENSE_KEY=|AGENT_COMPANY_AUTH_TOKEN=[^$]|/home/oql|/mnt/qjh000|ghp_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,}'; then
   echo "FAIL: potential secret or host path found in docker history!"
   exit 1
 fi
-echo "PASS: docker history clean"
+echo "PASS: docker history clean ($(echo "$HIST" | wc -l) layers checked)"
 
-echo "=== Filesystem Secret & Host-Path Scan ==="
+echo "=== Filesystem Secret, Non-Root & Host-Path Scan ==="
 docker run --rm --entrypoint sh "$IMAGE" -c '
 set -eu
 FAIL=0
-FORBIDDEN=$(find /app /home /workspace -maxdepth 5 \( \
+UID_NOW="$(id -u)"
+echo "runtime_uid=$UID_NOW"
+if [ "$UID_NOW" -eq 0 ]; then
+  echo "FAIL: container defaults to root (uid=0)"
+  FAIL=1
+fi
+for d in /home/agent/.local /home/agent/.local/share /home/agent/.config; do
+  if [ ! -w "$d" ]; then
+    echo "FAIL: directory not writable by runtime user: $d"
+    FAIL=1
+  fi
+done
+FORBIDDEN=$(find /app /home /workspace -path /app/node_modules -prune -o -type f \( \
   -name ".env" -o -name ".env.local" -o -name "company.local.json" -o -name "services.local.json" \
   -o -name "paths.json" -o -name "*.db" -o -name "*.db-wal" -o -name "*.db-shm" \
   -o -name "*.pem" -o -name "*.key" -o -name "*.jks" -o -name "*.keystore" \
   -o -name "*.cookie" -o -name "*.state" -o -name "id_rsa*" -o -name "id_ed25519*" \
   -o -name "hosts.yml" -o -name "console.json" -o -name "baas.json" -o -name "ops-credentials-index.json" \
-\) 2>/dev/null || true)
+\) -print 2>/dev/null || true)
 if [ -n "$FORBIDDEN" ]; then
   echo "FAIL: forbidden files found in image:"
   echo "$FORBIDDEN"
@@ -37,12 +56,12 @@ for d in /home/agent/.ssh /home/agent/.kube /home/agent/.gemini /home/agent/.cod
     FAIL=1
   fi
 done
-if grep -rnE --exclude="verify-image.sh" "/mnt/qjh000/oql|/home/oql" /app/src /app/bin /app/docker /app/scripts /app/ui 2>/dev/null; then
+if grep -rnE "/mnt/qjh000/oql|/home/oql" /app/src /app/bin /app/docker /app/scripts /app/ui 2>/dev/null; then
   echo "FAIL: hardcoded host path found in /app runtime code!"
   FAIL=1
 fi
 if [ "$FAIL" -ne 0 ]; then exit 1; fi
-echo "PASS: filesystem clean (zero secrets, zero credential files, zero hardcoded host paths)"
+echo "PASS: filesystem clean (non-root, writable .local/.local/share/.config, zero secrets, zero hardcoded host paths)"
 '
 
 echo "=== Runtime Binaries Smoke ==="

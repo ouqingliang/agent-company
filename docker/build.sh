@@ -20,7 +20,7 @@ if [[ "$WITH_RUNTIME_BINS" == "1" ]]; then
       src="$(command -v "$name" 2>/dev/null || true)"
     fi
     if [[ -n "$src" && -f "$src" && -r "$src" ]]; then
-      ftype="$(file -b "$src")"
+      ftype="$(file -bL "$src")"
       if [[ "$ftype" == *"ELF"* ]]; then
         cp -L "$src" "$STAGE_DIR/$name"
         chmod 0755 "$STAGE_DIR/$name"

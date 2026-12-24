@@ -821,7 +821,7 @@ test("process (non-systemd) service manager probes supervisor/health, controls v
   await new Promise(resolve => server.listen(sockPath, resolve));
   t.after(() => server.close());
 
-  write("runtime/services/.supervisor/proxy.service.json", { unit: "proxy.service", state: "active", pid: process.pid });
+  write("runtime/services/.supervisor/proxy.service.json", { unit: "proxy.service", state: "active", pid: process.ppid });
   write("runtime/services/.supervisor/apk.service.json", { unit: "apk.service", state: "disabled", optional: true });
   write("runtime/services/.supervisor/dead.service.json", { unit: "dead.service", state: "active", pid: 999999 });
   setup(
@@ -887,4 +887,10 @@ test("process (non-systemd) service manager probes supervisor/health, controls v
     catch { break; }
   }
   assert.throws(() => process.kill(secondPid, 0));
+
+  // Fail-closed: a corrupt pidfile with started=null must never signal an unrelated live process (e.g. parent/self).
+  write("runtime/services/.pids/login-once.pid", { pid: process.ppid, started: null, unit: "login-once" });
+  assert.equal((await runServiceAction("login", "start_qr_login", ctx)).ok, true);
+  assert.doesNotThrow(() => process.kill(process.ppid, 0));
+  disposeServiceProcesses(ctx.paths);
 });

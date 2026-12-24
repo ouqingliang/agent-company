@@ -27,8 +27,8 @@ RUN if getent group "${PGID}" >/dev/null; then \
     else \
       groupadd -g "${PGID}" agent && GRP=agent; \
     fi && \
-    if id -u "${PUID}" >/dev/null 2>&1; then \
-      EXISTING_USER="$(id -nu "${PUID}")"; \
+    if getent passwd "${PUID}" >/dev/null; then \
+      EXISTING_USER="$(getent passwd "${PUID}" | cut -d: -f1)"; \
       usermod -d /home/agent -m -s /bin/bash "${EXISTING_USER}" 2>/dev/null || true; \
       if [ "${EXISTING_USER}" != "agent" ]; then \
         usermod -l agent "${EXISTING_USER}" 2>/dev/null || true; \
@@ -41,7 +41,9 @@ RUN if getent group "${PGID}" >/dev/null; then \
       /home/agent/.config/mihomo \
       /home/agent/.config/gh \
       /home/agent/.config/bu-manage \
+      /home/agent/.local \
       /home/agent/.local/bin \
+      /home/agent/.local/share \
       /home/agent/.local/share/tailscale \
       /home/agent/.ssh \
       /home/agent/.kube \
@@ -60,7 +62,7 @@ COPY --chown=${PUID}:${PGID} bin ./bin
 COPY --chown=${PUID}:${PGID} src ./src
 COPY --chown=${PUID}:${PGID} scripts ./scripts
 COPY --chown=${PUID}:${PGID} ui ./ui
-COPY --chown=${PUID}:${PGID} docker ./docker
+COPY --chown=${PUID}:${PGID} docker/supervisor.mjs ./docker/supervisor.mjs
 
 # Optional public runtime binaries (mihomo, tailscaled, agy) supplied via --build-context runtime-bins=...
 COPY --chmod=0755 --from=runtime-bins / /usr/local/bin/

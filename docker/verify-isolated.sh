@@ -184,6 +184,8 @@ docker run -d \
   -p "127.0.0.1:${HOST_PORT}:${CONTAINER_PORT}" \
   -v "$HQ:/workspace/agent-hq" \
   -e "PORT=${CONTAINER_PORT}" \
+  -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" \
+  -e "AGENT_COMPANY_WORKER_TOKEN=smoke-worker-token-must-strip" \
   -e "ENABLE_MIHOMO=0" \
   -e "ENABLE_TAILSCALED=0" \
   -e "ENABLE_APK_SERVICE=1" \
@@ -221,7 +223,10 @@ echo "$SVCS" | jq -e '.services[] | select(.id == "mihomo-oql") | .status == "ye
 echo "$SVCS" | jq -e '.services[] | select(.id == "tailscaled-oql") | .status == "yellow"' >/dev/null
 echo "PASS: service probes healthy without systemctl"
 
-echo "=== 5. Verify supervisor Unix socket control & protected unit block ==="
+echo "=== 5. Verify supervisor Unix socket control, sidecar env isolation & protected unit block ==="
+APK_PID="$(jq -r '.pid' "$HQ/runtime/services/.supervisor/apk-download-ra1.service.json")"
+test "$APK_PID" -gt 1
+docker exec "$NAME" sh -c "tr '\0' '\n' < /proc/${APK_PID}/environ | grep -qE '^(AGENT_COMPANY_AUTH_TOKEN|AGENT_COMPANY_WORKER_TOKEN|AGENT_SUPERVISOR_SOCK|AGENT_SUPERVISOR_DIR)=' && exit 1 || echo 'PASS: sidecar env stripped (no tokens/supervisor vars)'"
 PROT_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{"action":"stop"}' "$BASE/api/services/agent-company/action")"
 echo "protected_stop_http=$PROT_CODE"
 test "$PROT_CODE" -eq 403
@@ -261,10 +266,10 @@ docker exec "$NAME" sh -c "! kill -0 $PID1 2>/dev/null || grep -q ' Z ' /proc/$P
 echo "PASS: QR login spawn & clean replacement verified"
 
 echo "=== 7. Verify co CLI (org, mem log/search, doc-lint) inside container ==="
-docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" "$NAME" co org
-docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" "$NAME" co mem log "$MARKER"
-docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" "$NAME" co mem search "$MARKER" | grep -q "$MARKER"
-docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" "$NAME" co doc-lint /workspace/agent-hq/workspaces/ceo/lint-smoke.md
+docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" -e "AGENT_COMPANY_WORKER_TOKEN=" "$NAME" co org
+docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" -e "AGENT_COMPANY_WORKER_TOKEN=" "$NAME" co mem log "$MARKER"
+docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" -e "AGENT_COMPANY_WORKER_TOKEN=" "$NAME" co mem search "$MARKER" | grep -q "$MARKER"
+docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" -e "AGENT_COMPANY_WORKER_TOKEN=" "$NAME" co doc-lint /workspace/agent-hq/workspaces/ceo/lint-smoke.md
 echo "PASS: co CLI & mounted volume read/write verified"
 
 echo "=== 8. Verify zero zombies & clean persistence across docker restart ==="
@@ -279,7 +284,7 @@ for _ in $(seq 1 40); do
   sleep 0.5
 done
 curl -fsS -H "$AUTH" "$BASE/api/health" | jq -e '.ok == true and .underWatchdog == true' >/dev/null
-docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" "$NAME" co mem search "$MARKER" | grep -q "$MARKER"
+docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" -e "AGENT_COMPANY_WORKER_TOKEN=" "$NAME" co mem search "$MARKER" | grep -q "$MARKER"
 echo "--- ps after restart ---"
 docker exec "$NAME" ps -eo pid,ppid,stat,comm
 ZOMBIES_AFTER="$(docker exec "$NAME" ps -eo stat | awk 'NR>1 && $1 ~ /^Z/' | wc -l)"

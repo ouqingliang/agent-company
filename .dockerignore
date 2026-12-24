@@ -15,33 +15,36 @@ tests
 
 # Runtime state, company brain & secrets (MUST be mounted as external volumes)
 paths.json
-company.local.json
-services.local.json
+**/company.local.json
+**/services.local.json
 data
 roles
 memory
 inbox
 runtime
-*.db
-*.db-wal
-*.db-shm
-*.log
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.log
 
 # Credentials & keys (strictly forbidden in image or build context)
-.env
-.env.*
+**/.env
+**/.env.*
 !.env.example
-*.pem
-*.key
-*.jks
-*.keystore
-*.cookie
-*.state
-*credentials*.json
-id_rsa*
-id_ed25519*
-hosts.yml
-*.apk
+**/*.pem
+**/*.key
+**/*.jks
+**/*.keystore
+**/*.cookie
+**/*.state
+**/*credentials*.json
+**/console.json
+**/baas.json
+**/session.json
+**/id_rsa*
+**/id_ed25519*
+**/hosts.yml
+**/*.apk
 
 # Keep container config examples only
 !docker/*.example

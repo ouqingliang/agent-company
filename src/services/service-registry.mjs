@@ -297,21 +297,17 @@ function qrPidsDir(ctx) {
 }
 
 function isSafeUnit(unit) {
-  return UNIT.test(text(unit)) && path.basename(unit) === unit && !unit.includes("..");
+  return typeof unit === "string" && UNIT.test(unit) && path.basename(unit) === unit && !unit.includes("..");
 }
 
 function isPidAliveNonZombie(pid, expectedStarted = null) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return false;
   if (process.platform === "linux") {
-    try {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      if (fields[0] === "Z" || fields[0] === "X") return false;
-      if (expectedStarted != null && String(fields[19]) !== String(expectedStarted)) return false;
-      return true;
-    } catch {
-      return false;
-    }
+    const proc = procIdentity(pid);
+    if (!proc || proc.state === "Z" || proc.state === "X") return false;
+    // Fail-closed on Linux when caller expects identity verification but starttime is missing.
+    if (expectedStarted != null && String(proc.started) !== String(expectedStarted)) return false;
+    return true;
   }
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
@@ -341,7 +337,7 @@ function probeSupervisorUnit(service, unit, ctx) {
 }
 
 async function probeNonSystemdUnit(service, unit, ctx) {
-  if (PROTECTED.has(unit) && ctx.paths?.listenPort) {
+  if ((unit === "agent-company.service" || unit === "agent-company") && ctx.paths?.listenPort) {
     const token = ctx.authToken ?? process.env.AGENT_COMPANY_AUTH_TOKEN;
     const url = `http://127.0.0.1:${ctx.paths.listenPort}/api/health`;
     try {
@@ -363,7 +359,7 @@ async function probeNonSystemdUnit(service, unit, ctx) {
   return service.optional ? state("yellow", "按需下线") : state("yellow", "无容器托管");
 }
 
-function sendSupervisorCommand(ctx, action, unit, timeoutMs = 10_000) {
+function sendSupervisorCommand(ctx, action, unit, timeoutMs = 15_000) {
   const sockPath = process.env.AGENT_SUPERVISOR_SOCK?.trim() || path.join(supervisorDir(ctx), "control.sock");
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(sockPath);
@@ -503,9 +499,11 @@ async function stopQrProcess(rt, ctx, unit) {
   const disk = readPrivateJsonFile(pidFile);
   const pid = tracked?.pid ?? disk?.pid;
   const started = tracked?.started ?? disk?.started ?? null;
-  if (pid && isPidAliveNonZombie(pid, started)) {
+  const canSignal = Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid &&
+    (process.platform !== "linux" || started != null);
+  if (canSignal && isPidAliveNonZombie(pid, started)) {
     const signalGroup = sig => {
-      if (process.platform === "linux" && started != null) {
+      if (process.platform === "linux") {
         const cur = procIdentity(pid);
         if (!cur || String(cur.started) !== String(started)) return;
       }
@@ -528,13 +526,22 @@ async function startQrProcess(rt, ctx, id, unit, statusPath, command) {
   await stopQrProcess(rt, ctx, unit);
   rt.qrStarting.set(id, { stamp: stamp(safeFile(statusPath, ".json", ctx)), at: (ctx.now || Date.now)() });
   const env = { ...process.env, AGENT_HQ_DIR: ctx.paths.companyDir, AGENT_COMPANY_DIR: ctx.paths.companyDir };
-  delete env.AGENT_COMPANY_AUTH_TOKEN;
-  delete env.AGENT_COMPANY_WORKER_TOKEN;
+  for (const key of ["AGENT_COMPANY_AUTH_TOKEN", "AGENT_COMPANY_WORKER_TOKEN", "AGENT_SUPERVISOR_SOCK", "AGENT_SUPERVISOR_DIR"]) {
+    delete env[key];
+  }
   const child = spawn(command.bin, command.args, {
     cwd: ctx.paths.companyDir,
     env,
     detached: process.platform !== "win32",
     stdio: "ignore",
+  });
+  let entry = null;
+  let exitedEarly = false;
+  // Attach exit listener before awaiting spawn so Node always reaps fast-exiting children.
+  child.once("exit", () => {
+    exitedEarly = true;
+    if (entry && rt.qrChildren.get(unit) === entry) rt.qrChildren.delete(unit);
+    if (entry) removeMatchingPidFile(entry.pidFile, entry.pid, entry.started);
   });
   await new Promise((resolve, reject) => {
     const onErr = err => reject(err);
@@ -544,20 +551,27 @@ async function startQrProcess(rt, ctx, id, unit, statusPath, command) {
       resolve();
     });
   });
-  const started = process.platform === "linux" && child.pid ? procIdentity(child.pid)?.started ?? null : null;
+  if (exitedEarly || child.exitCode !== null || child.signalCode !== null || !child.pid || child.pid <= 1) {
+    child.unref();
+    return;
+  }
+  const started = process.platform === "linux" ? procIdentity(child.pid)?.started ?? null : null;
+  if (process.platform === "linux" && started == null) {
+    child.unref();
+    return;
+  }
   const pidFile = writePrivatePidFile(qrPidsDir(ctx), unit, {
     pid: child.pid,
     started,
     unit,
     startedAt: new Date((ctx.now || Date.now)()).toISOString(),
   });
-  const entry = { child, pid: child.pid, started, pidFile };
+  entry = { child, pid: child.pid, started, pidFile };
   rt.qrChildren.set(unit, entry);
-  // Keep exit listener so Node reaps the child automatically and prevents zombie processes.
-  child.once("exit", () => {
+  if (exitedEarly || child.exitCode !== null || child.signalCode !== null) {
     if (rt.qrChildren.get(unit) === entry) rt.qrChildren.delete(unit);
     removeMatchingPidFile(pidFile, entry.pid, entry.started);
-  });
+  }
   child.unref();
 }
 
@@ -566,11 +580,14 @@ export function disposeServiceProcesses(paths) {
   if (!rt) return;
   for (const [unit, entry] of rt.qrChildren) {
     try {
-      if (isPidAliveNonZombie(entry.pid, entry.started)) {
+      const canSignal = Number.isSafeInteger(entry.pid) && entry.pid > 1 && entry.pid !== process.pid &&
+        (process.platform !== "linux" || entry.started != null);
+      if (canSignal && isPidAliveNonZombie(entry.pid, entry.started)) {
         if (process.platform !== "win32") signalProcess(-entry.pid, "SIGTERM");
         signalProcess(entry.pid, "SIGTERM");
+      } else {
+        removeMatchingPidFile(entry.pidFile, entry.pid, entry.started);
       }
-      removeMatchingPidFile(entry.pidFile, entry.pid, entry.started);
     } catch {}
     rt.qrChildren.delete(unit);
   }
@@ -767,7 +784,7 @@ function procIdentity(pid) {
   try {
     const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
     const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    return { pid, parent: Number(fields[1]), group: Number(fields[2]), started: fields[19] };
+    return { pid, state: fields[0], parent: Number(fields[1]), group: Number(fields[2]), started: fields[19] };
   } catch { return null; }
 }
 
