@@ -132,14 +132,29 @@ function findViewportAnchor(chatList) {
   return null;
 }
 
-export function withChatScrollAnchor(chatList, mutate) {
+export function withChatScrollAnchor(chatList, mutate, { mutatedEl = null } = {}) {
   const el = chatList && typeof chatList.scrollHeight === "number" ? chatList : null;
   const stickBottom = isChatPinnedToBottom(el);
-  const anchor = !stickBottom ? findViewportAnchor(el) : null;
+  const canMeasure = Boolean(el && typeof el.getBoundingClientRect === "function");
+  let mutatedAbove = false;
+  let beforeMutatedHeight = 0;
+  if (!stickBottom && canMeasure && mutatedEl && typeof mutatedEl.getBoundingClientRect === "function") {
+    const listTop = el.getBoundingClientRect().top;
+    const mr = mutatedEl.getBoundingClientRect();
+    // Compensate when an element starting above or straddling the viewport top changes height (including inside a long message)
+    if (mr.top <= listTop + 1) {
+      mutatedAbove = true;
+      beforeMutatedHeight = mr.height;
+    }
+  }
+  const anchor = !stickBottom && !mutatedAbove ? findViewportAnchor(el) : null;
   mutate();
   if (!el) return;
   if (stickBottom) {
     el.scrollTop = el.scrollHeight;
+  } else if (mutatedAbove && mutatedEl.isConnected) {
+    const delta = mutatedEl.getBoundingClientRect().height - beforeMutatedHeight;
+    if (Math.abs(delta) > 0.5) el.scrollTop += delta;
   } else if (anchor && anchor.node.isConnected) {
     const nextTop = anchor.node.getBoundingClientRect().top;
     const delta = nextTop - anchor.top;
@@ -252,6 +267,17 @@ export function initDesktopLayout() {
       });
     };
   }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("resize", () => {
+      const prefs = loadLayoutPrefs();
+      if (prefs.filePanelWidth) {
+        document.documentElement.style.setProperty(
+          "--file-panel-w",
+          `${clampFilePanelWidth(prefs.filePanelWidth, window.innerWidth || 1440, getEffectiveSidebarWidth())}px`
+        );
+      }
+    });
+  }
 }
 
 export function initKeyboardShortcuts({
@@ -295,6 +321,10 @@ export function initKeyboardShortcuts({
     }
 
     if (mod && !e.shiftKey && key === "b") {
+      if (e.repeat) {
+        e.preventDefault();
+        return;
+      }
       e.preventDefault();
       toggleSidebar();
       return;

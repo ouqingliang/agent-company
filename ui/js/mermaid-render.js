@@ -43,8 +43,8 @@ const ALLOWED_XMLNS_VALUES = new Set([
   "http://www.w3.org/1999/xlink",
 ]);
 const FORBIDDEN_SOURCE_PATTERNS = [
-  /^\s*---[ \t]*(?:\r?\n|$)/,
-  /@\{[^}]*["']?\bimg\b["']?\s*:/i,
+  /^\s*---[\s\u00A0\u3000]*(?:\r?\n|$)/,
+  /@\{[\s\S]*?(?:["']?\bimg\b["']?\s*:|\\|\/)/i,
   /<\s*(?:script|iframe|object|embed|link|meta|img|image|audio|video|source|form|input|button|textarea|select)\b/i,
   /\bon[a-z]+\s*=/i,
   /\b(?:javascript|vbscript|file)\s*:/i,
@@ -99,35 +99,63 @@ export function validateMermaidSource(source) {
   if (!raw.trim()) return { ok: false, reason: "图表内容为空" };
   for (const pat of FORBIDDEN_SOURCE_PATTERNS) {
     if (pat.test(raw)) {
-      return { ok: false, reason: "检测到不允许的外部资源、指令或 HTML 标签，已出于安全原因回退源码" };
+      return { ok: false, reason: "检测到不允许的外部资源、指令或 HTML 标签" };
     }
   }
   return { ok: true, reason: "" };
 }
 
-function sanitizeStyleText(cssText, scopeId = "") {
-  let out = String(cssText || "")
+function sanitizeDeclarations(cssText) {
+  return String(cssText || "")
     .replace(/@import\b[^;]*;?/gi, "")
     .replace(/url\s*\(\s*['"]?\s*(?!#)[^)]*\)/gi, "none")
     .replace(/expression\s*\([^)]*\)/gi, "none")
-    .replace(/\bposition\s*:\s*(?:fixed|absolute)/gi, "position:static")
-    .replace(/(^|[},])\s*(?:html|body|\*|:root)(?=\s*[{,:>])/gi, "$1 .ac-mermaid-blocked");
-  if (scopeId) {
-    const prefix = `#${scopeId}`;
-    out = out.replace(/(^|\})\s*([^{@}][^{}]*?)\s*\{/g, (full, close, selectors) => {
-      const scoped = selectors
-        .split(",")
-        .map((sel) => {
-          const s = sel.trim();
-          if (!s || s.startsWith(prefix)) return s;
-          return `${prefix} ${s}`;
-        })
-        .filter(Boolean)
-        .join(", ");
-      return `${close}${scoped}{`;
-    });
+    .replace(/\bposition\s*:\s*(?:fixed|absolute)/gi, "position:static");
+}
+
+function scopeSelectorList(selectorText, scopeId) {
+  const prefix = `#${scopeId}`;
+  const exactScope = new RegExp(`^#${scopeId}(?:[\\s>+~.:[#]|$)`);
+  return String(selectorText || "")
+    .split(",")
+    .map((raw) => {
+      const s = raw.trim();
+      if (!s) return "";
+      if (/^(?:html|body|\*|:root)(?:[\s>+~.:[#]|$)/i.test(s)) return "";
+      return exactScope.test(s) ? s : `${prefix} ${s}`;
+    })
+    .filter(Boolean)
+    .join(", ");
+}
+
+function sanitizeStyleText(cssText, scopeId = "") {
+  const cleaned = sanitizeDeclarations(cssText);
+  if (!scopeId) return "";
+  if (typeof CSSStyleSheet === "function") {
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(cleaned);
+      const emitRules = (ruleList) => {
+        const out = [];
+        for (const rule of [...ruleList]) {
+          if (rule.type === 1 && rule.selectorText) {
+            const scoped = scopeSelectorList(rule.selectorText, scopeId);
+            if (scoped) out.push(`${scoped}{${sanitizeDeclarations(rule.style?.cssText || "")}}`);
+          } else if (rule.type === 4 && rule.cssRules) {
+            const inner = emitRules(rule.cssRules);
+            if (inner) out.push(`@media ${rule.conditionText || rule.media?.mediaText || "all"}{${inner}}`);
+          } else if (rule.type === 12 && rule.cssRules) {
+            const inner = emitRules(rule.cssRules);
+            if (inner) out.push(`@supports ${rule.conditionText}{${inner}}`);
+          }
+        }
+        return out.join("");
+      };
+      return emitRules(sheet.cssRules);
+    } catch {}
   }
-  return out;
+  // If browser CSSStyleSheet parser is unavailable or fails, drop <style> safely rather than using fragile regex scoping.
+  return "";
 }
 
 function isSafeRefValue(val) {
@@ -147,7 +175,7 @@ function sanitizeElementAttrs(el) {
     } else if (name === "href" || name === "xlink:href") {
       if (!isSafeRefValue(val)) el.removeAttribute(attr.name);
     } else if (name === "style") {
-      el.setAttribute(attr.name, sanitizeStyleText(val));
+      el.setAttribute(attr.name, sanitizeDeclarations(val));
     } else if (/url\s*\(\s*['"]?\s*(?!#)/i.test(val) || /\/\//.test(val) || /javascript:|vbscript:|data:text\/html/i.test(val)) {
       el.removeAttribute(attr.name);
     }
@@ -174,7 +202,12 @@ export function sanitizeMermaidSvg(svgText) {
         continue;
       }
       if (tag === "style") {
-        child.textContent = sanitizeStyleText(child.textContent, scopeId);
+        const scopedCss = sanitizeStyleText(child.textContent, scopeId);
+        if (!scopedCss) {
+          child.remove();
+          continue;
+        }
+        child.textContent = scopedCss;
       }
       walk(child);
     }
@@ -217,10 +250,14 @@ function loadMermaid() {
 function showFallback(container, source, reason) {
   const stage = container.querySelector(".md-mermaid-stage") || container;
   const note = reason ? `<div class="md-mermaid-error">⚠️ Mermaid 图表渲染失败，已回退显示源码：${esc(reason)}</div>` : "";
-  withChatScrollAnchor(container?.closest?.("#chatList"), () => {
-    stage.innerHTML = `${note}<pre class="md-code-block md-mermaid-fallback"><code>${esc(source)}</code></pre>`;
-    container.dataset.mermaidState = "failed";
-  });
+  withChatScrollAnchor(
+    container?.closest?.("#chatList"),
+    () => {
+      stage.innerHTML = `${note}<pre class="md-code-block md-mermaid-fallback"><code>${esc(source)}</code></pre>`;
+      container.dataset.mermaidState = "failed";
+    },
+    { mutatedEl: container }
+  );
 }
 
 export function svgToDataUrl(svgHtml, theme = resolveMermaidTheme()) {
@@ -236,7 +273,7 @@ export function svgToDataUrl(svgHtml, theme = resolveMermaidTheme()) {
   } else {
     xml = xml.replace("<svg", `<svg style="background:${bg};"`);
   }
-  xml = xml.replace(/<(br|hr)(\s[^>]*)?(?<!\/)>/gi, "<$1$2/>");
+  xml = xml.replace(/<br(\s[^>]*)?(?<!\/)>/gi, "<br$1/>");
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`;
 }
 
@@ -288,18 +325,22 @@ export function renderMermaidBlocks(root = typeof document !== "undefined" ? doc
         const safeSvg = sanitizeMermaidSvg(result?.svg || "");
         if (!safeSvg) throw new Error("SVG 输出为空或未通过安全校验");
         const stage = el.querySelector(".md-mermaid-stage") || el;
-        withChatScrollAnchor(el?.closest?.("#chatList"), () => {
-          stage.innerHTML = `<div class="md-mermaid-svg-wrap">${safeSvg}</div><button type="button" class="sm md-mermaid-zoom" title="放大查看图表">⤢ 放大</button>`;
-          const zoomBtn = stage.querySelector(".md-mermaid-zoom");
-          if (zoomBtn) {
-            zoomBtn.onclick = (e) => {
-              e?.stopPropagation?.();
-              onZoomHandler?.(svgToDataUrl(safeSvg, theme), "Mermaid 图表预览");
-            };
-          }
-          el.dataset.mermaidRendered = key;
-          el.dataset.mermaidState = "ready";
-        });
+        withChatScrollAnchor(
+          el?.closest?.("#chatList"),
+          () => {
+            stage.innerHTML = `<div class="md-mermaid-svg-wrap">${safeSvg}</div><button type="button" class="sm md-mermaid-zoom" title="放大查看图表">⤢ 放大</button>`;
+            const zoomBtn = stage.querySelector(".md-mermaid-zoom");
+            if (zoomBtn) {
+              zoomBtn.onclick = (e) => {
+                e?.stopPropagation?.();
+                onZoomHandler?.(svgToDataUrl(safeSvg, theme), "Mermaid 图表预览");
+              };
+            }
+            el.dataset.mermaidRendered = key;
+            el.dataset.mermaidState = "ready";
+          },
+          { mutatedEl: el }
+        );
       } catch (err) {
         try {
           document.getElementById(`d${id}`)?.remove?.();
