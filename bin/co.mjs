@@ -157,9 +157,6 @@ const UNKNOWN_FLAG_HINTS = {
 };
 
 const BUILTIN_COMMANDS = new Set([
-  "help",
-  "--help",
-  "-h",
   "meeting",
   "org",
   "decide",
@@ -182,9 +179,14 @@ const BUILTIN_COMMANDS = new Set([
   "doc-lint",
 ]);
 
+function isOptionLike(arg) {
+  return typeof arg === "string" && (arg === "--" || (arg.startsWith("--") && arg.length > 2));
+}
+
 export function parseFlags(args, { jsonOutput = false } = {}) {
   const pos = [];
   const flags = {};
+  const missingValueFlags = new Set();
   let afterDoubleDash = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -222,20 +224,30 @@ export function parseFlags(args, { jsonOutput = false } = {}) {
     else if (a === "--json" && jsonOutput) flags.json = true;
     else if (VAL_FLAGS.has(a)) {
       const next = args[i + 1];
-      const value = next === undefined || ALL_KNOWN_FLAGS.has(next) ? "" : args[++i];
-      if (a === "--goal") continue; // Consume the retired flag so older launch scripts keep working.
+      const isMissingValue = next === undefined || isOptionLike(next);
+      if (a === "--goal") {
+        if (!isMissingValue) i++;
+        continue; // Consume the retired flag without swallowing following options.
+      }
       const key = a.slice(2);
+      const value = isMissingValue ? "" : args[++i];
       if (a === "--ref-file" || a === "--target-file" || a === "--lock") {
+        if (isMissingValue) throw new Error(`参数 ${a} 缺少值`);
         (flags[key] ??= []).push(...(value.includes(",") ? value.split(",").map((s) => s.trim()) : [value]));
+      } else if (isMissingValue) {
+        missingValueFlags.add(key);
+        flags[key] = "";
       } else {
+        if (missingValueFlags.has(key)) throw new Error(`参数 ${a} 缺少值`);
         flags[key] = value;
       }
-    } else if (typeof a === "string" && a.startsWith("--") && a.length > 2) {
+    } else if (isOptionLike(a)) {
       const eqIdx = a.indexOf("=");
       const flagName = eqIdx === -1 ? a : a.slice(0, eqIdx);
       if (eqIdx !== -1 && ALL_KNOWN_FLAGS.has(flagName)) {
+        const isBool = BOOL_FLAGS.has(flagName) || (flagName === "--json" && jsonOutput);
         throw new Error(
-          BOOL_FLAGS.has(flagName)
+          isBool
             ? `布尔参数 ${flagName} 不接受 "=" 赋值`
             : `参数 ${flagName} 不支持 "=" 写法，请改用 ${flagName} <值>`
         );
@@ -277,11 +289,11 @@ function printUsage() {
   co org                                                       查看全员状态与常驻会话
   ${decideListUsage}
   co decide "<title>" --context "<背景与建议>" [--options "A|B"]   (CEO 向老板发起确认)
-  co report "<正文>" [--title "<标题>"] [--file <path>] [--progress] (仅 CEO 向老板推送正式汇报或阶段短回执)
-  co delegate <roleId> "<task>" [--file <path>] [--ref-file <原件，可重复>] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--barrier <id>] [--new] [--async|--sync] [--wake|--no-wake] [--soft-timeout <d>] [--verify "<cmd>"]
+  co report ("<正文>" | --file <path>) [--title "<标题>"] [--progress] (仅 CEO 向老板推送正式汇报或阶段短回执)
+  co delegate <roleId> ("<task>" | --file <path>) [--ref-file <原件，可重复>] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--barrier <id>] [--new] [--async|--sync] [--wake|--no-wake] [--soft-timeout <d>] [--verify "<cmd>"]
   co review "<验收要求>" [--file <要求文件>] [--dir <目录>] [--diff <git范围>] [--ref-file <原件，可重复>] [--target-file <交付文件，可重复>] [--perspectives "视角1,视角2"] [--runtime <rt>] [--model <m>] [--timeout <秒>] [--tier fast|milestone]（取材时向标准错误输出任务 ID，放行退出 0，打回退出 2）
 ${meetingUsage}
-  co schedule add <roleId> "<task>" (--at ... | --in ... | --every ... | --daily HH:MM) [--when-file <path>] [--notify <roleId>] [--file <path>] [--title ...] [--dir <p>] [--session <id>] [--new] [--silent|--no-silent]
+  co schedule add <roleId> ("<task>" | --file <path>) (--at ... | --in ... | --every ... | --daily HH:MM) [--when-file <path>] [--notify <roleId>] [--title ...] [--dir <p>] [--session <id>] [--new] [--silent|--no-silent]
   co schedule list [--all | --status pending|fired|cancelled|failed]（默认活跃派单及内置周期） | get <id> | cancel <id>
   co batch --file <tasks.json> | --json '<json>' [--title "<批次标题>"] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--ref-file <默认原件，可重复>] [--mode all_or_any_fail|all_settled|each_done|first_hit] [--soft-timeout <d>] [--verify "<cmd>"]
   co barrier list | <barrierId> | create "<标题>" [--count <N>] [--mode ...] | seal <barrierId>
@@ -307,12 +319,16 @@ function readTextFile(file) {
   return fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
 }
 
-function resolveExclusiveContent(text, file, { trim = false, label = "位置参数正文" } = {}) {
+function assertFileFlag(file) {
   if (file !== undefined && !String(file).trim()) {
     throw new Error("--file 需要指定文件路径");
   }
+}
+
+function resolveExclusiveContent(text, file, { trim = false } = {}) {
+  assertFileFlag(file);
   if (String(text ?? "").trim() && file !== undefined) {
-    throw new Error(`--file 与${label}不能同时使用，请只保留其一`);
+    throw new Error("--file 与位置参数正文不能同时使用，请只保留其一");
   }
   if (file !== undefined) {
     const content = readTextFile(file);
@@ -502,9 +518,7 @@ try {
   }
 
   if (cmd === "batch") {
-    if (flags.file !== undefined && !String(flags.file).trim()) {
-      throw new Error("--file 需要指定文件路径");
-    }
+    assertFileFlag(flags.file);
     if (flags.json !== undefined && !String(flags.json).trim()) {
       throw new Error("--json 需要指定 JSON 内容");
     }
@@ -1015,28 +1029,31 @@ try {
     throw new Error('用法: co session list [roleId] [--all] | new <roleId> [reason] [--topic "<标题>"] | archive <sessionId> | unarchive <sessionId>');
   }
 
-  if (cmd === "mem" && pos[0] === "search") {
-    const params = new URLSearchParams({ q: pos.slice(1).join(" ") });
-    if (flags.scope !== undefined) params.set("scope", flags.scope);
-    if (flags.limit !== undefined) params.set("limit", flags.limit);
-    if (flags.includeArchive) params.set("includeArchive", "1");
-    const out = await req("GET", `/api/memory/search?${params}`);
-    if (flags.json) console.log(JSON.stringify(out));
-    else if (!out.results.length) console.log("没有找到匹配记录。");
-    else for (const hit of out.results) {
-      const statusTag = hit.status && hit.status !== "active"
-        ? `|${hit.status}${hit.supersededBy ? `->${hit.supersededBy}` : ""}`
-        : "";
-      console.log(`[${hit.scope}${statusTag}] ${hit.path}:${hit.line}\n  ${hit.snippet}`);
+  if (cmd === "mem") {
+    if (pos[0] === "search") {
+      const params = new URLSearchParams({ q: pos.slice(1).join(" ") });
+      if (flags.scope !== undefined) params.set("scope", flags.scope);
+      if (flags.limit !== undefined) params.set("limit", flags.limit);
+      if (flags.includeArchive) params.set("includeArchive", "1");
+      const out = await req("GET", `/api/memory/search?${params}`);
+      if (flags.json) console.log(JSON.stringify(out));
+      else if (!out.results.length) console.log("没有找到匹配记录。");
+      else for (const hit of out.results) {
+        const statusTag = hit.status && hit.status !== "active"
+          ? `|${hit.status}${hit.supersededBy ? `->${hit.supersededBy}` : ""}`
+          : "";
+        console.log(`[${hit.scope}${statusTag}] ${hit.path}:${hit.line}\n  ${hit.snippet}`);
+      }
+      process.exit(0);
     }
-    process.exit(0);
-  }
-  if (cmd === "mem" && pos[0] === "log") {
-    const text = pos.slice(1).join(" ").trim();
-    if (!text) throw new Error('用法: co mem log "<关键事实或经验>"');
-    const out = await req("POST", "/api/memory/journal", { roleId: flags.role || CALLER, text });
-    console.log(`已写入独立记忆仓 ${out.relPath}: ${out.line.trim()}`);
-    process.exit(0);
+    if (pos[0] === "log") {
+      const text = pos.slice(1).join(" ").trim();
+      if (!text) throw new Error('用法: co mem log "<关键事实或经验>"');
+      const out = await req("POST", "/api/memory/journal", { roleId: flags.role || CALLER, text });
+      console.log(`已写入独立记忆仓 ${out.relPath}: ${out.line.trim()}`);
+      process.exit(0);
+    }
+    throw new Error('用法: co mem search "<关键词>" | log "<关键事实或经验>"');
   }
 
   if (cmd === "role") {
@@ -1104,7 +1121,7 @@ try {
   if (cmd === "review") {
     if (flags.runtime !== undefined && !flags.runtime.trim()) throw new Error("--runtime 不能为空");
     if (flags.model !== undefined && !flags.model.trim()) throw new Error("--model 不能为空");
-    if (flags.file !== undefined && !String(flags.file).trim()) throw new Error("--file 需要指定文件路径");
+    assertFileFlag(flags.file);
     const requirement = [pos.join(" "), flags.file && readTextFile(flags.file)].filter(Boolean).join("\n\n").trim();
     const out = await req("POST", "/api/internal/review", {
       callerRole: CALLER, requirement, tier: flags.tier, cwd: flags.dir || process.cwd(), callerCwd: process.cwd(), diffRange: flags.diff,
@@ -1128,8 +1145,12 @@ try {
       }
       maxChars = parsed;
     }
-    if (flags.file !== undefined && !String(flags.file).trim()) {
-      throw new Error("--file 需要指定文件路径");
+    assertFileFlag(flags.file);
+    if (flags.text !== undefined && !String(flags.text).trim()) {
+      throw new Error("--text 需要指定正文内容");
+    }
+    if (pos.length > 1) {
+      throw new Error(`用法: ${docLintUsage}`);
     }
     const inputSources = [flags.text !== undefined, flags.file !== undefined, Boolean(pos[0])].filter(Boolean).length;
     if (inputSources > 1) {
@@ -1159,6 +1180,8 @@ try {
     if (flags.json) console.log(JSON.stringify(result, null, 2));
     else console.log(formatDocLintReport(result, { source }));
     process.exitCode = result.ok ? 0 : 2;
+  } else {
+    throw new Error(`未知子命令: ${cmd}`);
   }
 } catch (err) {
   console.error(`[co error] ${err.message}`);

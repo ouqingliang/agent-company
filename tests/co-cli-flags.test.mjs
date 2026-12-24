@@ -45,6 +45,15 @@ test("parseFlags rejects unknown flags with hints and rejects '=' syntax on know
   assert.throws(() => parseFlags(["dev", "--bogus"]), /^Error: 未知参数: --bogus$/);
   assert.throws(() => parseFlags(["dev", "--dir=/tmp"]), /参数 --dir 不支持 "=" 写法，请改用 --dir <值>/);
   assert.throws(() => parseFlags(["dev", "--async=true"]), /布尔参数 --async 不接受 "=" 赋值/);
+  assert.throws(() => parseFlags(["--json=true"], { jsonOutput: true }), /布尔参数 --json 不接受 "=" 赋值/);
+  assert.throws(() => parseFlags(["--json=[]"], { jsonOutput: false }), /参数 --json 不支持 "=" 写法，请改用 --json <值>/);
+  assert.throws(() => parseFlags(["dev", "--goal", "--bg", "--file", "task.md"]), /未知参数: --bg（请改用 --async）/);
+  assert.throws(() => parseFlags(["--text", "--bg"]), /未知参数: --bg（请改用 --async）/);
+  assert.throws(() => parseFlags(["--text", "--async=true"]), /布尔参数 --async 不接受 "=" 赋值/);
+  assert.throws(() => parseFlags(["--file", "--file", "a.md"]), /参数 --file 缺少值/);
+  assert.throws(() => parseFlags(["--text", "--text", "hi"]), /参数 --text 缺少值/);
+  assert.throws(() => parseFlags(["--ref-file", "--file", "a.md"]), /参数 --ref-file 缺少值/);
+  assert.deepEqual(parseFlags(["--file", "--", "--literal"]), { pos: ["--literal"], flags: { file: "" } });
 });
 
 test("parseFlags supports '--' separator and preserves negative numbers, stdin '-', and legacy flags", () => {
@@ -102,9 +111,20 @@ test("CLI rejects unknown flags and --file/positional conflicts across subcomman
   await expectCoError(["review", "要求", "--file"], /--file 需要指定文件路径/, env);
   await expectCoError(["doc-lint", "--file", taskFile, taskFile], /--text、--file 与位置参数路径不能同时使用/, env);
   await expectCoError(["doc-lint", "--text", "hi", "--file", taskFile], /--text、--file 与位置参数路径不能同时使用/, env);
+  await expectCoError(["doc-lint", "--text", "hi", taskFile], /--text、--file 与位置参数路径不能同时使用/, env);
+  await expectCoError(["doc-lint", "--text"], /--text 需要指定正文内容/, env);
+  await expectCoError(["doc-lint", "--text", "   "], /--text 需要指定正文内容/, env);
+  await expectCoError(["doc-lint", "--text", "--bg"], /未知参数: --bg（请改用 --async）/, env);
+  await expectCoError(["doc-lint", "--text", "--async=true"], /布尔参数 --async 不接受 "=" 赋值/, env);
+  await expectCoError(["doc-lint", "--file", "--", "--literal"], /--file 需要指定文件路径/, env);
+  await expectCoError(["doc-lint", "--file", "--file", taskFile], /参数 --file 缺少值/, env);
+  await expectCoError(["doc-lint", "--json=true", taskFile], /布尔参数 --json 不接受 "=" 赋值/, env);
+  await expectCoError(["doc-lint", taskFile, jsonFile], /用法: co doc-lint/, env);
   await expectCoError(["doc-lint", "--file"], /--file 需要指定文件路径/, env);
+  await expectCoError(["mem"], /用法: co mem/, env);
+  await expectCoError(["mem", "typo"], /用法: co mem/, env);
 
-  // Extension command still receives arbitrary unknown flags verbatim
+  // Extension command still receives arbitrary unknown flags verbatim and preserves exit status
   const toolsDir = path.join(dir, "tools");
   fs.mkdirSync(toolsDir, { recursive: true });
   fs.writeFileSync(
@@ -112,15 +132,23 @@ test("CLI rejects unknown flags and --file/positional conflicts across subcomman
     "console.log(JSON.stringify(process.argv.slice(2)));\n",
     "utf8"
   );
-  const ext = await runCo(["custom-ext", "--cwd", "/x", "--bg"], env);
-  assert.deepEqual(JSON.parse(ext.stdout), ["--cwd", "/x", "--bg"]);
+  const ext = await runCo(["custom-ext", "--cwd", "/x", "--bg", "--help", "--", "--x=y"], env);
+  assert.deepEqual(JSON.parse(ext.stdout), ["--cwd", "/x", "--bg", "--help", "--", "--x=y"]);
+
+  fs.writeFileSync(path.join(toolsDir, "co-custom-fail.mjs"), "process.exit(7);\n", "utf8");
+  await assert.rejects(runCo(["custom-fail", "--flag"], env), (err) => {
+    assert.equal(err.code, 7);
+    return true;
+  });
 });
 
-test("CLI sends --file content intact for delegate and keeps combining requirement + --file for review", async (t) => {
+test("CLI sends --file content intact for delegate/report/schedule/batch and keeps combining requirement + --file for review", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "co-cli-ok-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const taskFile = path.join(dir, "task.md");
+  const jsonFile = path.join(dir, "batch.json");
   fs.writeFileSync(taskFile, "完整文件任务正文\n第二行", "utf8");
+  fs.writeFileSync(jsonFile, JSON.stringify([{ toRole: "dev", description: "batch-item" }]), "utf8");
 
   const requests = [];
   const srv = http.createServer((req, res) => {
@@ -131,6 +159,12 @@ test("CLI sends --file content intact for delegate and keeps combining requireme
       res.writeHead(200, { "Content-Type": "application/json" });
       if (req.url === "/api/internal/delegate") {
         res.end(JSON.stringify({ async: true, toRole: "dev", taskId: "task-1", status: "queued" }));
+      } else if (req.url === "/api/ceo/report") {
+        res.end(JSON.stringify({ message: { id: 1 } }));
+      } else if (req.url === "/api/schedules") {
+        res.end(JSON.stringify({ job: { id: "sched-1", from_role: "platform-lead", to_role: "dev", schedule_type: "once", run_at: "2026-12-25T00:00:00Z" } }));
+      } else if (req.url === "/api/internal/delegate-batch") {
+        res.end(JSON.stringify({ barrierId: "bar-1", barrier: { trigger_mode: "all_settled" }, tasks: [{ taskId: "t1", toRole: "dev", title: "x" }] }));
       } else {
         res.end(JSON.stringify({ verdict: "PASS", taskId: "rev-1", passed: true, reviews: [] }));
       }
@@ -147,7 +181,19 @@ test("CLI sends --file content intact for delegate and keeps combining requireme
   assert.equal(requests[0].body.cwd, path.resolve(dir));
   assert.equal(requests[0].body.async, true);
 
+  await runCo(["report", "--file", taskFile], env);
+  assert.equal(requests[1].url, "/api/ceo/report");
+  assert.equal(requests[1].body.content, "完整文件任务正文\n第二行");
+
+  await runCo(["schedule", "add", "dev", "--file", taskFile, "--in", "5m"], env);
+  assert.equal(requests[2].url, "/api/schedules");
+  assert.equal(requests[2].body.description, "完整文件任务正文\n第二行");
+
+  await runCo(["batch", "--file", jsonFile], env);
+  assert.equal(requests[3].url, "/api/internal/delegate-batch");
+  assert.deepEqual(requests[3].body.tasks, [{ toRole: "dev", description: "batch-item" }]);
+
   await runCo(["review", "内联要求", "--file", taskFile, "--dir", dir], env);
-  assert.equal(requests[1].url, "/api/internal/review");
-  assert.equal(requests[1].body.requirement, "内联要求\n\n完整文件任务正文\n第二行");
+  assert.equal(requests[4].url, "/api/internal/review");
+  assert.equal(requests[4].body.requirement, "内联要求\n\n完整文件任务正文\n第二行");
 });
