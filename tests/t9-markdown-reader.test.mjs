@@ -817,6 +817,8 @@ test("T9-8. Offline Mermaid rendering contract, strict security mode, SVG saniti
 
   // Source pre-validation blocks external resources (incl. relative/protocol-relative img nodes, frontmatter config), directives & dangerous HTML before mermaid.render()
   assert.equal(validateMermaidSource('flowchart LR\n  A["OK<br/>换行"] --> B').ok, true);
+  assert.equal(validateMermaidSource('flowchart LR\n  A@{ shape: rect } --> B["入口<br/>SSO"]').ok, true);
+  assert.equal(validateMermaidSource('flowchart LR\n  A@{ shape: rect }\n  A --> B\n  %% a/b').ok, true);
   for (const unsafe of [
     'flowchart LR\n  A["<img src=https://evil.example/x.png>"]',
     'flowchart LR\n  A["<image href=https://evil.example/x.png/>"]',

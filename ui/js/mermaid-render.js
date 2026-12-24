@@ -43,8 +43,8 @@ const ALLOWED_XMLNS_VALUES = new Set([
   "http://www.w3.org/1999/xlink",
 ]);
 const FORBIDDEN_SOURCE_PATTERNS = [
-  /^\s*---[\s\u00A0\u3000]*(?:\r?\n|$)/,
-  /@\{[\s\S]*?(?:["']?\bimg\b["']?\s*:|\\|\/)/i,
+  /^\s*---\s*(?:\r?\n|$)/,
+  /@\{[^}]*(?:["']?\bimg\b["']?\s*:|\\|\/)/i,
   /<\s*(?:script|iframe|object|embed|link|meta|img|image|audio|video|source|form|input|button|textarea|select)\b/i,
   /\bon[a-z]+\s*=/i,
   /\b(?:javascript|vbscript|file)\s*:/i,
@@ -54,6 +54,8 @@ const FORBIDDEN_SOURCE_PATTERNS = [
   /\burl\s*\(\s*['"]?\s*(?!#)/i,
   /%%\s*\{[\s\S]*?\}\s*%%/,
 ];
+const MAX_SVG_CACHE = 64;
+const renderedSvgCache = new Map();
 
 let mermaidLoadPromise = null;
 let initializedTheme = null;
@@ -115,14 +117,16 @@ function sanitizeDeclarations(cssText) {
 
 function scopeSelectorList(selectorText, scopeId) {
   const prefix = `#${scopeId}`;
-  const exactScope = new RegExp(`^#${scopeId}(?:[\\s>+~.:[#]|$)`);
+  const siblingEscape = new RegExp(`^#${scopeId}\\s*[+~]`);
+  const exactDescendant = new RegExp(`^#${scopeId}(?:[\\s>.:[#]|$)`);
   return String(selectorText || "")
     .split(",")
     .map((raw) => {
       const s = raw.trim();
       if (!s) return "";
       if (/^(?:html|body|\*|:root)(?:[\s>+~.:[#]|$)/i.test(s)) return "";
-      return exactScope.test(s) ? s : `${prefix} ${s}`;
+      if (siblingEscape.test(s)) return "";
+      return exactDescendant.test(s) ? s : `${prefix} ${s}`;
     })
     .filter(Boolean)
     .join(", ");
@@ -277,6 +281,46 @@ export function svgToDataUrl(svgHtml, theme = resolveMermaidTheme()) {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`;
 }
 
+function mountSvgIntoStage(el, safeSvg, key, theme) {
+  const stage = el.querySelector(".md-mermaid-stage") || el;
+  stage.innerHTML = `<div class="md-mermaid-svg-wrap">${safeSvg}</div><button type="button" class="sm md-mermaid-zoom" title="放大查看图表">⤢ 放大</button>`;
+  const zoomBtn = stage.querySelector(".md-mermaid-zoom");
+  if (zoomBtn) {
+    zoomBtn.onclick = (e) => {
+      e?.stopPropagation?.();
+      onZoomHandler?.(svgToDataUrl(safeSvg, theme), "Mermaid 图表预览");
+    };
+  }
+  el.dataset.mermaidRendered = key;
+  el.dataset.mermaidState = "ready";
+}
+
+function cacheRenderedSvg(key, safeSvg) {
+  if (renderedSvgCache.size >= MAX_SVG_CACHE) {
+    const oldest = renderedSvgCache.keys().next().value;
+    renderedSvgCache.delete(oldest);
+  }
+  renderedSvgCache.set(key, safeSvg);
+}
+
+// Synchronously restores already-rendered SVGs after chatList innerHTML rebuild so scroll height stays identical
+// and scrollTop is never double-compensated.
+export function hydrateCachedMermaid(root = typeof document !== "undefined" ? document : null) {
+  if (!root || typeof root.querySelectorAll !== "function") return 0;
+  const theme = resolveMermaidTheme();
+  let restored = 0;
+  for (const el of root.querySelectorAll(".md-mermaid[data-mermaid-source]")) {
+    const source = el.dataset.mermaidSource || "";
+    const key = `${theme}:${hashSource(source)}`;
+    if (el.dataset.mermaidRendered === key) continue;
+    const cached = renderedSvgCache.get(key);
+    if (!cached) continue;
+    mountSvgIntoStage(el, cached, key, theme);
+    restored += 1;
+  }
+  return restored;
+}
+
 export function renderMermaidBlocks(root = typeof document !== "undefined" ? document : null) {
   if (!root || typeof root.querySelectorAll !== "function") return Promise.resolve();
   const blocks = [...root.querySelectorAll(".md-mermaid[data-mermaid-source]")];
@@ -319,26 +363,25 @@ export function renderMermaidBlocks(root = typeof document !== "undefined" ? doc
         continue;
       }
 
+      const cached = renderedSvgCache.get(key);
+      if (cached) {
+        withChatScrollAnchor(
+          el?.closest?.("#chatList"),
+          () => mountSvgIntoStage(el, cached, key, theme),
+          { mutatedEl: el }
+        );
+        continue;
+      }
+
       const id = `ac_mermaid_${Date.now().toString(36)}_${++renderSeq}`;
       try {
         const result = await mermaid.render(id, source);
         const safeSvg = sanitizeMermaidSvg(result?.svg || "");
         if (!safeSvg) throw new Error("SVG 输出为空或未通过安全校验");
-        const stage = el.querySelector(".md-mermaid-stage") || el;
+        cacheRenderedSvg(key, safeSvg);
         withChatScrollAnchor(
           el?.closest?.("#chatList"),
-          () => {
-            stage.innerHTML = `<div class="md-mermaid-svg-wrap">${safeSvg}</div><button type="button" class="sm md-mermaid-zoom" title="放大查看图表">⤢ 放大</button>`;
-            const zoomBtn = stage.querySelector(".md-mermaid-zoom");
-            if (zoomBtn) {
-              zoomBtn.onclick = (e) => {
-                e?.stopPropagation?.();
-                onZoomHandler?.(svgToDataUrl(safeSvg, theme), "Mermaid 图表预览");
-              };
-            }
-            el.dataset.mermaidRendered = key;
-            el.dataset.mermaidState = "ready";
-          },
+          () => mountSvgIntoStage(el, safeSvg, key, theme),
           { mutatedEl: el }
         );
       } catch (err) {

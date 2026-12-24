@@ -2,6 +2,7 @@ import { store } from "../store.js";
 import { esc, renderMarkdown } from "../markdown.js";
 import { api } from "../api.js";
 import { isChatPinnedToBottom, showToast, showConfirm } from "../desktop-ux.js";
+import { hydrateCachedMermaid } from "../mermaid-render.js";
 
 const decisionButtons = ".dec-opt, .dec-submit";
 const submittingDecisions = new Set();
@@ -829,6 +830,7 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
   };
   const list = document.getElementById("chatList");
   if (list) {
+    hydrateCachedMermaid(list);
     if (prevList && (prepended || !wasPinned)) {
       list.scrollTop = Math.max(0, prevScrollTop + (prepended ? list.scrollHeight - prevScrollHeight : 0));
     } else {

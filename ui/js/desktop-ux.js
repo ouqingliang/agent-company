@@ -187,15 +187,20 @@ function getEffectiveSidebarWidth() {
   return sidebar?.getBoundingClientRect?.().width || 0;
 }
 
+function syncFilePanelWidthPref(prefs = loadLayoutPrefs()) {
+  if (!prefs.filePanelWidth) return;
+  const vpW = typeof window !== "undefined" ? window.innerWidth : 1440;
+  document.documentElement.style.setProperty(
+    "--file-panel-w",
+    `${clampFilePanelWidth(prefs.filePanelWidth, vpW, getEffectiveSidebarWidth())}px`
+  );
+}
+
 export function applyLayoutPrefs() {
   const prefs = loadLayoutPrefs();
-  const root = document.documentElement;
-  if (prefs.sidebarWidth) root.style.setProperty("--sidebar-w", `${prefs.sidebarWidth}px`);
+  if (prefs.sidebarWidth) document.documentElement.style.setProperty("--sidebar-w", `${prefs.sidebarWidth}px`);
   document.body.classList.toggle("sidebar-collapsed", Boolean(prefs.sidebarCollapsed));
-  if (prefs.filePanelWidth) {
-    const vpW = typeof window !== "undefined" ? window.innerWidth : 1440;
-    root.style.setProperty("--file-panel-w", `${clampFilePanelWidth(prefs.filePanelWidth, vpW, getEffectiveSidebarWidth())}px`);
-  }
+  syncFilePanelWidthPref(prefs);
 }
 
 export function toggleSidebar() {
@@ -268,15 +273,7 @@ export function initDesktopLayout() {
     };
   }
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-    window.addEventListener("resize", () => {
-      const prefs = loadLayoutPrefs();
-      if (prefs.filePanelWidth) {
-        document.documentElement.style.setProperty(
-          "--file-panel-w",
-          `${clampFilePanelWidth(prefs.filePanelWidth, window.innerWidth || 1440, getEffectiveSidebarWidth())}px`
-        );
-      }
-    });
+    window.addEventListener("resize", () => syncFilePanelWidthPref());
   }
 }
 
@@ -321,12 +318,8 @@ export function initKeyboardShortcuts({
     }
 
     if (mod && !e.shiftKey && key === "b") {
-      if (e.repeat) {
-        e.preventDefault();
-        return;
-      }
       e.preventDefault();
-      toggleSidebar();
+      if (!e.repeat) toggleSidebar();
       return;
     }
     if (mod && e.shiftKey && key === "c") {
