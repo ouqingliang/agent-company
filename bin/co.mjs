@@ -180,13 +180,28 @@ const BUILTIN_COMMANDS = new Set([
 ]);
 
 function isOptionLike(arg) {
-  return typeof arg === "string" && (arg === "--" || (arg.startsWith("--") && arg.length > 2));
+  return typeof arg === "string" && (ALL_KNOWN_FLAGS.has(arg) || arg.startsWith("--"));
+}
+
+function firstPositional(args) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") return args[i + 1] || "";
+    if (BOOL_FLAGS.has(a) || a === "--interrupt") continue;
+    if (VAL_FLAGS.has(a)) {
+      if (args[i + 1] !== undefined && !isOptionLike(args[i + 1])) i++;
+      continue;
+    }
+    if (isOptionLike(a)) continue;
+    return a;
+  }
+  return "";
 }
 
 export function parseFlags(args, { jsonOutput = false } = {}) {
   const pos = [];
   const flags = {};
-  const missingValueFlags = new Set();
+  const blankOrMissingFlags = new Set();
   let afterDoubleDash = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -235,10 +250,14 @@ export function parseFlags(args, { jsonOutput = false } = {}) {
         if (isMissingValue) throw new Error(`参数 ${a} 缺少值`);
         (flags[key] ??= []).push(...(value.includes(",") ? value.split(",").map((s) => s.trim()) : [value]));
       } else if (isMissingValue) {
-        missingValueFlags.add(key);
+        if (key in flags) throw new Error(`参数 ${a} 缺少值`);
+        blankOrMissingFlags.add(key);
         flags[key] = "";
+      } else if (!String(value).trim()) {
+        blankOrMissingFlags.add(key);
+        flags[key] = value;
       } else {
-        if (missingValueFlags.has(key)) throw new Error(`参数 ${a} 缺少值`);
+        if (blankOrMissingFlags.has(key)) throw new Error(`参数 ${a} 缺少值或为空`);
         flags[key] = value;
       }
     } else if (isOptionLike(a)) {
@@ -281,6 +300,9 @@ const isCliEntry =
 
 const docLintUsage = 'co doc-lint [<文件>|-] [--file <文件>] [--text "<正文>"] [--external] [--allow-long] [--max-chars 4500] [--json]';
 const decideListUsage = "co decide list [--pending|--status pending|confirmed|dismissed] [--limit N] [--json]";
+const reportUsage = 'co report ("<正文>" | --file <path>) [--title "<标题>"] [--progress]';
+const delegateUsage = 'co delegate <roleId> ("<task>" | --file <path>) [--ref-file <原件，可重复>] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--barrier <id>] [--new] [--async|--sync] [--wake|--no-wake] [--soft-timeout <d>] [--verify "<cmd>"]';
+const scheduleAddUsage = 'co schedule add <roleId> ("<task>" | --file <path>) (--at ... | --in ... | --every ... | --daily HH:MM) [--when-file <path>] [--notify <roleId>] [--title ...] [--dir <p>] [--session <id>] [--new] [--silent|--no-silent]';
 const meetingUsage = `  co meeting start "<议题>" --participants "岗位:视角,岗位" [--host <岗位>] [--temp-experts "专家,专家"] [--rounds 2] [--ref-file <路径>] [--dir <目录>] [--sync]
   co meeting list [--status <状态>] | show <id> | say <id> "<发言>" [--interject] | close <id> | abort <id>`;
 
@@ -289,11 +311,11 @@ function printUsage() {
   co org                                                       查看全员状态与常驻会话
   ${decideListUsage}
   co decide "<title>" --context "<背景与建议>" [--options "A|B"]   (CEO 向老板发起确认)
-  co report ("<正文>" | --file <path>) [--title "<标题>"] [--progress] (仅 CEO 向老板推送正式汇报或阶段短回执)
-  co delegate <roleId> ("<task>" | --file <path>) [--ref-file <原件，可重复>] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--barrier <id>] [--new] [--async|--sync] [--wake|--no-wake] [--soft-timeout <d>] [--verify "<cmd>"]
+  ${reportUsage} (仅 CEO 向老板推送正式汇报或阶段短回执)
+  ${delegateUsage}
   co review "<验收要求>" [--file <要求文件>] [--dir <目录>] [--diff <git范围>] [--ref-file <原件，可重复>] [--target-file <交付文件，可重复>] [--perspectives "视角1,视角2"] [--runtime <rt>] [--model <m>] [--timeout <秒>] [--tier fast|milestone]（取材时向标准错误输出任务 ID，放行退出 0，打回退出 2）
 ${meetingUsage}
-  co schedule add <roleId> ("<task>" | --file <path>) (--at ... | --in ... | --every ... | --daily HH:MM) [--when-file <path>] [--notify <roleId>] [--title ...] [--dir <p>] [--session <id>] [--new] [--silent|--no-silent]
+  ${scheduleAddUsage}
   co schedule list [--all | --status pending|fired|cancelled|failed]（默认活跃派单及内置周期） | get <id> | cancel <id>
   co batch --file <tasks.json> | --json '<json>' [--title "<批次标题>"] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--ref-file <默认原件，可重复>] [--mode all_or_any_fail|all_settled|each_done|first_hit] [--soft-timeout <d>] [--verify "<cmd>"]
   co barrier list | <barrierId> | create "<标题>" [--count <N>] [--mode ...] | seal <barrierId>
@@ -372,11 +394,12 @@ try {
     }
     throw new Error(`未知子命令: ${cmd}`);
   }
+  const subCmd = cmd === "mem" || cmd === "decide" || cmd === "task" ? firstPositional(rest) : "";
   const { pos, flags } = parseFlags(rest, {
     jsonOutput:
-      (cmd === "mem" && rest[0] === "search") ||
-      (cmd === "decide" && rest[0] === "list") ||
-      (cmd === "task" && ["children", "mine"].includes(rest[0])) ||
+      (cmd === "mem" && subCmd === "search") ||
+      (cmd === "decide" && subCmd === "list") ||
+      (cmd === "task" && ["children", "mine"].includes(subCmd)) ||
       cmd === "abort" ||
       cmd === "doc-lint",
   });
@@ -452,7 +475,7 @@ try {
   if (cmd === "report") {
     const content = resolveExclusiveContent(pos.join(" "), flags.file);
     if (!content.trim()) {
-      throw new Error('用法: co report "<正文>" [--title "<标题>"] [--file <路径>] [--progress]');
+      throw new Error(`用法: ${reportUsage}`);
     }
     const out = await req("POST", "/api/ceo/report", {
       content,
@@ -471,7 +494,7 @@ try {
     const [to, ...msgParts] = pos;
     const description = resolveExclusiveContent(msgParts.join(" ").trim(), flags.file, { trim: true });
     if (!to || !description) {
-      throw new Error('用法: co delegate <roleId> "<任务>" [--file <文件>] [--dir <目录>] [--barrier <id>] [--new] [--async|--sync] [--wake|--no-wake] [--soft-timeout <d>]');
+      throw new Error(`用法: ${delegateUsage}`);
     }
     const barrierId = flags.barrier || null;
     // Company roles (CEO & T2 leads) default to async + auto-wake so managers never block waiting on subordinate work;
@@ -654,9 +677,7 @@ try {
       const [toRole, ...msgParts] = pos.slice(1);
       const description = resolveExclusiveContent(msgParts.join(" ").trim(), flags.file, { trim: true });
       if (!toRole || !description) {
-        throw new Error(
-          '用法: co schedule add <roleId> "<任务>" (--at ... | --in ... | --every ... | --daily HH:MM) [--when-file <path>] [--notify <roleId>] [--file <path>] [--title ...] [--dir <p>] [--new] [--silent|--no-silent]'
-        );
+        throw new Error(`用法: ${scheduleAddUsage}`);
       }
       const resolvedDir = delegationCwd(flags.dir);
       let watchFile;
@@ -1122,7 +1143,10 @@ try {
     if (flags.runtime !== undefined && !flags.runtime.trim()) throw new Error("--runtime 不能为空");
     if (flags.model !== undefined && !flags.model.trim()) throw new Error("--model 不能为空");
     assertFileFlag(flags.file);
-    const requirement = [pos.join(" "), flags.file && readTextFile(flags.file)].filter(Boolean).join("\n\n").trim();
+    const requirement = [pos.join(" "), flags.file !== undefined ? readTextFile(flags.file) : null]
+      .filter(Boolean)
+      .join("\n\n")
+      .trim();
     const out = await req("POST", "/api/internal/review", {
       callerRole: CALLER, requirement, tier: flags.tier, cwd: flags.dir || process.cwd(), callerCwd: process.cwd(), diffRange: flags.diff,
       refFiles: flags["ref-file"], targetFiles: flags["target-file"], perspectives: flags.perspectives,

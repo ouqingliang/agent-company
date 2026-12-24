@@ -53,6 +53,13 @@ test("parseFlags rejects unknown flags with hints and rejects '=' syntax on know
   assert.throws(() => parseFlags(["--file", "--file", "a.md"]), /参数 --file 缺少值/);
   assert.throws(() => parseFlags(["--text", "--text", "hi"]), /参数 --text 缺少值/);
   assert.throws(() => parseFlags(["--ref-file", "--file", "a.md"]), /参数 --ref-file 缺少值/);
+  assert.throws(() => parseFlags(["--text", "", "--text", "hi"]), /参数 --text 缺少值或为空/);
+  assert.throws(() => parseFlags(["--text", "   ", "--text", "hi"]), /参数 --text 缺少值或为空/);
+  assert.throws(() => parseFlags(["--file", "", "--file", "a.md"]), /参数 --file 缺少值或为空/);
+  assert.throws(() => parseFlags(["正文", "--title", "--title"]), /参数 --title 缺少值/);
+  assert.deepEqual(parseFlags(["正文", "--goal", "-h"]), { pos: ["正文"], flags: { help: true } });
+  assert.deepEqual(parseFlags(["dev", "任务", "--title", "-h"]), { pos: ["dev", "任务"], flags: { title: "", help: true } });
+  assert.deepEqual(parseFlags(["--text", "-h"]), { pos: [], flags: { text: "", help: true } });
   assert.deepEqual(parseFlags(["--file", "--", "--literal"]), { pos: ["--literal"], flags: { file: "" } });
 });
 
@@ -118,11 +125,26 @@ test("CLI rejects unknown flags and --file/positional conflicts across subcomman
   await expectCoError(["doc-lint", "--text", "--async=true"], /布尔参数 --async 不接受 "=" 赋值/, env);
   await expectCoError(["doc-lint", "--file", "--", "--literal"], /--file 需要指定文件路径/, env);
   await expectCoError(["doc-lint", "--file", "--file", taskFile], /参数 --file 缺少值/, env);
+  await expectCoError(["doc-lint", "--file", "", "--file", taskFile], /参数 --file 缺少值或为空/, env);
+  await expectCoError(["doc-lint", "--text", "", "--text", "hi"], /参数 --text 缺少值或为空/, env);
+  await expectCoError(["doc-lint", "--text", "   ", "--text", "hi"], /参数 --text 缺少值或为空/, env);
+  await expectCoError(["report", "正文", "--title", "--title"], /参数 --title 缺少值/, env);
   await expectCoError(["doc-lint", "--json=true", taskFile], /布尔参数 --json 不接受 "=" 赋值/, env);
+  await expectCoError(["mem", "--scope", "all", "search", "q", "--json=true"], /布尔参数 --json 不接受 "=" 赋值/, env);
   await expectCoError(["doc-lint", taskFile, jsonFile], /用法: co doc-lint/, env);
   await expectCoError(["doc-lint", "--file"], /--file 需要指定文件路径/, env);
   await expectCoError(["mem"], /用法: co mem/, env);
   await expectCoError(["mem", "typo"], /用法: co mem/, env);
+
+  // Known short option '-h' must never be swallowed by preceding value flags
+  for (const helpArgs of [
+    ["report", "正文", "--goal", "-h"],
+    ["delegate", "dev", "任务", "--title", "-h"],
+    ["doc-lint", "--text", "-h"],
+  ]) {
+    const res = await runCo(helpArgs, env);
+    assert.match(res.stdout, /^Usage:/, `expected Usage help for ${helpArgs.join(" ")}`);
+  }
 
   // Extension command still receives arbitrary unknown flags verbatim and preserves exit status
   const toolsDir = path.join(dir, "tools");
@@ -165,6 +187,8 @@ test("CLI sends --file content intact for delegate/report/schedule/batch and kee
         res.end(JSON.stringify({ job: { id: "sched-1", from_role: "platform-lead", to_role: "dev", schedule_type: "once", run_at: "2026-12-25T00:00:00Z" } }));
       } else if (req.url === "/api/internal/delegate-batch") {
         res.end(JSON.stringify({ barrierId: "bar-1", barrier: { trigger_mode: "all_settled" }, tasks: [{ taskId: "t1", toRole: "dev", title: "x" }] }));
+      } else if (req.url.startsWith("/api/memory/search")) {
+        res.end(JSON.stringify({ results: [] }));
       } else {
         res.end(JSON.stringify({ verdict: "PASS", taskId: "rev-1", passed: true, reviews: [] }));
       }
@@ -196,4 +220,7 @@ test("CLI sends --file content intact for delegate/report/schedule/batch and kee
   await runCo(["review", "内联要求", "--file", taskFile, "--dir", dir], env);
   assert.equal(requests[4].url, "/api/internal/review");
   assert.equal(requests[4].body.requirement, "内联要求\n\n完整文件任务正文\n第二行");
+
+  await runCo(["mem", "--scope", "all", "search", "--json", "keyword"], env);
+  assert.equal(requests[5].url, "/api/memory/search?q=keyword&scope=all");
 });
