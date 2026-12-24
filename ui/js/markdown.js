@@ -1,4 +1,4 @@
-import { fencedCode, inlineCode, localFileLinkPath, markdownLinks } from "../../src/shared/markdown-links.mjs";
+import { fencedCodeWithLang, inlineCode, localFileLinkPath, markdownLinks } from "../../src/shared/markdown-links.mjs";
 
 export function esc(str) {
   return String(str ?? "")
@@ -182,9 +182,16 @@ export function renderMarkdown(raw, { baseDir = "" } = {}) {
   let text = esc(raw || "").replace(/\r\n/g, "\n");
 
   const fencedBlocks = [];
-  text = text.replace(fencedCode, (_, code) => {
+  text = text.replace(fencedCodeWithLang, (_, lang, code) => {
     const idx = fencedBlocks.length;
-    fencedBlocks.push(`<pre class="md-code-block"><code>${code.replace(/\n$/, "")}</code></pre>`);
+    const cleanCode = code.replace(/\n$/, "");
+    if (String(lang || "").trim().toLowerCase() === "mermaid") {
+      fencedBlocks.push(
+        `<div class="md-mermaid" data-mermaid-source="${cleanCode}"><div class="md-mermaid-stage"><pre class="md-code-block md-mermaid-fallback"><code>${cleanCode}</code></pre></div></div>`
+      );
+    } else {
+      fencedBlocks.push(`<pre class="md-code-block"><code>${cleanCode}</code></pre>`);
+    }
     return `\n\u0000CODEBLOCK_${idx}\u0000\n`;
   });
 

@@ -1,4 +1,5 @@
 export const fencedCode = /```(?:[\w-]*\n)?([\s\S]*?)```/g;
+export const fencedCodeWithLang = /```(?:([\w-]*)[ \t]*\n)?([\s\S]*?)```/g;
 export const inlineCode = /`([^`\n]+)`/g;
 
 // The reader keeps URL escapes until it requests the file. The report gate and

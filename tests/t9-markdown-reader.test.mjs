@@ -8,13 +8,16 @@ import zlib from "node:zlib";
 import { createCompanyApp } from "../src/server.mjs";
 import { renderMarkdown, normalizeMarkdownDocPath, isMarkdownDocHref, isInlineDocCode, isImageDocHref } from "../ui/js/markdown.js";
 import {
+  closeFilePanel,
   closeImageLightbox,
   closeModal,
+  openFilePanel,
   openImageLightbox,
   openMarkdownReaderModal,
   openNewRoleModal,
 } from "../ui/js/views/modals.js";
-import { initKeyboardShortcuts } from "../ui/js/desktop-ux.js";
+import { clampFilePanelWidth, initKeyboardShortcuts } from "../ui/js/desktop-ux.js";
+import { buildMermaidConfig, sanitizeMermaidSvg } from "../ui/js/mermaid-render.js";
 import { bindMarkdownReaderDelegation, shouldReloadForBootCommit } from "../ui/js/main.js";
 
 delete process.env.AGENT_COMPANY_AUTH_TOKEN;
@@ -384,31 +387,37 @@ test("T9-3. renderMarkdown makes local text/config/code/patch links & inline cod
   assert.match(html, /<pre class="md-code-block"><code># 代码块内不要变成标题\n\| 不是表格 \|\n\[not-link\]\(file:\/\/\/fake\.md\)<\/code><\/pre>/);
 });
 
-test("T9-4. modals.js & main.js reader contract: clean modal class reset, text/markdown/binary rendering & global .md-doc-link delegation", async () => {
+test("T9-4. modals.js & main.js reader contract: non-blocking side panel, refresh/race-safety, text/markdown/binary rendering & global .md-doc-link delegation", async () => {
   assert.equal(typeof openMarkdownReaderModal, "function");
+  assert.equal(openMarkdownReaderModal, openFilePanel);
+  assert.equal(typeof closeFilePanel, "function");
   assert.equal(typeof openNewRoleModal, "function");
 
   const prevDoc = globalThis.document;
   const prevFetch = globalThis.fetch;
   const classSet = new Set(["modal-reader"]);
-  const backdropClasses = new Set(["open"]);
-  const modalContent = {
-    innerHTML: "",
-    classList: {
-      add: (c) => classSet.add(c),
-      remove: (c) => classSet.delete(c),
-      contains: (c) => classSet.has(c),
-    },
-  };
-  const modalBackdrop = {
-    classList: {
-      add: (c) => backdropClasses.add(c),
-      remove: (c) => backdropClasses.delete(c),
-      contains: (c) => backdropClasses.has(c),
-    },
+  const backdropClasses = new Set();
+  const bodyClasses = new Set();
+  const makeClassList = (set) => ({
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    contains: (c) => set.has(c),
+  });
+  const modalContent = { innerHTML: "", classList: makeClassList(classSet) };
+  const modalBackdrop = { classList: makeClassList(backdropClasses) };
+  const filePanel = { hidden: true, classList: makeClassList(new Set()) };
+  const filePanelResizer = { hidden: true };
+  const filePanelContent = { innerHTML: "", querySelector: () => null };
+  const elMap = {
+    modalContent,
+    modalBackdrop,
+    filePanel,
+    filePanelResizer,
+    filePanelContent,
   };
   globalThis.document = {
-    getElementById: (id) => (id === "modalContent" ? modalContent : id === "modalBackdrop" ? modalBackdrop : null),
+    body: { classList: makeClassList(bodyClasses) },
+    getElementById: (id) => elMap[id] || null,
   };
 
   try {
@@ -416,7 +425,7 @@ test("T9-4. modals.js & main.js reader contract: clean modal class reset, text/m
     assert.equal(classSet.has("modal-reader"), false, "closeModal must remove .modal-reader");
     assert.equal(backdropClasses.has("open"), false);
 
-    // 1) YAML text file renders directly in <pre class="md-reader-raw"> with Copy Full button and hidden raw toggle
+    // 1) YAML text file opens in non-blocking right side panel without touching modalBackdrop
     globalThis.fetch = async () => ({
       ok: true,
       status: 200,
@@ -433,12 +442,17 @@ test("T9-4. modals.js & main.js reader contract: clean modal class reset, text/m
       }),
     });
     await openMarkdownReaderModal("/ws/serving.yaml");
-    assert.match(modalContent.innerHTML, /<pre class="md-reader-raw" id="mdReaderRaw">kind: Serving\nreplicas: 4\n<\/pre>/);
-    assert.match(modalContent.innerHTML, /id="btnMdCopyContent" style="">📋 复制全文/);
-    assert.match(modalContent.innerHTML, /id="btnMdToggleRaw" style="display:none;"/);
-    assert.doesNotMatch(modalContent.innerHTML, /id="mdReaderBody"/);
+    assert.equal(filePanel.hidden, false, "side panel must open");
+    assert.equal(filePanelResizer.hidden, false, "side panel resizer must be visible");
+    assert.equal(bodyClasses.has("file-panel-open"), true);
+    assert.equal(backdropClasses.has("open"), false, "opening file panel must NOT open modal backdrop");
+    assert.match(filePanelContent.innerHTML, /<pre class="md-reader-raw" id="mdReaderRaw">kind: Serving\nreplicas: 4\n<\/pre>/);
+    assert.match(filePanelContent.innerHTML, /id="btnMdReaderRefresh"/);
+    assert.match(filePanelContent.innerHTML, /id="btnMdCopyContent" style="">📋 复制全文/);
+    assert.match(filePanelContent.innerHTML, /id="btnMdToggleRaw" style="display:none;"/);
+    assert.doesNotMatch(filePanelContent.innerHTML, /id="mdReaderBody"/);
 
-    // 2) Binary file renders friendly card without garbled text or Copy Full button
+    // 2) Binary file updates side panel smoothly without garbled text or Copy Full button
     globalThis.fetch = async () => ({
       ok: true,
       status: 200,
@@ -455,9 +469,42 @@ test("T9-4. modals.js & main.js reader contract: clean modal class reset, text/m
       }),
     });
     await openMarkdownReaderModal("/ws/model.bin");
-    assert.match(modalContent.innerHTML, /id="mdReaderBinary"/);
-    assert.match(modalContent.innerHTML, /二进制文件不支持纯文本预览/);
-    assert.match(modalContent.innerHTML, /id="btnMdCopyContent" style="display:none;"/);
+    assert.match(filePanelContent.innerHTML, /id="mdReaderBinary"/);
+    assert.match(filePanelContent.innerHTML, /二进制文件不支持纯文本预览/);
+    assert.match(filePanelContent.innerHTML, /id="btnMdCopyContent" style="display:none;"/);
+
+    // 3) Race safety: slow older request must NOT overwrite newer file selection
+    let resolveFirst;
+    let callIdx = 0;
+    globalThis.fetch = async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Promise((resolve) => {
+          resolveFirst = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({ ok: true, format: "text", ext: ".txt", path: "/ws/old.txt", name: "old.txt", size: 3, content: "OLD" }),
+            });
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, format: "text", ext: ".txt", path: "/ws/new.txt", name: "new.txt", size: 3, content: "NEW" }),
+      };
+    };
+    const pOld = openFilePanel("/ws/old.txt");
+    await openFilePanel("/ws/new.txt");
+    resolveFirst();
+    await pOld;
+    assert.match(filePanelContent.innerHTML, /new\.txt/);
+    assert.doesNotMatch(filePanelContent.innerHTML, /old\.txt/);
+
+    closeFilePanel();
+    assert.equal(filePanel.hidden, true);
+    assert.equal(filePanelResizer.hidden, true);
+    assert.equal(bodyClasses.has("file-panel-open"), false);
 
     // Delegation test with mock document listener
     const listeners = [];
@@ -728,4 +775,105 @@ test("T9-7. renderMarkdown image parsing, lightbox modal, system reload button &
 
   globalThis.document = prevDoc;
   globalThis.window = prevWin;
+});
+
+test("T9-8. Offline Mermaid rendering contract, strict security mode, SVG sanitizer, vendor asset serving & side-panel Escape/width prefs", async () => {
+  const sample = [
+    "# 架构图",
+    "",
+    "```mermaid  ",
+    "flowchart LR",
+    '  subgraph P["入口层"]',
+    '    A["飞书 / SSO<br/>个人身份"] --> B["网关"]',
+    "  end",
+    "```",
+    "",
+    "```mermaid",
+    "sequenceDiagram",
+    "  A->>B: hello",
+    "```",
+    "",
+    "```js",
+    "const x = 1;",
+    "```",
+  ].join("\n");
+
+  const html = renderMarkdown(sample);
+  const mermaidMatches = html.match(/class="md-mermaid" data-mermaid-source="/g) || [];
+  assert.equal(mermaidMatches.length, 2, "Both mermaid blocks (including trailing spaces) must produce .md-mermaid placeholders");
+  assert.match(html, /class="md-code-block"><code>const x = 1;<\/code><\/pre>/);
+  assert.match(html, /data-mermaid-source="flowchart LR\n  subgraph P\[&quot;入口层&quot;\]/);
+  assert.match(html, /&lt;br\/&gt;/);
+
+  // Strict security mode & htmlLabels enabled for <br/> line breaks
+  const darkCfg = buildMermaidConfig("dark");
+  assert.equal(darkCfg.securityLevel, "strict");
+  assert.equal(darkCfg.startOnLoad, false);
+  assert.equal(darkCfg.theme, "dark");
+  assert.equal(darkCfg.flowchart.htmlLabels, true);
+  assert.equal(buildMermaidConfig("default").theme, "default");
+
+  // Defense-in-depth SVG sanitizer strips scripts, event handlers & javascript: hrefs while preserving <foreignObject> HTML5 <br>
+  const dirtySvg = '<svg><foreignObject><div>飞书<br>归属</div></foreignObject><script>alert(1)</script><a href="javascript:alert(2)" onclick="evil()"><text>OK</text></a></svg>';
+  const cleanSvg = sanitizeMermaidSvg(dirtySvg);
+  assert.doesNotMatch(cleanSvg, /<script/i);
+  assert.doesNotMatch(cleanSvg, /onclick=/i);
+  assert.doesNotMatch(cleanSvg, /javascript:/i);
+  assert.match(cleanSvg, /<text>OK<\/text>/);
+  assert.match(cleanSvg, /<br\s*\/?>/i);
+
+  // File panel width clamping
+  assert.equal(clampFilePanelWidth(120, 1440), 320);
+  assert.equal(clampFilePanelWidth(520, 1440), 520);
+  assert.equal(clampFilePanelWidth(1200, 1440), Math.floor(1440 * 0.62));
+
+  // Escape priority: lightbox > modal > filePanel (ignored when typing in input/textarea)
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const keyListeners = [];
+  const filePanel = { hidden: false };
+  const modalBackdrop = { classList: { contains: () => false } };
+  const imgLightbox = { classList: { contains: () => false } };
+  globalThis.document = {
+    activeElement: { tagName: "BODY" },
+    getElementById: (id) => (id === "filePanel" ? filePanel : id === "modalBackdrop" ? modalBackdrop : id === "imgLightbox" ? imgLightbox : null),
+  };
+  globalThis.window = {
+    addEventListener: (ev, fn) => {
+      if (ev === "keydown") keyListeners.push(fn);
+    },
+  };
+  let closedPanel = 0;
+  initKeyboardShortcuts({
+    onSelectCeo: () => {},
+    onSwitchTab: () => {},
+    onRefresh: () => {},
+    onCloseModal: () => {},
+    onCloseFilePanel: () => { closedPanel += 1; },
+  });
+  globalThis.document.activeElement = { tagName: "TEXTAREA" };
+  keyListeners[0]({ key: "Escape", preventDefault: () => {} });
+  assert.equal(closedPanel, 0, "Escape inside textarea must not dismiss side panel");
+  globalThis.document.activeElement = { tagName: "BODY" };
+  keyListeners[0]({ key: "Escape", preventDefault: () => {} });
+  assert.equal(closedPanel, 1);
+  globalThis.document = prevDoc;
+  globalThis.window = prevWin;
+
+  // Local vendored mermaid bundle served offline with gzip & cache header
+  const { base, app } = makeTempCompany();
+  await new Promise((r) => app.server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  try {
+    const res = await fetch(`${baseUrl}/vendor/mermaid.min.js`, { headers: { "Accept-Encoding": "gzip" } });
+    assert.equal(res.status, 200);
+    assert.match(String(res.headers.get("content-type") || ""), /javascript/);
+    assert.match(String(res.headers.get("cache-control") || ""), /max-age=86400/);
+    assert.equal(res.headers.get("content-encoding"), "gzip");
+    const body = await res.text();
+    assert.ok(body.length > 500_000, "vendored mermaid.min.js must be complete");
+  } finally {
+    app.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });

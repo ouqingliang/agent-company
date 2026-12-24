@@ -24,7 +24,8 @@ import { renderRoleEditor } from "./views/role-editor.js";
 import { openOrgGraph, updateOrgGraph } from "./views/org-graph-view.js";
 import { openUsagePanel } from "./views/usage-view.js";
 import { openSystemHub, updateSystemAlerts, updateSystemSchedule } from "./views/system-hub.js";
-import { closeModal, openImageLightbox, openMarkdownReaderModal, openNewCeoTopicModal, openNewRoleModal } from "./views/modals.js";
+import { closeFilePanel, closeModal, openImageLightbox, openMarkdownReaderModal, openNewCeoTopicModal, openNewRoleModal } from "./views/modals.js";
+import { initMermaidObserver } from "./mermaid-render.js";
 import {
   isDesktopApp,
   showToast,
@@ -1071,12 +1072,14 @@ function initApp() {
   if (window.agentMobile) window.addEventListener("hashchange", openMobileNotification);
   restoreCeoDraftFromSession();
   initDesktopLayout();
+  initMermaidObserver(document, { onZoom: openImageLightbox });
   initKeyboardShortcuts({
     onSelectCeo: () => selectRole("ceo"),
     onSwitchTab: switchTab,
     onRefresh: (fb) => loadState(fb),
     onHardReload: () => reloadPagePreservingDraft(),
     onCloseModal: closeModal,
+    onCloseFilePanel: closeFilePanel,
   });
 
   if (isDesktopApp()) {

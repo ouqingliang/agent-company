@@ -109,10 +109,19 @@ function saveLayoutPrefs(patch) {
   } catch {}
 }
 
+export function clampFilePanelWidth(width, viewportWidth = 1440) {
+  const maxW = Math.max(480, Math.floor((Number(viewportWidth) || 1440) * 0.62));
+  return Math.max(320, Math.min(maxW, Math.round(Number(width) || 520)));
+}
+
 export function applyLayoutPrefs() {
   const prefs = loadLayoutPrefs();
   const root = document.documentElement;
   if (prefs.sidebarWidth) root.style.setProperty("--sidebar-w", `${prefs.sidebarWidth}px`);
+  if (prefs.filePanelWidth) {
+    const vpW = typeof window !== "undefined" ? window.innerWidth : 1440;
+    root.style.setProperty("--file-panel-w", `${clampFilePanelWidth(prefs.filePanelWidth, vpW)}px`);
+  }
   document.body.classList.toggle("sidebar-collapsed", Boolean(prefs.sidebarCollapsed));
 }
 
@@ -129,24 +138,47 @@ export function initDesktopLayout() {
   applyLayoutPrefs();
 
   const handle = document.getElementById("resizerLeft");
-  if (!handle) return;
-  handle.onmousedown = e => {
-    e.preventDefault();
-    handle.classList.add("dragging");
-    document.body.classList.add("resizing");
-    const onMove = event => {
-      const width = Math.max(210, Math.min(440, event.clientX));
-      document.documentElement.style.setProperty("--sidebar-w", `${width}px`);
-      saveLayoutPrefs({ sidebarWidth: width });
+  if (handle) {
+    handle.onmousedown = e => {
+      e.preventDefault();
+      handle.classList.add("dragging");
+      document.body.classList.add("resizing");
+      const onMove = event => {
+        const width = Math.max(210, Math.min(440, event.clientX));
+        document.documentElement.style.setProperty("--sidebar-w", `${width}px`);
+        saveLayoutPrefs({ sidebarWidth: width });
+      };
+      const onUp = () => {
+        handle.classList.remove("dragging");
+        document.body.classList.remove("resizing");
+        window.removeEventListener("mousemove", onMove);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp, { once: true });
     };
-    const onUp = () => {
-      handle.classList.remove("dragging");
-      document.body.classList.remove("resizing");
-      window.removeEventListener("mousemove", onMove);
+  }
+
+  const fileHandle = document.getElementById("filePanelResizer");
+  if (fileHandle) {
+    fileHandle.onmousedown = e => {
+      e.preventDefault();
+      fileHandle.classList.add("dragging");
+      document.body.classList.add("resizing");
+      const onMove = event => {
+        const vpW = window.innerWidth || 1440;
+        const width = clampFilePanelWidth(vpW - event.clientX, vpW);
+        document.documentElement.style.setProperty("--file-panel-w", `${width}px`);
+        saveLayoutPrefs({ filePanelWidth: width });
+      };
+      const onUp = () => {
+        fileHandle.classList.remove("dragging");
+        document.body.classList.remove("resizing");
+        window.removeEventListener("mousemove", onMove);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp, { once: true });
     };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp, { once: true });
-  };
+  }
 }
 
 export function initKeyboardShortcuts({
@@ -155,6 +187,7 @@ export function initKeyboardShortcuts({
   onRefresh,
   onHardReload,
   onCloseModal,
+  onCloseFilePanel,
 }) {
   window.addEventListener("keydown", (e) => {
     if (e.defaultPrevented) return;
@@ -172,6 +205,13 @@ export function initKeyboardShortcuts({
       if (modal && modal.classList.contains("open")) {
         e.preventDefault();
         onCloseModal();
+        return;
+      }
+      const panel = document.getElementById("filePanel");
+      const tag = document.activeElement?.tagName;
+      if (panel && !panel.hidden && onCloseFilePanel && tag !== "INPUT" && tag !== "TEXTAREA") {
+        e.preventDefault();
+        onCloseFilePanel();
         return;
       }
     }

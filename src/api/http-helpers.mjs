@@ -267,12 +267,13 @@ export function tryServeStaticAsset(req, res, pathname, paths, assetRoot) {
     }
     const ext = path.extname(filePath);
     const buf = fs.readFileSync(filePath);
+    const cacheControl = pathname.startsWith("/vendor/") ? "public, max-age=86400" : "no-store";
     sendCompressedPayload(
       res,
       200,
       {
         "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
-        "Cache-Control": "no-store",
+        "Cache-Control": cacheControl,
       },
       buf,
       { compressible: GZIP_TEXT_EXTS.has(ext) }

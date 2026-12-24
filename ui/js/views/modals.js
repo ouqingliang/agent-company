@@ -1,6 +1,7 @@
 import { ASTRA, selectedModel } from "../../../src/shared/model-id.mjs";
 import { store } from "../store.js";
 import { esc, renderMarkdown } from "../markdown.js";
+import { renderMermaidBlocks } from "../mermaid-render.js";
 import { api } from "../api.js";
 import { isDesktopApp, showToast } from "../desktop-ux.js";
 import {
@@ -405,14 +406,31 @@ function formatByteSize(bytes) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export async function openMarkdownReaderModal(filePath, { baseDir = "", history = [] } = {}) {
+let filePanelRequestSeq = 0;
+
+export function closeFilePanel() {
+  filePanelRequestSeq += 1;
+  const panel = $("filePanel");
+  const resizer = $("filePanelResizer");
+  if (panel) panel.hidden = true;
+  if (resizer) resizer.hidden = true;
+  document.body?.classList?.remove("file-panel-open");
+}
+
+export async function openFilePanel(filePath, { baseDir = "", history = [] } = {}) {
+  const reqSeq = ++filePanelRequestSeq;
   const targetPath = joinRelativeDocPath(baseDir, filePath);
   const shortName = String(targetPath || filePath || "").split(/[\\/]/).pop() || "文件预览";
+  const panel = $("filePanel");
+  const resizer = $("filePanelResizer");
+  const contentEl = $("filePanelContent");
+
+  if (panel) panel.hidden = false;
+  if (resizer) resizer.hidden = false;
+  document.body?.classList?.add("file-panel-open");
+
   const renderShell = (headerExtra, bodyHtml, { resolvedPath = targetPath, showCopyContent = false } = {}) => {
-    disposeModal();
-    const contentEl = $("modalContent");
     if (contentEl) {
-      contentEl.classList?.add("modal-reader");
       contentEl.innerHTML = `
         <div class="md-reader-header">
           <div class="md-reader-meta">
@@ -421,20 +439,21 @@ export async function openMarkdownReaderModal(filePath, { baseDir = "", history 
           </div>
           <div class="md-reader-actions">
             ${history.length > 0 ? `<button class="sm" id="btnMdReaderBack">← 返回</button>` : ""}
+            <button class="sm" id="btnMdReaderRefresh" title="重新读取最新文件内容">↻ 刷新</button>
             <button class="success sm" id="btnMdCopyContent" style="${showCopyContent ? "" : "display:none;"}">📋 复制全文</button>
             <button class="sm" id="btnMdCopyPath">📋 复制路径</button>
             <button class="sm" id="btnMdToggleRaw" style="display:none;">📝 源码</button>
-            <button class="primary sm" id="btnMdReaderClose">✕ 关闭</button>
+            <button class="primary sm" id="btnMdReaderClose" title="收起右侧文件栏">✕ 关闭</button>
           </div>
         </div>
-        ${bodyHtml}
+        <div class="file-panel-scroll">${bodyHtml}</div>
       `;
     }
-    $("modalBackdrop")?.classList?.add("open");
-    bindClick("btnMdReaderClose", closeModal);
+    bindClick("btnMdReaderClose", closeFilePanel);
+    bindClick("btnMdReaderRefresh", () => openFilePanel(resolvedPath, { history }));
     bindClick("btnMdReaderBack", () => {
       const prev = history[history.length - 1];
-      if (prev) openMarkdownReaderModal(prev, { history: history.slice(0, -1) });
+      if (prev) openFilePanel(prev, { history: history.slice(0, -1) });
     });
     bindClick("btnMdCopyPath", async () => {
       try {
@@ -450,6 +469,7 @@ export async function openMarkdownReaderModal(filePath, { baseDir = "", history 
 
   try {
     const data = await api(`/api/files/read?path=${encodeURIComponent(targetPath)}`);
+    if (reqSeq !== filePanelRequestSeq) return;
     const resolvedPath = data.path || targetPath;
     const resolvedDir = dirnameOfPath(resolvedPath);
     const sizeLabel = `${formatByteSize(data.size)}${data.truncated ? " · 已截断至 512 KB" : ""}`;
@@ -491,6 +511,9 @@ export async function openMarkdownReaderModal(filePath, { baseDir = "", history 
       { resolvedPath, showCopyContent: true }
     );
 
+    const scrollWrap = contentEl?.querySelector?.(".file-panel-scroll");
+    if (scrollWrap) scrollWrap.scrollTop = 0;
+
     bindClick("btnMdCopyContent", async () => {
       try {
         await navigator.clipboard?.writeText(contentText);
@@ -504,7 +527,10 @@ export async function openMarkdownReaderModal(filePath, { baseDir = "", history 
       const bodyEl = $("mdReaderBody");
       const rawEl = $("mdReaderRaw");
       const toggleBtn = $("btnMdToggleRaw");
-      if (bodyEl) bodyEl._mdHistory = [...history];
+      if (bodyEl) {
+        bodyEl._mdHistory = [...history];
+        renderMermaidBlocks(bodyEl);
+      }
       if (toggleBtn && bodyEl && rawEl) {
         toggleBtn.style.display = "";
         let showingRaw = false;
@@ -517,12 +543,15 @@ export async function openMarkdownReaderModal(filePath, { baseDir = "", history 
       }
     }
   } catch (err) {
+    if (reqSeq !== filePanelRequestSeq) return;
     renderShell(
       "读取失败",
       `<div class="md-reader-error">❌ 无法打开文件：${esc(err?.message || "未知错误")}</div>`
     );
   }
 }
+
+export const openMarkdownReaderModal = openFilePanel;
 
 export function openNewCeoTopicModal({ onCreate } = {}) {
   openModal(`
