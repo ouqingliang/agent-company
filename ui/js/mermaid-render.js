@@ -117,15 +117,15 @@ function sanitizeDeclarations(cssText) {
 
 function scopeSelectorList(selectorText, scopeId) {
   const prefix = `#${scopeId}`;
-  const siblingEscape = new RegExp(`^#${scopeId}\\s*[+~]`);
-  const exactDescendant = new RegExp(`^#${scopeId}(?:[\\s>.:[#]|$)`);
+  const exactDescendant = new RegExp(`^#${scopeId}(?:[\\s>]|$)`);
   return String(selectorText || "")
     .split(",")
     .map((raw) => {
       const s = raw.trim();
       if (!s) return "";
-      if (/^(?:html|body|\*|:root)(?:[\s>+~.:[#]|$)/i.test(s)) return "";
-      if (siblingEscape.test(s)) return "";
+      // Disallow sibling combinators (+, ~) anywhere and top-level document selectors so styles can never escape #scopeId
+      if (/[+~]/.test(s)) return "";
+      if (/^(?:html|body|\*|:root)(?:[\s>.:[#]|$)/i.test(s)) return "";
       return exactDescendant.test(s) ? s : `${prefix} ${s}`;
     })
     .filter(Boolean)
@@ -251,18 +251,20 @@ function loadMermaid() {
   return mermaidLoadPromise;
 }
 
-function showFallback(container, source, reason, key = "") {
-  const stage = container.querySelector(".md-mermaid-stage") || container;
+function mountFallbackIntoStage(el, source, reason, key = "") {
+  const stage = el.querySelector(".md-mermaid-stage") || el;
   const note = reason ? `<div class="md-mermaid-error">⚠️ Mermaid 图表渲染失败，已回退显示源码：${esc(reason)}</div>` : "";
+  stage.innerHTML = `${note}<pre class="md-code-block md-mermaid-fallback"><code>${esc(source)}</code></pre>`;
+  el.dataset.mermaidState = "failed";
+  if (key) el.dataset.mermaidRendered = key;
+}
+
+function showFallback(container, source, reason, key = "") {
   withChatScrollAnchor(
     container?.closest?.("#chatList"),
     () => {
-      stage.innerHTML = `${note}<pre class="md-code-block md-mermaid-fallback"><code>${esc(source)}</code></pre>`;
-      container.dataset.mermaidState = "failed";
-      if (key) {
-        container.dataset.mermaidRendered = key;
-        cacheRenderedEntry(key, { error: reason });
-      }
+      mountFallbackIntoStage(container, source, reason, key);
+      if (key) cacheRenderedEntry(key, { error: reason });
     },
     { mutatedEl: container }
   );
@@ -307,6 +309,11 @@ function cacheRenderedEntry(key, entry) {
   renderedSvgCache.set(key, entry);
 }
 
+function mountCachedEntry(el, cached, source, key, theme) {
+  if (cached.svg) mountSvgIntoStage(el, cached.svg, key, theme);
+  else mountFallbackIntoStage(el, source, cached.error, key);
+}
+
 // Synchronously restores already-rendered SVGs or fallback error banners after chatList innerHTML rebuild
 // so scroll height stays identical and scrollTop is never double-compensated.
 export function hydrateCachedMermaid(root = typeof document !== "undefined" ? document : null) {
@@ -319,15 +326,7 @@ export function hydrateCachedMermaid(root = typeof document !== "undefined" ? do
     if (el.dataset.mermaidRendered === key) continue;
     const cached = renderedSvgCache.get(key);
     if (!cached) continue;
-    if (cached.svg) {
-      mountSvgIntoStage(el, cached.svg, key, theme);
-    } else {
-      const stage = el.querySelector(".md-mermaid-stage") || el;
-      const note = cached.error ? `<div class="md-mermaid-error">⚠️ Mermaid 图表渲染失败，已回退显示源码：${esc(cached.error)}</div>` : "";
-      stage.innerHTML = `${note}<pre class="md-code-block md-mermaid-fallback"><code>${esc(source)}</code></pre>`;
-      el.dataset.mermaidRendered = key;
-      el.dataset.mermaidState = "failed";
-    }
+    mountCachedEntry(el, cached, source, key, theme);
     restored += 1;
   }
   return restored;
@@ -378,17 +377,7 @@ export function renderMermaidBlocks(root = typeof document !== "undefined" ? doc
       if (cached) {
         withChatScrollAnchor(
           el?.closest?.("#chatList"),
-          () => {
-            if (cached.svg) {
-              mountSvgIntoStage(el, cached.svg, key, theme);
-            } else {
-              const stage = el.querySelector(".md-mermaid-stage") || el;
-              const note = cached.error ? `<div class="md-mermaid-error">⚠️ Mermaid 图表渲染失败，已回退显示源码：${esc(cached.error)}</div>` : "";
-              stage.innerHTML = `${note}<pre class="md-code-block md-mermaid-fallback"><code>${esc(source)}</code></pre>`;
-              el.dataset.mermaidRendered = key;
-              el.dataset.mermaidState = "failed";
-            }
-          },
+          () => mountCachedEntry(el, cached, source, key, theme),
           { mutatedEl: el }
         );
         continue;
