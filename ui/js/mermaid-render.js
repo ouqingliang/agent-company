@@ -1,4 +1,7 @@
+import { esc } from "./markdown.js";
+
 const MERMAID_SCRIPT_URL = "/vendor/mermaid.min.js";
+const STICK_BOTTOM_THRESHOLD_PX = 24;
 const DARK_THEME_VARS = {
   background: "transparent",
   fontFamily: '"Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif',
@@ -26,6 +29,25 @@ const DARK_THEME_VARS = {
   noteBorderColor: "#64748b",
 };
 
+const ALLOWED_SVG_TAGS = new Set([
+  "svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon",
+  "text", "tspan", "defs", "marker", "clippath", "lineargradient", "radialgradient",
+  "stop", "pattern", "mask", "title", "desc", "style", "foreignobject", "symbol", "use",
+]);
+const ALLOWED_HTML_TAGS = new Set([
+  "div", "span", "p", "br", "b", "strong", "i", "em", "u", "small", "sub", "sup", "code", "ul", "ol", "li",
+]);
+const FORBIDDEN_SOURCE_PATTERNS = [
+  /<\s*(?:script|iframe|object|embed|link|meta|img|image|audio|video|source|form|input|button|textarea|select)\b/i,
+  /\bon[a-z]+\s*=/i,
+  /\b(?:javascript|vbscript|file)\s*:/i,
+  /\bdata\s*:\s*text\/html/i,
+  /\bhttps?:\/\//i,
+  /@import\b/i,
+  /\burl\s*\(\s*['"]?\s*(?!#)/i,
+  /%%\s*\{[\s\S]*?\}\s*%%/,
+];
+
 let mermaidLoadPromise = null;
 let initializedTheme = null;
 let renderSeq = 0;
@@ -33,14 +55,6 @@ let renderQueue = Promise.resolve();
 let observerBound = false;
 let observerTimer = null;
 let onZoomHandler = null;
-
-function escAttr(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
 
 function hashSource(text) {
   let h = 2166136261;
@@ -74,33 +88,75 @@ export function buildMermaidConfig(theme = resolveMermaidTheme()) {
   };
 }
 
+export function validateMermaidSource(source) {
+  const raw = String(source || "");
+  if (!raw.trim()) return { ok: false, reason: "图表内容为空" };
+  for (const pat of FORBIDDEN_SOURCE_PATTERNS) {
+    if (pat.test(raw)) {
+      return { ok: false, reason: "检测到不允许的外部资源、指令或 HTML 标签，已出于安全原因回退源码" };
+    }
+  }
+  return { ok: true, reason: "" };
+}
+
+function sanitizeStyleText(cssText) {
+  return String(cssText || "")
+    .replace(/@import\b[^;]*;?/gi, "")
+    .replace(/url\s*\(\s*['"]?\s*(?!#)[^)]*\)/gi, "none")
+    .replace(/expression\s*\([^)]*\)/gi, "none");
+}
+
+function isSafeRefValue(val) {
+  const v = String(val || "").trim();
+  if (!v) return false;
+  return v.startsWith("#");
+}
+
 export function sanitizeMermaidSvg(svgText) {
   const raw = String(svgText || "");
-  if (!raw) return "";
-  if (typeof DOMParser === "undefined") {
-    return raw
-      .replace(/<script\b[\s\S]*?<\/script>/gi, "")
-      .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-      .replace(/\s(xlink:)?href\s*=\s*(["'])\s*javascript:[^"']*\2/gi, "");
-  }
+  if (!raw || typeof DOMParser === "undefined") return "";
   const parser = new DOMParser();
   const parsed = parser.parseFromString(raw, "text/html");
   const svgEl = parsed.querySelector("svg");
   if (!svgEl) return "";
-  for (const bad of svgEl.querySelectorAll("script, iframe, object, embed")) {
-    bad.remove();
-  }
-  for (const el of [svgEl, ...svgEl.querySelectorAll("*")]) {
-    for (const attr of [...el.attributes]) {
-      const name = attr.name.toLowerCase();
-      const val = String(attr.value || "").trim().toLowerCase();
-      if (name.startsWith("on")) {
-        el.removeAttribute(attr.name);
-      } else if ((name === "href" || name === "xlink:href") && /^javascript:|^vbscript:|^data:text\/html/.test(val)) {
-        el.removeAttribute(attr.name);
+
+  const walk = (el) => {
+    for (const child of [...el.children]) {
+      const tag = child.tagName.toLowerCase();
+      const inHtml = child.namespaceURI === "http://www.w3.org/1999/xhtml";
+      const allowed = inHtml ? ALLOWED_HTML_TAGS.has(tag) : ALLOWED_SVG_TAGS.has(tag);
+      if (!allowed) {
+        child.remove();
+        continue;
       }
+      if (tag === "style") {
+        child.textContent = sanitizeStyleText(child.textContent);
+      }
+      for (const attr of [...child.attributes]) {
+        const name = attr.name.toLowerCase();
+        const val = String(attr.value || "");
+        if (name.startsWith("on") || name === "src" || name === "srcset" || name === "action" || name === "formaction") {
+          child.removeAttribute(attr.name);
+        } else if (name === "href" || name === "xlink:href") {
+          if (!isSafeRefValue(val)) child.removeAttribute(attr.name);
+        } else if (name === "style") {
+          child.setAttribute(attr.name, sanitizeStyleText(val));
+        } else if (/url\s*\(\s*['"]?\s*(?!#)/i.test(val) || /javascript:|vbscript:|data:text\/html/i.test(val)) {
+          child.removeAttribute(attr.name);
+        }
+      }
+      walk(child);
+    }
+  };
+  for (const attr of [...svgEl.attributes]) {
+    const name = attr.name.toLowerCase();
+    if (name.startsWith("on") || name === "href" || name === "xlink:href") {
+      svgEl.removeAttribute(attr.name);
+    } else if (name === "style") {
+      svgEl.setAttribute(attr.name, sanitizeStyleText(attr.value));
     }
   }
+  walk(svgEl);
   return svgEl.outerHTML;
 }
 
@@ -135,15 +191,28 @@ function loadMermaid() {
   return mermaidLoadPromise;
 }
 
-function showFallback(container, source, reason) {
-  const stage = container.querySelector(".md-mermaid-stage") || container;
-  const note = reason ? `<div class="md-mermaid-error">⚠️ Mermaid 图表渲染失败，已回退显示源码：${escAttr(reason)}</div>` : "";
-  stage.innerHTML = `${note}<pre class="md-code-block md-mermaid-fallback"><code>${escAttr(source)}</code></pre>`;
-  container.classList.add("md-mermaid-failed");
-  container.classList.remove("md-mermaid-ready");
+function withChatScrollAnchor(el, mutate) {
+  const chatList = el?.closest?.("#chatList");
+  const stickBottom = Boolean(
+    chatList && chatList.scrollHeight - chatList.scrollTop - chatList.clientHeight <= STICK_BOTTOM_THRESHOLD_PX
+  );
+  mutate();
+  if (stickBottom && chatList) {
+    chatList.scrollTop = chatList.scrollHeight;
+  }
 }
 
-function svgToDataUrl(svgHtml, theme = resolveMermaidTheme()) {
+function showFallback(container, source, reason) {
+  const stage = container.querySelector(".md-mermaid-stage") || container;
+  const note = reason ? `<div class="md-mermaid-error">⚠️ Mermaid 图表渲染失败，已回退显示源码：${esc(reason)}</div>` : "";
+  withChatScrollAnchor(container, () => {
+    stage.innerHTML = `${note}<pre class="md-code-block md-mermaid-fallback"><code>${esc(source)}</code></pre>`;
+    container.classList.add("md-mermaid-failed");
+    container.classList.remove("md-mermaid-ready");
+  });
+}
+
+export function svgToDataUrl(svgHtml, theme = resolveMermaidTheme()) {
   let xml = String(svgHtml || "");
   if (!/xmlns=/.test(xml)) {
     xml = xml.replace("<svg", '<svg xmlns="http://www.w3.org/2000/svg"');
@@ -154,7 +223,6 @@ function svgToDataUrl(svgHtml, theme = resolveMermaidTheme()) {
   } else {
     xml = xml.replace("<svg", `<svg style="background:${bg};"`);
   }
-  // Ensure HTML void tags inside <foreignObject> are XML self-closing for standalone <img src="data:image/svg+xml,...">
   xml = xml.replace(/<(br|hr)(\s[^>]*)?(?<!\/)>/gi, "<$1$2/>");
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`;
 }
@@ -193,23 +261,33 @@ export function renderMermaidBlocks(root = typeof document !== "undefined" ? doc
       const source = el.dataset.mermaidSource || "";
       const key = `${theme}:${hashSource(source)}`;
       if (el.dataset.mermaidRendered === key) continue;
+
+      const check = validateMermaidSource(source);
+      if (!check.ok) {
+        el.dataset.mermaidRendered = key;
+        showFallback(el, source, check.reason);
+        continue;
+      }
+
       const id = `ac_mermaid_${Date.now().toString(36)}_${++renderSeq}`;
       try {
         const result = await mermaid.render(id, source);
         const safeSvg = sanitizeMermaidSvg(result?.svg || "");
         if (!safeSvg) throw new Error("SVG 输出为空或未通过安全校验");
         const stage = el.querySelector(".md-mermaid-stage") || el;
-        stage.innerHTML = `<div class="md-mermaid-svg-wrap">${safeSvg}</div><button type="button" class="sm md-mermaid-zoom" title="放大查看图表">⤢ 放大</button>`;
-        const zoomBtn = stage.querySelector(".md-mermaid-zoom");
-        if (zoomBtn) {
-          zoomBtn.onclick = (e) => {
-            e?.stopPropagation?.();
-            onZoomHandler?.(svgToDataUrl(safeSvg, theme), "Mermaid 图表预览");
-          };
-        }
-        el.dataset.mermaidRendered = key;
-        el.classList.add("md-mermaid-ready");
-        el.classList.remove("md-mermaid-failed");
+        withChatScrollAnchor(el, () => {
+          stage.innerHTML = `<div class="md-mermaid-svg-wrap">${safeSvg}</div><button type="button" class="sm md-mermaid-zoom" title="放大查看图表">⤢ 放大</button>`;
+          const zoomBtn = stage.querySelector(".md-mermaid-zoom");
+          if (zoomBtn) {
+            zoomBtn.onclick = (e) => {
+              e?.stopPropagation?.();
+              onZoomHandler?.(svgToDataUrl(safeSvg, theme), "Mermaid 图表预览");
+            };
+          }
+          el.dataset.mermaidRendered = key;
+          el.classList.add("md-mermaid-ready");
+          el.classList.remove("md-mermaid-failed");
+        });
       } catch (err) {
         try {
           document.getElementById(`d${id}`)?.remove?.();

@@ -186,6 +186,9 @@ function hideAuthOverlay() {
 }
 
 function setMobilePane(target) {
+  if (typeof window !== "undefined" && window.innerWidth <= 1080) {
+    closeFilePanel();
+  }
   document.body.classList.toggle("mobile-pane-sidebar", target === "sidebar");
   document.querySelectorAll("#mobileNav [data-mobile-tab]").forEach(btn => {
     const active = btn.dataset.mobileTab === (target === "main" && store.activeTab === "meetings" ? "meetings" : target);
@@ -196,6 +199,7 @@ function setMobilePane(target) {
 }
 
 function showOrgGraph(event) {
+  if (typeof window !== "undefined" && window.innerWidth <= 1080) closeFilePanel();
   openOrgGraph({
     opener: event?.currentTarget,
     navigate(id, action) {

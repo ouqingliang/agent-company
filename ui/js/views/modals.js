@@ -3,7 +3,7 @@ import { store } from "../store.js";
 import { esc, renderMarkdown } from "../markdown.js";
 import { renderMermaidBlocks } from "../mermaid-render.js";
 import { api } from "../api.js";
-import { isDesktopApp, showToast } from "../desktop-ux.js";
+import { cancelActiveResize, isDesktopApp, showToast } from "../desktop-ux.js";
 import {
   FALLBACK_RUNTIME_CATALOG,
   applyModelChange,
@@ -35,14 +35,12 @@ function disposeModal() {
 export function openModal(html, onClose) {
   disposeModal();
   onModalClose = onClose;
-  $("modalContent")?.classList?.remove("modal-reader");
   if ($("modalContent")) $("modalContent").innerHTML = html;
   $("modalBackdrop")?.classList?.add("open");
 }
 
 export function closeModal() {
   disposeModal();
-  $("modalContent")?.classList?.remove("modal-reader");
   $("modalBackdrop")?.classList?.remove("open");
 }
 
@@ -410,6 +408,7 @@ let filePanelRequestSeq = 0;
 
 export function closeFilePanel() {
   filePanelRequestSeq += 1;
+  cancelActiveResize();
   const panel = $("filePanel");
   const resizer = $("filePanelResizer");
   if (panel) panel.hidden = true;
@@ -510,9 +509,6 @@ export async function openFilePanel(filePath, { baseDir = "", history = [] } = {
       bodyHtml,
       { resolvedPath, showCopyContent: true }
     );
-
-    const scrollWrap = contentEl?.querySelector?.(".file-panel-scroll");
-    if (scrollWrap) scrollWrap.scrollTop = 0;
 
     bindClick("btnMdCopyContent", async () => {
       try {

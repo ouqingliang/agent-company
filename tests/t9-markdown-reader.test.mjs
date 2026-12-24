@@ -16,8 +16,8 @@ import {
   openMarkdownReaderModal,
   openNewRoleModal,
 } from "../ui/js/views/modals.js";
-import { clampFilePanelWidth, initKeyboardShortcuts } from "../ui/js/desktop-ux.js";
-import { buildMermaidConfig, sanitizeMermaidSvg } from "../ui/js/mermaid-render.js";
+import { cancelActiveResize, clampFilePanelWidth, initDesktopLayout, initKeyboardShortcuts } from "../ui/js/desktop-ux.js";
+import { buildMermaidConfig, sanitizeMermaidSvg, validateMermaidSource } from "../ui/js/mermaid-render.js";
 import { bindMarkdownReaderDelegation, shouldReloadForBootCommit } from "../ui/js/main.js";
 
 delete process.env.AGENT_COMPANY_AUTH_TOKEN;
@@ -395,15 +395,15 @@ test("T9-4. modals.js & main.js reader contract: non-blocking side panel, refres
 
   const prevDoc = globalThis.document;
   const prevFetch = globalThis.fetch;
-  const classSet = new Set(["modal-reader"]);
   const backdropClasses = new Set();
   const bodyClasses = new Set();
   const makeClassList = (set) => ({
     add: (c) => set.add(c),
     remove: (c) => set.delete(c),
+    toggle: (c, force) => (force === undefined ? (set.has(c) ? (set.delete(c), false) : (set.add(c), true)) : force ? (set.add(c), true) : (set.delete(c), false)),
     contains: (c) => set.has(c),
   });
-  const modalContent = { innerHTML: "", classList: makeClassList(classSet) };
+  const modalContent = { innerHTML: "", classList: makeClassList(new Set()) };
   const modalBackdrop = { classList: makeClassList(backdropClasses) };
   const filePanel = { hidden: true, classList: makeClassList(new Set()) };
   const filePanelResizer = { hidden: true };
@@ -422,7 +422,6 @@ test("T9-4. modals.js & main.js reader contract: non-blocking side panel, refres
 
   try {
     closeModal();
-    assert.equal(classSet.has("modal-reader"), false, "closeModal must remove .modal-reader");
     assert.equal(backdropClasses.has("open"), false);
 
     // 1) YAML text file opens in non-blocking right side panel without touching modalBackdrop
@@ -813,19 +812,81 @@ test("T9-8. Offline Mermaid rendering contract, strict security mode, SVG saniti
   assert.equal(darkCfg.flowchart.htmlLabels, true);
   assert.equal(buildMermaidConfig("default").theme, "default");
 
-  // Defense-in-depth SVG sanitizer strips scripts, event handlers & javascript: hrefs while preserving <foreignObject> HTML5 <br>
-  const dirtySvg = '<svg><foreignObject><div>飞书<br>归属</div></foreignObject><script>alert(1)</script><a href="javascript:alert(2)" onclick="evil()"><text>OK</text></a></svg>';
-  const cleanSvg = sanitizeMermaidSvg(dirtySvg);
-  assert.doesNotMatch(cleanSvg, /<script/i);
-  assert.doesNotMatch(cleanSvg, /onclick=/i);
-  assert.doesNotMatch(cleanSvg, /javascript:/i);
-  assert.match(cleanSvg, /<text>OK<\/text>/);
-  assert.match(cleanSvg, /<br\s*\/?>/i);
+  // Source pre-validation blocks external resources, directives & dangerous HTML before mermaid.render()
+  assert.equal(validateMermaidSource('flowchart LR\n  A["OK<br/>换行"] --> B').ok, true);
+  for (const unsafe of [
+    'flowchart LR\n  A["<img src=https://evil.example/x.png>"]',
+    'flowchart LR\n  A["<image href=https://evil.example/x.png/>"]',
+    'flowchart LR\n  A["click"]\n  style A background:url(https://evil.example/bg.png)',
+    '%%{init: {"securityLevel": "loose"}}%%\nflowchart LR\n  A-->B',
+    'flowchart LR\n  A["<script>alert(1)</script>"]',
+    'flowchart LR\n  A["<a href=javascript:alert(1)>x</a>"]',
+  ]) {
+    assert.equal(validateMermaidSource(unsafe).ok, false, `Must reject unsafe source: ${unsafe}`);
+  }
 
-  // File panel width clamping
-  assert.equal(clampFilePanelWidth(120, 1440), 320);
-  assert.equal(clampFilePanelWidth(520, 1440), 520);
-  assert.equal(clampFilePanelWidth(1200, 1440), Math.floor(1440 * 0.62));
+  // Without browser DOMParser, sanitizeMermaidSvg refuses to emit unparsed SVG (real DOMParser branch is tested in headless Chromium)
+  assert.equal(sanitizeMermaidSvg("<svg><text>OK</text></svg>"), "");
+
+  // File panel width clamping reserves >=420px for main conversation pane on desktop
+  assert.equal(clampFilePanelWidth(120, 1440, 290), 320);
+  assert.equal(clampFilePanelWidth(520, 1440, 290), 520);
+  assert.equal(clampFilePanelWidth(1200, 1440, 440), 1440 - 440 - 420 - 8);
+  assert.equal(clampFilePanelWidth(1200, 1440, 0), Math.floor(1440 * 0.56));
+  assert.equal(clampFilePanelWidth(900, 800, 0), Math.floor(800 * 0.72));
+
+  // Drag lifecycle cleanup: closing panel or window blur cancels active resize and stops width mutation
+  const prevDocDrag = globalThis.document;
+  const prevWinDrag = globalThis.window;
+  const prevLS = globalThis.localStorage;
+  const winListeners = new Map();
+  const savedPrefs = {};
+  const dragBodyClasses = new Set();
+  const handleClasses = new Set();
+  const makeCls = (set) => ({
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    toggle: (c, f) => (f === undefined ? (set.has(c) ? (set.delete(c), false) : (set.add(c), true)) : f ? (set.add(c), true) : (set.delete(c), false)),
+    contains: (c) => set.has(c),
+  });
+  const resizerEl = { classList: makeCls(handleClasses), onmousedown: null };
+  const panelEl = { hidden: false };
+  globalThis.localStorage = {
+    getItem: () => JSON.stringify(savedPrefs),
+    setItem: (_, v) => Object.assign(savedPrefs, JSON.parse(v)),
+  };
+  globalThis.document = {
+    documentElement: { style: { setProperty: () => {} } },
+    body: { classList: makeCls(dragBodyClasses) },
+    querySelector: () => ({ getBoundingClientRect: () => ({ width: 290 }) }),
+    getElementById: (id) => (id === "filePanelResizer" ? resizerEl : id === "filePanel" ? panelEl : null),
+  };
+  globalThis.window = {
+    innerWidth: 1440,
+    addEventListener: (ev, fn) => {
+      if (!winListeners.has(ev)) winListeners.set(ev, new Set());
+      winListeners.get(ev).add(fn);
+    },
+    removeEventListener: (ev, fn) => winListeners.get(ev)?.delete(fn),
+  };
+  initDesktopLayout();
+  resizerEl.onmousedown({ preventDefault: () => {} });
+  assert.equal(dragBodyClasses.has("resizing"), true);
+  assert.equal(handleClasses.has("dragging"), true);
+  for (const fn of [...(winListeners.get("mousemove") || [])]) fn({ clientX: 1440 - 600 });
+  assert.equal(savedPrefs.filePanelWidth, 600);
+  cancelActiveResize();
+  assert.equal(dragBodyClasses.has("resizing"), false);
+  assert.equal(handleClasses.has("dragging"), false);
+  for (const fn of [...(winListeners.get("mousemove") || [])]) fn({ clientX: 1440 - 800 });
+  assert.equal(savedPrefs.filePanelWidth, 600, "width must not change after resize cancelled");
+  // Also verify blur stops resize
+  resizerEl.onmousedown({ preventDefault: () => {} });
+  for (const fn of [...(winListeners.get("blur") || [])]) fn();
+  assert.equal(dragBodyClasses.has("resizing"), false);
+  globalThis.document = prevDocDrag;
+  globalThis.window = prevWinDrag;
+  globalThis.localStorage = prevLS;
 
   // Escape priority: lightbox > modal > filePanel (ignored when typing in input/textarea)
   const prevDoc = globalThis.document;

@@ -109,20 +109,44 @@ function saveLayoutPrefs(patch) {
   } catch {}
 }
 
-export function clampFilePanelWidth(width, viewportWidth = 1440) {
-  const maxW = Math.max(480, Math.floor((Number(viewportWidth) || 1440) * 0.62));
-  return Math.max(320, Math.min(maxW, Math.round(Number(width) || 520)));
+export const MIN_MAIN_WIDTH = 420;
+export const MIN_FILE_PANEL_WIDTH = 320;
+const RESIZERS_WIDTH = 8;
+
+export function clampFilePanelWidth(width, viewportWidth = 1440, sidebarWidth = 0) {
+  const vp = Number(viewportWidth) || 1440;
+  const sb = Math.max(0, Number(sidebarWidth) || 0);
+  const availForPanel = vp - sb - MIN_MAIN_WIDTH - RESIZERS_WIDTH;
+  const maxW = vp <= 1080
+    ? Math.max(MIN_FILE_PANEL_WIDTH, Math.floor(vp * 0.72))
+    : Math.max(MIN_FILE_PANEL_WIDTH, Math.min(Math.floor(vp * 0.56), availForPanel));
+  return Math.max(MIN_FILE_PANEL_WIDTH, Math.min(maxW, Math.round(Number(width) || 520)));
+}
+
+let activeResizeCleanup = null;
+
+export function cancelActiveResize() {
+  const cleanup = activeResizeCleanup;
+  activeResizeCleanup = null;
+  cleanup?.();
+}
+
+function getEffectiveSidebarWidth() {
+  if (typeof document === "undefined" || typeof window === "undefined") return 0;
+  if (window.innerWidth <= 1080 || document.body?.classList?.contains("sidebar-collapsed")) return 0;
+  const sidebar = document.querySelector?.(".sidebar");
+  return sidebar?.getBoundingClientRect?.().width || 0;
 }
 
 export function applyLayoutPrefs() {
   const prefs = loadLayoutPrefs();
   const root = document.documentElement;
   if (prefs.sidebarWidth) root.style.setProperty("--sidebar-w", `${prefs.sidebarWidth}px`);
+  document.body.classList.toggle("sidebar-collapsed", Boolean(prefs.sidebarCollapsed));
   if (prefs.filePanelWidth) {
     const vpW = typeof window !== "undefined" ? window.innerWidth : 1440;
-    root.style.setProperty("--file-panel-w", `${clampFilePanelWidth(prefs.filePanelWidth, vpW)}px`);
+    root.style.setProperty("--file-panel-w", `${clampFilePanelWidth(prefs.filePanelWidth, vpW, getEffectiveSidebarWidth())}px`);
   }
-  document.body.classList.toggle("sidebar-collapsed", Boolean(prefs.sidebarCollapsed));
 }
 
 export function toggleSidebar() {
@@ -137,24 +161,33 @@ export function initDesktopLayout() {
   }
   applyLayoutPrefs();
 
+  const startResize = (el, onMove) => {
+    cancelActiveResize();
+    el.classList.add("dragging");
+    document.body.classList.add("resizing");
+    const stop = () => {
+      el.classList.remove("dragging");
+      document.body.classList.remove("resizing");
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", stop);
+      window.removeEventListener("blur", stop);
+      if (activeResizeCleanup === stop) activeResizeCleanup = null;
+    };
+    activeResizeCleanup = stop;
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", stop);
+    window.addEventListener("blur", stop);
+  };
+
   const handle = document.getElementById("resizerLeft");
   if (handle) {
     handle.onmousedown = e => {
       e.preventDefault();
-      handle.classList.add("dragging");
-      document.body.classList.add("resizing");
-      const onMove = event => {
+      startResize(handle, event => {
         const width = Math.max(210, Math.min(440, event.clientX));
         document.documentElement.style.setProperty("--sidebar-w", `${width}px`);
         saveLayoutPrefs({ sidebarWidth: width });
-      };
-      const onUp = () => {
-        handle.classList.remove("dragging");
-        document.body.classList.remove("resizing");
-        window.removeEventListener("mousemove", onMove);
-      };
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp, { once: true });
+      });
     };
   }
 
@@ -162,21 +195,12 @@ export function initDesktopLayout() {
   if (fileHandle) {
     fileHandle.onmousedown = e => {
       e.preventDefault();
-      fileHandle.classList.add("dragging");
-      document.body.classList.add("resizing");
-      const onMove = event => {
+      startResize(fileHandle, event => {
         const vpW = window.innerWidth || 1440;
-        const width = clampFilePanelWidth(vpW - event.clientX, vpW);
+        const width = clampFilePanelWidth(vpW - event.clientX, vpW, getEffectiveSidebarWidth());
         document.documentElement.style.setProperty("--file-panel-w", `${width}px`);
         saveLayoutPrefs({ filePanelWidth: width });
-      };
-      const onUp = () => {
-        fileHandle.classList.remove("dragging");
-        document.body.classList.remove("resizing");
-        window.removeEventListener("mousemove", onMove);
-      };
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp, { once: true });
+      });
     };
   }
 }

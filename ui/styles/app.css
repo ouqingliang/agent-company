@@ -143,12 +143,27 @@ textarea { font-family: var(--mono); resize: vertical; line-height: 1.5; }
 @media (min-width: 769px) {
   body.sidebar-collapsed .workspace { grid-template-columns: minmax(0, 1fr); }
   body.sidebar-collapsed :is(.sidebar, #resizerLeft) { display: none; }
+}
+@media (min-width: 1081px) {
   body.file-panel-open .workspace {
-    grid-template-columns: min(var(--sidebar-w), 34vw) 4px minmax(0, 1fr) 4px minmax(320px, min(var(--file-panel-w), 62vw));
+    grid-template-columns: min(var(--sidebar-w), 26vw) 4px minmax(420px, 1fr) 4px minmax(300px, min(var(--file-panel-w), 56vw));
   }
   body.sidebar-collapsed.file-panel-open .workspace {
-    grid-template-columns: minmax(0, 1fr) 4px minmax(320px, min(var(--file-panel-w), 62vw));
+    grid-template-columns: minmax(420px, 1fr) 4px minmax(300px, min(var(--file-panel-w), 56vw));
   }
+}
+@media (min-width: 769px) and (max-width: 1080px) {
+  body.file-panel-open .file-panel {
+    position: fixed;
+    top: 44px;
+    right: 0;
+    bottom: 0;
+    width: min(var(--file-panel-w), 72vw);
+    max-width: 72vw;
+    z-index: 45;
+    box-shadow: -8px 0 28px rgba(0, 0, 0, 0.45);
+  }
+  body.file-panel-open .file-panel-resizer { display: none; }
 }
 .file-panel[hidden], .file-panel-resizer[hidden] { display: none; }
 .file-panel {
@@ -555,7 +570,6 @@ body.resizing { user-select: none; cursor: col-resize; }
   display: flex; flex-direction: column; gap: 12px;
   box-shadow: 0 22px 54px rgba(0, 0, 0, 0.55);
 }
-.modal.modal-reader { width: 920px; max-width: 94vw; max-height: 90vh; }
 .modal:has(.system-hub) { width: 920px; padding: 0; overflow: hidden; }
 .system-hub { display: flex; flex-direction: column; min-height: 0; }
 .system-header, .system-tabs, .system-content { padding-inline: 18px; }
@@ -1025,8 +1039,7 @@ body.resizing { user-select: none; cursor: col-resize; }
   .form-grid {
     grid-template-columns: 1fr;
   }
-  .modal,
-  .modal.modal-reader {
+  .modal {
     width: calc(100vw - 16px);
     max-width: calc(100vw - 16px);
     max-height: calc(100dvh - 24px);
