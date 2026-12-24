@@ -303,7 +303,7 @@ function printUsage() {
   console.log(`Usage:
   co org                                                       查看全员状态与常驻会话
   ${decideListUsage}
-  co decide "<title>" --context "<背景与建议>" [--options "A|B"]   (CEO 向老板发起确认)
+  co decide "<title>" --context "<人话写清前因后果、选项差异与风险，禁堆哈希/路径>" [--options "A|B"]   (CEO 向老板发起确认)
   ${reportUsage} (仅 CEO 向老板推送正式汇报或阶段短回执)
   ${delegateUsage}
   co review "<验收要求>" [--file <要求文件>] [--dir <目录>] [--diff <git范围>] [--ref-file <原件，可重复>] [--target-file <交付文件，可重复>] [--perspectives "视角1,视角2"] [--runtime <rt>] [--model <m>] [--timeout <秒>] [--tier fast|milestone]（取材时向标准错误输出任务 ID，放行退出 0，打回退出 2）
@@ -312,7 +312,7 @@ ${meetingUsage}
   co schedule list [--all | --status pending|fired|cancelled|failed]（默认活跃派单及内置周期） | get <id> | cancel <id>
   ${batchUsage}
   co barrier list | <barrierId> | create "<标题>" [--count <N>] [--mode ...] | seal <barrierId>
-  co steer <roleId> "<纠偏指令>" [--session <id>] [--queue]  立即打断并保会话纠偏（加 --queue 则等本轮跑完再执行）
+  co steer <roleId> "<写清客观原因与新指令>" [--session <id>] [--queue]  立即打断并保会话纠偏（禁拿「老板拍板」替代因果；加 --queue 则等本轮跑完再执行）
   co abort <roleId> [--task <taskId>] [--run <runId>] [--session <id>] [--reason "..."]  默认级联止损其名下在途后代子任务树（--task 可撤回排队任务）
   co abort --children [--task <parentTaskId>] [--reason "..."]  一键级联中止名下全部在途子任务树（不中止调用者自身）
   co abort ephemeral-reviewer [--task <taskId>] [--reason "..."]  中止指定审阅或调用者有权中止的全部审阅
