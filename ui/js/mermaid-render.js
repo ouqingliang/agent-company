@@ -37,14 +37,19 @@ const ALLOWED_SVG_TAGS = new Set([
 const ALLOWED_HTML_TAGS = new Set([
   "div", "span", "p", "br", "b", "strong", "i", "em", "u", "small", "sub", "sup", "code", "ul", "ol", "li",
 ]);
+const ALLOWED_XMLNS_VALUES = new Set([
+  "http://www.w3.org/2000/svg",
+  "http://www.w3.org/1999/xhtml",
+  "http://www.w3.org/1999/xlink",
+]);
 const FORBIDDEN_SOURCE_PATTERNS = [
-  /^\s*---(?:\r?\n|$)/,
-  /@\{[^}]*\bimg\s*:/i,
+  /^\s*---[ \t]*(?:\r?\n|$)/,
+  /@\{[^}]*["']?\bimg\b["']?\s*:/i,
   /<\s*(?:script|iframe|object|embed|link|meta|img|image|audio|video|source|form|input|button|textarea|select)\b/i,
   /\bon[a-z]+\s*=/i,
   /\b(?:javascript|vbscript|file)\s*:/i,
   /\bdata\s*:\s*text\/html/i,
-  /(?:https?:)?\/\//i,
+  /\/\//,
   /@import\b/i,
   /\burl\s*\(\s*['"]?\s*(?!#)/i,
   /%%\s*\{[\s\S]*?\}\s*%%/,
@@ -100,32 +105,50 @@ export function validateMermaidSource(source) {
   return { ok: true, reason: "" };
 }
 
-function sanitizeStyleText(cssText) {
-  return String(cssText || "")
+function sanitizeStyleText(cssText, scopeId = "") {
+  let out = String(cssText || "")
     .replace(/@import\b[^;]*;?/gi, "")
     .replace(/url\s*\(\s*['"]?\s*(?!#)[^)]*\)/gi, "none")
     .replace(/expression\s*\([^)]*\)/gi, "none")
     .replace(/\bposition\s*:\s*(?:fixed|absolute)/gi, "position:static")
     .replace(/(^|[},])\s*(?:html|body|\*|:root)(?=\s*[{,:>])/gi, "$1 .ac-mermaid-blocked");
+  if (scopeId) {
+    const prefix = `#${scopeId}`;
+    out = out.replace(/(^|\})\s*([^{@}][^{}]*?)\s*\{/g, (full, close, selectors) => {
+      const scoped = selectors
+        .split(",")
+        .map((sel) => {
+          const s = sel.trim();
+          if (!s || s.startsWith(prefix)) return s;
+          return `${prefix} ${s}`;
+        })
+        .filter(Boolean)
+        .join(", ");
+      return `${close}${scoped}{`;
+    });
+  }
+  return out;
 }
 
 function isSafeRefValue(val) {
-  const v = String(val || "").trim();
-  if (!v) return false;
-  return v.startsWith("#");
+  return String(val || "").trim().startsWith("#");
 }
 
 function sanitizeElementAttrs(el) {
   for (const attr of [...el.attributes]) {
     const name = attr.name.toLowerCase();
     const val = String(attr.value || "");
+    if (name === "xmlns" || name === "xmlns:xlink") {
+      if (!ALLOWED_XMLNS_VALUES.has(val.trim())) el.removeAttribute(attr.name);
+      continue;
+    }
     if (name.startsWith("on") || name === "src" || name === "srcset" || name === "action" || name === "formaction") {
       el.removeAttribute(attr.name);
     } else if (name === "href" || name === "xlink:href") {
       if (!isSafeRefValue(val)) el.removeAttribute(attr.name);
     } else if (name === "style") {
       el.setAttribute(attr.name, sanitizeStyleText(val));
-    } else if (/url\s*\(\s*['"]?\s*(?!#)/i.test(val) || /(?:https?:)?\/\//i.test(val) || /javascript:|vbscript:|data:text\/html/i.test(val)) {
+    } else if (/url\s*\(\s*['"]?\s*(?!#)/i.test(val) || /\/\//.test(val) || /javascript:|vbscript:|data:text\/html/i.test(val)) {
       el.removeAttribute(attr.name);
     }
   }
@@ -138,6 +161,7 @@ export function sanitizeMermaidSvg(svgText) {
   const parsed = parser.parseFromString(raw, "text/html");
   const svgEl = parsed.querySelector("svg");
   if (!svgEl) return "";
+  const scopeId = String(svgEl.getAttribute("id") || "").replace(/[^A-Za-z0-9_-]/g, "");
 
   const walk = (el) => {
     sanitizeElementAttrs(el);
@@ -150,7 +174,7 @@ export function sanitizeMermaidSvg(svgText) {
         continue;
       }
       if (tag === "style") {
-        child.textContent = sanitizeStyleText(child.textContent);
+        child.textContent = sanitizeStyleText(child.textContent, scopeId);
       }
       walk(child);
     }
@@ -201,9 +225,11 @@ function showFallback(container, source, reason) {
 
 export function svgToDataUrl(svgHtml, theme = resolveMermaidTheme()) {
   let xml = String(svgHtml || "");
-  if (!/xmlns=/.test(xml)) {
+  if (!/<svg\b[^>]*\bxmlns=/.test(xml)) {
     xml = xml.replace("<svg", '<svg xmlns="http://www.w3.org/2000/svg"');
   }
+  // Ensure XHTML namespace is present on direct HTML children inside <foreignObject> for standalone <img> rendering
+  xml = xml.replace(/(<foreignObject\b[^>]*>\s*<(div|span|p)\b)(?![^>]*\bxmlns=)/gi, '$1 xmlns="http://www.w3.org/1999/xhtml"');
   const bg = theme === "dark" ? "#0b0e14" : "#ffffff";
   if (/style="([^"]*)"/.test(xml)) {
     xml = xml.replace(/<svg([^>]*?)style="([^"]*)"/, `<svg$1style="background:${bg};$2"`);

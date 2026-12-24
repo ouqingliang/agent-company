@@ -1,7 +1,7 @@
 import { store } from "../store.js";
 import { esc, renderMarkdown } from "../markdown.js";
 import { api } from "../api.js";
-import { showToast, showConfirm } from "../desktop-ux.js";
+import { isChatPinnedToBottom, showToast, showConfirm } from "../desktop-ux.js";
 
 const decisionButtons = ".dec-opt, .dec-submit";
 const submittingDecisions = new Set();
@@ -123,7 +123,7 @@ function restoreChatFocus({ decDrafts, stackScroll, focus }) {
 
 export function getPinnedChatList() {
   const list = document.getElementById("chatList");
-  return list && list.scrollHeight - list.scrollTop - list.clientHeight <= 24 ? list : null;
+  return isChatPinnedToBottom(list) ? list : null;
 }
 
 export function renderCeoTopicBar(handlers = lastTopicHandlers) {

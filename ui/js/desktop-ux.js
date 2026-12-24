@@ -114,12 +114,36 @@ export const MIN_FILE_PANEL_WIDTH = 320;
 export const STICK_BOTTOM_THRESHOLD_PX = 24;
 const RESIZERS_WIDTH = 8;
 
+export function isChatPinnedToBottom(chatList) {
+  return Boolean(chatList && chatList.scrollHeight - chatList.scrollTop - chatList.clientHeight <= STICK_BOTTOM_THRESHOLD_PX);
+}
+
+function findViewportAnchor(chatList) {
+  if (!chatList || typeof chatList.querySelectorAll !== "function" || typeof chatList.getBoundingClientRect !== "function") {
+    return null;
+  }
+  const listTop = chatList.getBoundingClientRect().top;
+  for (const node of chatList.querySelectorAll(".msg")) {
+    const r = node.getBoundingClientRect();
+    if (r.bottom > listTop + 1) {
+      return { node, top: r.top };
+    }
+  }
+  return null;
+}
+
 export function withChatScrollAnchor(chatList, mutate) {
   const el = chatList && typeof chatList.scrollHeight === "number" ? chatList : null;
-  const stickBottom = Boolean(el && el.scrollHeight - el.scrollTop - el.clientHeight <= STICK_BOTTOM_THRESHOLD_PX);
+  const stickBottom = isChatPinnedToBottom(el);
+  const anchor = !stickBottom ? findViewportAnchor(el) : null;
   mutate();
-  if (stickBottom && el) {
+  if (!el) return;
+  if (stickBottom) {
     el.scrollTop = el.scrollHeight;
+  } else if (anchor && anchor.node.isConnected) {
+    const nextTop = anchor.node.getBoundingClientRect().top;
+    const delta = nextTop - anchor.top;
+    if (Math.abs(delta) > 0.5) el.scrollTop += delta;
   }
 }
 
@@ -160,6 +184,17 @@ export function applyLayoutPrefs() {
 }
 
 export function toggleSidebar() {
+  // Between 769px and 1080px, opening the file panel temporarily hides the left sidebar via CSS;
+  // don't overwrite the user's persisted sidebarCollapsed preference while it is transiently hidden.
+  if (
+    typeof window !== "undefined" &&
+    window.innerWidth >= 769 &&
+    window.innerWidth <= 1080 &&
+    document.body?.classList?.contains("file-panel-open")
+  ) {
+    document.getElementById("btnMdReaderClose")?.click?.();
+    return;
+  }
   const next = !document.body.classList.contains("sidebar-collapsed");
   document.body.classList.toggle("sidebar-collapsed", next);
   saveLayoutPrefs({ sidebarCollapsed: next });

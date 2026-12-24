@@ -17,7 +17,7 @@ import {
   openNewRoleModal,
 } from "../ui/js/views/modals.js";
 import { cancelActiveResize, clampFilePanelWidth, initDesktopLayout, initKeyboardShortcuts } from "../ui/js/desktop-ux.js";
-import { buildMermaidConfig, sanitizeMermaidSvg, validateMermaidSource } from "../ui/js/mermaid-render.js";
+import { buildMermaidConfig, sanitizeMermaidSvg, svgToDataUrl, validateMermaidSource } from "../ui/js/mermaid-render.js";
 import { bindMarkdownReaderDelegation, shouldReloadForBootCommit } from "../ui/js/main.js";
 
 delete process.env.AGENT_COMPANY_AUTH_TOKEN;
@@ -821,7 +821,10 @@ test("T9-8. Offline Mermaid rendering contract, strict security mode, SVG saniti
     'flowchart LR\n  A["<img src=https://evil.example/x.png>"]',
     'flowchart LR\n  A["<image href=https://evil.example/x.png/>"]',
     'flowchart LR\n  A@{ img: "/local/leak.png", label: "x" }',
+    'flowchart LR\n  A@{ "img": "/local/leak.png", label: "x" }',
+    "flowchart LR\n  A@{ 'img': '/local/leak.png', label: 'x' }",
     'flowchart LR\n  A["//evil.example/x.png"]',
+    '---   \nconfig:\n  theme: base\n---\nflowchart LR\n  A-->B',
     '---\nconfig:\n  theme: base\n---\nflowchart LR\n  A-->B',
     'flowchart LR\n  A["click"]\n  style A background:url(https://evil.example/bg.png)',
     '%%{init: {"securityLevel": "loose"}}%%\nflowchart LR\n  A-->B',
@@ -830,6 +833,13 @@ test("T9-8. Offline Mermaid rendering contract, strict security mode, SVG saniti
   ]) {
     assert.equal(validateMermaidSource(unsafe).ok, false, `Must reject unsafe source: ${unsafe}`);
   }
+
+  // svgToDataUrl preserves/restores XHTML namespace on direct <foreignObject> HTML children for standalone <img> rendering
+  const dataUrl = svgToDataUrl('<svg><foreignObject><div>飞书<br>归属</div></foreignObject></svg>', "dark");
+  const decodedSvg = decodeURIComponent(dataUrl.replace(/^data:image\/svg\+xml;charset=utf-8,/, ""));
+  assert.match(decodedSvg, /<svg[^>]*xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+  assert.match(decodedSvg, /<div xmlns="http:\/\/www\.w3\.org\/1999\/xhtml"/);
+  assert.match(decodedSvg, /<br\s*\/>/);
 
   // Without browser DOMParser, sanitizeMermaidSvg refuses to emit unparsed SVG (real DOMParser branch is tested in headless Chromium)
   assert.equal(sanitizeMermaidSvg("<svg><text>OK</text></svg>"), "");

@@ -529,7 +529,7 @@ export async function openFilePanel(filePath, { baseDir = "", history = [] } = {
       const toggleBtn = $("btnMdToggleRaw");
       if (bodyEl) {
         bodyEl._mdHistory = [...history];
-        renderMermaidBlocks(bodyEl);
+        if (typeof MutationObserver === "undefined") renderMermaidBlocks(bodyEl);
       }
       if (toggleBtn && bodyEl && rawEl) {
         toggleBtn.style.display = "";
