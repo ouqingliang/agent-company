@@ -181,7 +181,7 @@ const BUILTIN_COMMANDS = new Set([
 
 const JSON_BOOL_COMMANDS = new Set(["mem", "decide", "task", "abort", "doc-lint"]);
 
-const LONG_FLAG_RE = /^--[a-zA-Z0-9][a-zA-Z0-9_-]*(?:=[\s\S]*)?$/;
+const LONG_FLAG_RE = /^--+[a-zA-Z0-9_][a-zA-Z0-9_-]*(?:=[\s\S]*)?$/;
 const SHORT_FLAG_RE = /^-[a-zA-Z][a-zA-Z0-9_-]*(?:=[\s\S]*)?$/;
 
 function isOptionLike(arg) {
@@ -336,7 +336,7 @@ function assertFileFlag(file) {
 
 function resolveExclusiveContent(text, file, { trim = false } = {}) {
   assertFileFlag(file);
-  if (String(text ?? "").trim() && file !== undefined) {
+  if (text.trim() && file !== undefined) {
     throw new Error("--file 与位置参数正文不能同时使用，请只保留其一");
   }
   if (file !== undefined) {
@@ -1094,6 +1094,9 @@ try {
   }
 
   if (cmd === "self-upgrade") {
+    if (pos.length > 1 || (pos.length === 1 && pos[0] !== "status" && pos[0] !== "cancel")) {
+      throw new Error('用法: co self-upgrade [--wait] [--status|--cancel] [--commit "<msg>"] [--force] [--dry-run]');
+    }
     if (pos[0] === "status" || "status" in flags) {
       const out = await req("GET", "/api/system/upgrade");
       console.log(JSON.stringify(out, null, 2));
