@@ -145,11 +145,57 @@ const VAL_FLAGS = new Set([
 
 const ALL_KNOWN_FLAGS = new Set([...BOOL_FLAGS, ...VAL_FLAGS]);
 
+const UNKNOWN_FLAG_HINTS = {
+  "--cwd": "--dir",
+  "--workdir": "--dir",
+  "--bg": "--async",
+  "--background": "--async",
+  "--detach": "--async",
+  "--body": "--file",
+  "--ref": "--ref-file",
+  "--target": "--target-file",
+};
+
+const BUILTIN_COMMANDS = new Set([
+  "help",
+  "--help",
+  "-h",
+  "meeting",
+  "org",
+  "decide",
+  "report",
+  "delegate",
+  "batch",
+  "barrier",
+  "schedule",
+  "steer",
+  "abort",
+  "inbox",
+  "task",
+  "ask",
+  "session",
+  "mem",
+  "role",
+  "sync",
+  "self-upgrade",
+  "review",
+  "doc-lint",
+]);
+
 export function parseFlags(args, { jsonOutput = false } = {}) {
   const pos = [];
   const flags = {};
+  let afterDoubleDash = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (afterDoubleDash) {
+      pos.push(a);
+      continue;
+    }
+    if (a === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
     if (a === "--new") flags.newSession = true;
     else if (a === "--push") flags.push = true;
     else if (a === "--async") flags.async = true;
@@ -184,6 +230,18 @@ export function parseFlags(args, { jsonOutput = false } = {}) {
       } else {
         flags[key] = value;
       }
+    } else if (typeof a === "string" && a.startsWith("--") && a.length > 2) {
+      const eqIdx = a.indexOf("=");
+      const flagName = eqIdx === -1 ? a : a.slice(0, eqIdx);
+      if (eqIdx !== -1 && ALL_KNOWN_FLAGS.has(flagName)) {
+        throw new Error(
+          BOOL_FLAGS.has(flagName)
+            ? `布尔参数 ${flagName} 不接受 "=" 赋值`
+            : `参数 ${flagName} 不支持 "=" 写法，请改用 ${flagName} <值>`
+        );
+      }
+      const hint = UNKNOWN_FLAG_HINTS[flagName];
+      throw new Error(`未知参数: ${a}${hint ? `（请改用 ${hint}）` : ""}`);
     } else {
       pos.push(a);
     }
@@ -249,6 +307,20 @@ function readTextFile(file) {
   return fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
 }
 
+function resolveExclusiveContent(text, file, { trim = false, label = "位置参数正文" } = {}) {
+  if (file !== undefined && !String(file).trim()) {
+    throw new Error("--file 需要指定文件路径");
+  }
+  if (String(text ?? "").trim() && file !== undefined) {
+    throw new Error(`--file 与${label}不能同时使用，请只保留其一`);
+  }
+  if (file !== undefined) {
+    const content = readTextFile(file);
+    return trim ? content.trim() : content;
+  }
+  return text;
+}
+
 function delegationCwd(value) {
   return typeof value === "string" && value.trim() ? path.resolve(value) : value ?? null;
 }
@@ -261,18 +333,38 @@ if (isCliEntry) await main();
 
 async function main() {
 const [, , cmd, ...rest] = process.argv;
-const { pos, flags } = parseFlags(rest, {
-  jsonOutput:
-    (cmd === "mem" && rest[0] === "search") ||
-    (cmd === "decide" && rest[0] === "list") ||
-    (cmd === "task" && ["children", "mine"].includes(rest[0])) ||
-    cmd === "abort" ||
-    cmd === "doc-lint",
-});
 
 try {
   const paths = resolveCompanyPaths({ codeDir: path.resolve(path.dirname(__filename), "..") });
-  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h" || flags.help) {
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
+    printUsage();
+    process.exit(0);
+  }
+  if (!BUILTIN_COMMANDS.has(cmd)) {
+    const extScript = /^[a-z0-9][a-z0-9-]{0,47}$/.test(cmd) && paths.companyDir
+      ? path.join(paths.companyDir, "tools", `co-${cmd}.mjs`)
+      : null;
+    if (extScript && fs.lstatSync(extScript, { throwIfNoEntry: false })?.isFile()) {
+      const child = spawnSync(process.execPath, [extScript, ...rest], {
+        cwd: process.cwd(),
+        env: buildCompanyEnv(paths),
+        stdio: "inherit",
+      });
+      if (child.error) throw child.error;
+      process.exitCode = child.status ?? 1;
+      return;
+    }
+    throw new Error(`未知子命令: ${cmd}`);
+  }
+  const { pos, flags } = parseFlags(rest, {
+    jsonOutput:
+      (cmd === "mem" && rest[0] === "search") ||
+      (cmd === "decide" && rest[0] === "list") ||
+      (cmd === "task" && ["children", "mine"].includes(rest[0])) ||
+      cmd === "abort" ||
+      cmd === "doc-lint",
+  });
+  if (flags.help) {
     if (cmd === "meeting") console.log(meetingUsage);
     else printUsage();
     process.exit(0);
@@ -342,10 +434,7 @@ try {
   }
 
   if (cmd === "report") {
-    let content = pos.join(" ");
-    if (!content && flags.file) {
-      content = readTextFile(flags.file);
-    }
+    const content = resolveExclusiveContent(pos.join(" "), flags.file);
     if (!content.trim()) {
       throw new Error('用法: co report "<正文>" [--title "<标题>"] [--file <路径>] [--progress]');
     }
@@ -364,10 +453,7 @@ try {
 
   if (cmd === "delegate") {
     const [to, ...msgParts] = pos;
-    let description = msgParts.join(" ").trim();
-    if (!description && flags.file) {
-      description = readTextFile(flags.file).trim();
-    }
+    const description = resolveExclusiveContent(msgParts.join(" ").trim(), flags.file, { trim: true });
     if (!to || !description) {
       throw new Error('用法: co delegate <roleId> "<任务>" [--file <文件>] [--dir <目录>] [--barrier <id>] [--new] [--async|--sync] [--wake|--no-wake] [--soft-timeout <d>]');
     }
@@ -416,13 +502,24 @@ try {
   }
 
   if (cmd === "batch") {
+    if (flags.file !== undefined && !String(flags.file).trim()) {
+      throw new Error("--file 需要指定文件路径");
+    }
+    if (flags.json !== undefined && !String(flags.json).trim()) {
+      throw new Error("--json 需要指定 JSON 内容");
+    }
+    const posJson = pos.join(" ").trim();
+    const sources = [flags.file !== undefined, flags.json !== undefined, Boolean(posJson)].filter(Boolean).length;
+    if (sources > 1) {
+      throw new Error("--file、--json 与位置参数 JSON 不能同时使用，请只保留其一");
+    }
     let rawSpec = null;
-    if (flags.file) {
-      rawSpec = JSON.parse(fs.readFileSync(flags.file, "utf8").replace(/^\uFEFF/, ""));
-    } else if (flags.json) {
+    if (flags.file !== undefined) {
+      rawSpec = JSON.parse(readTextFile(flags.file));
+    } else if (flags.json !== undefined) {
       rawSpec = JSON.parse(String(flags.json).replace(/^\uFEFF/, ""));
-    } else if (pos.length) {
-      rawSpec = JSON.parse(pos.join(" "));
+    } else if (posJson) {
+      rawSpec = JSON.parse(posJson);
     } else {
       throw new Error('用法: co batch --file <tasks.json> | --json \'<json>\' [--title "<批次标题>"] [--mode all_or_any_fail|all_settled] [--soft-timeout <d>]');
     }
@@ -541,10 +638,7 @@ try {
     };
     if (sub === "add") {
       const [toRole, ...msgParts] = pos.slice(1);
-      let description = msgParts.join(" ").trim();
-      if (!description && flags.file) {
-        description = readTextFile(flags.file).trim();
-      }
+      const description = resolveExclusiveContent(msgParts.join(" ").trim(), flags.file, { trim: true });
       if (!toRole || !description) {
         throw new Error(
           '用法: co schedule add <roleId> "<任务>" (--at ... | --in ... | --every ... | --daily HH:MM) [--when-file <path>] [--notify <roleId>] [--file <path>] [--title ...] [--dir <p>] [--new] [--silent|--no-silent]'
@@ -1010,6 +1104,7 @@ try {
   if (cmd === "review") {
     if (flags.runtime !== undefined && !flags.runtime.trim()) throw new Error("--runtime 不能为空");
     if (flags.model !== undefined && !flags.model.trim()) throw new Error("--model 不能为空");
+    if (flags.file !== undefined && !String(flags.file).trim()) throw new Error("--file 需要指定文件路径");
     const requirement = [pos.join(" "), flags.file && readTextFile(flags.file)].filter(Boolean).join("\n\n").trim();
     const out = await req("POST", "/api/internal/review", {
       callerRole: CALLER, requirement, tier: flags.tier, cwd: flags.dir || process.cwd(), callerCwd: process.cwd(), diffRange: flags.diff,
@@ -1032,6 +1127,13 @@ try {
         throw new Error("--max-chars 必须为正整数");
       }
       maxChars = parsed;
+    }
+    if (flags.file !== undefined && !String(flags.file).trim()) {
+      throw new Error("--file 需要指定文件路径");
+    }
+    const inputSources = [flags.text !== undefined, flags.file !== undefined, Boolean(pos[0])].filter(Boolean).length;
+    if (inputSources > 1) {
+      throw new Error("--text、--file 与位置参数路径不能同时使用，请只保留其一");
     }
     const target = flags.file || pos[0] || "";
     let content = "";
@@ -1057,21 +1159,6 @@ try {
     if (flags.json) console.log(JSON.stringify(result, null, 2));
     else console.log(formatDocLintReport(result, { source }));
     process.exitCode = result.ok ? 0 : 2;
-  } else {
-    const extScript = /^[a-z0-9][a-z0-9-]{0,47}$/.test(cmd) && paths.companyDir
-      ? path.join(paths.companyDir, "tools", `co-${cmd}.mjs`)
-      : null;
-    if (extScript && fs.lstatSync(extScript, { throwIfNoEntry: false })?.isFile()) {
-      const child = spawnSync(process.execPath, [extScript, ...rest], {
-        cwd: process.cwd(),
-        env: buildCompanyEnv(paths),
-        stdio: "inherit",
-      });
-      if (child.error) throw child.error;
-      process.exitCode = child.status ?? 1;
-      return;
-    }
-    throw new Error(`未知子命令: ${cmd}`);
   }
 } catch (err) {
   console.error(`[co error] ${err.message}`);
