@@ -932,7 +932,7 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
           bodyEl.innerHTML = renderMarkdown(full.content);
           hydrateCachedMermaid(bodyEl);
         }
-        msgEl.querySelector(".msg-expand-wrap")?.remove();
+        (btn.isConnected !== false ? btn.closest(".msg-expand-wrap") : msgEl.querySelector(".msg-expand-wrap"))?.remove();
       } else {
         render();
       }
