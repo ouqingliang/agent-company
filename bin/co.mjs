@@ -188,7 +188,9 @@ function isOptionLike(arg) {
   return typeof arg === "string" && (arg === "--" || LONG_FLAG_RE.test(arg) || SHORT_FLAG_RE.test(arg));
 }
 
-export function parseFlags(args, { jsonOutput = false } = {}) {
+const SELF_UPGRADE_ALLOWED_FLAGS = new Set(["wait", "cancel", "commit", "msg", "force", "dryRun", "status", "help"]);
+
+export function parseFlags(args, { jsonOutput = false, boolStatus = false } = {}) {
   const pos = [];
   const flags = {};
   let afterDoubleDash = false;
@@ -226,6 +228,7 @@ export function parseFlags(args, { jsonOutput = false } = {}) {
     else if (a === "--include-archive") flags.includeArchive = true;
     else if (a === "--children") flags.children = true;
     else if (a === "--json" && jsonOutput) flags.json = true;
+    else if (a === "--status" && boolStatus) flags.status = true;
     else if (VAL_FLAGS.has(a)) {
       const next = args[i + 1];
       const isMissingValue = next === undefined || isOptionLike(next);
@@ -250,7 +253,10 @@ export function parseFlags(args, { jsonOutput = false } = {}) {
       const eqIdx = a.indexOf("=");
       const flagName = eqIdx === -1 ? a : a.slice(0, eqIdx);
       if (eqIdx !== -1 && ALL_KNOWN_FLAGS.has(flagName)) {
-        const isBool = BOOL_FLAGS.has(flagName) || (flagName === "--json" && jsonOutput);
+        const isBool =
+          BOOL_FLAGS.has(flagName) ||
+          (flagName === "--json" && jsonOutput) ||
+          (flagName === "--status" && boolStatus);
         throw new Error(
           isBool
             ? `布尔参数 ${flagName} 不接受 "=" 赋值`
@@ -343,7 +349,7 @@ function resolveExclusiveContent(text, file, { trim = false } = {}) {
     const content = readTextFile(file);
     return trim ? content.trim() : content;
   }
-  return text;
+  return trim ? text.trim() : text;
 }
 
 function delegationCwd(value) {
@@ -381,7 +387,10 @@ try {
     }
     throw new Error(`未知子命令: ${cmd}`);
   }
-  const { pos, flags } = parseFlags(rest, { jsonOutput: JSON_BOOL_COMMANDS.has(cmd) });
+  const { pos, flags } = parseFlags(rest, {
+    jsonOutput: JSON_BOOL_COMMANDS.has(cmd),
+    boolStatus: cmd === "self-upgrade",
+  });
   if (flags.help) {
     if (cmd === "meeting") console.log(meetingUsage);
     else printUsage();
@@ -471,7 +480,7 @@ try {
 
   if (cmd === "delegate") {
     const [to, ...msgParts] = pos;
-    const description = resolveExclusiveContent(msgParts.join(" ").trim(), flags.file, { trim: true });
+    const description = resolveExclusiveContent(msgParts.join(" "), flags.file, { trim: true });
     if (!to || !description) {
       throw new Error(`用法: ${delegateUsage}`);
     }
@@ -654,7 +663,7 @@ try {
     };
     if (sub === "add") {
       const [toRole, ...msgParts] = pos.slice(1);
-      const description = resolveExclusiveContent(msgParts.join(" ").trim(), flags.file, { trim: true });
+      const description = resolveExclusiveContent(msgParts.join(" "), flags.file, { trim: true });
       if (!toRole || !description) {
         throw new Error(`用法: ${scheduleAddUsage}`);
       }
@@ -1094,10 +1103,15 @@ try {
   }
 
   if (cmd === "self-upgrade") {
+    const unsupported = Object.keys(flags).find((k) => !SELF_UPGRADE_ALLOWED_FLAGS.has(k));
+    if (unsupported) {
+      const flagLabel = unsupported === "dryRun" ? "--dry-run" : `--${unsupported}`;
+      throw new Error(`self-upgrade 不支持参数 ${flagLabel}`);
+    }
     if (pos.length > 1 || (pos.length === 1 && pos[0] !== "status" && pos[0] !== "cancel")) {
       throw new Error('用法: co self-upgrade [--wait] [--status|--cancel] [--commit "<msg>"] [--force] [--dry-run]');
     }
-    if (pos[0] === "status" || "status" in flags) {
+    if (pos[0] === "status" || flags.status) {
       const out = await req("GET", "/api/system/upgrade");
       console.log(JSON.stringify(out, null, 2));
       process.exit(0);
