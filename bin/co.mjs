@@ -342,7 +342,7 @@ function assertFileFlag(file) {
 
 function resolveExclusiveContent(text, file, { trim = false } = {}) {
   assertFileFlag(file);
-  if (text.trim() && file !== undefined) {
+  if (file !== undefined && text.trim()) {
     throw new Error("--file 与位置参数正文不能同时使用，请只保留其一");
   }
   if (file !== undefined) {
@@ -386,6 +386,12 @@ try {
       return;
     }
     throw new Error(`未知子命令: ${cmd}`);
+  }
+  if (cmd === "self-upgrade") {
+    const legacyIdx = rest.findIndex((a) => a === "--" || a === "--goal" || a === "--interrupt");
+    if (legacyIdx !== -1 && rest[legacyIdx] !== "--") {
+      throw new Error(`self-upgrade 不支持参数 ${rest[legacyIdx]}`);
+    }
   }
   const { pos, flags } = parseFlags(rest, {
     jsonOutput: JSON_BOOL_COMMANDS.has(cmd),
@@ -1105,8 +1111,7 @@ try {
   if (cmd === "self-upgrade") {
     const unsupported = Object.keys(flags).find((k) => !SELF_UPGRADE_ALLOWED_FLAGS.has(k));
     if (unsupported) {
-      const flagLabel = unsupported === "dryRun" ? "--dry-run" : `--${unsupported}`;
-      throw new Error(`self-upgrade 不支持参数 ${flagLabel}`);
+      throw new Error(`self-upgrade 不支持参数 --${unsupported}`);
     }
     if (pos.length > 1 || (pos.length === 1 && pos[0] !== "status" && pos[0] !== "cancel")) {
       throw new Error('用法: co self-upgrade [--wait] [--status|--cancel] [--commit "<msg>"] [--force] [--dry-run]');

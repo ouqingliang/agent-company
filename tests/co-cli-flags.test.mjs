@@ -165,6 +165,10 @@ test("CLI rejects unknown flags and --file/positional conflicts across subcomman
   await expectCoError(["self-upgrade", "--json", "status"], /self-upgrade 不支持参数 --json/, env);
   await expectCoError(["self-upgrade", "--json", "cancel"], /self-upgrade 不支持参数 --json/, env);
   await expectCoError(["self-upgrade", "--status=true"], /布尔参数 --status 不接受 "=" 赋值/, env);
+  await expectCoError(["self-upgrade", "--goal", "status"], /self-upgrade 不支持参数 --goal/, env);
+  await expectCoError(["self-upgrade", "--goal", "cancel"], /self-upgrade 不支持参数 --goal/, env);
+  await expectCoError(["self-upgrade", "--interrupt"], /self-upgrade 不支持参数 --interrupt/, env);
+  await expectCoError(["self-upgrade", "--", "--goal"], /用法: co self-upgrade/, env);
   await expectCoError(["decide", "--json", "--_pending_only", "list"], /未知参数: --_pending_only/, env);
   const frontMatter = await runCo(["doc-lint", "--text", "---\ntitle: 示例\n---\n正文", "--json"], env);
   assert.equal(JSON.parse(frontMatter.stdout).ok, true);
