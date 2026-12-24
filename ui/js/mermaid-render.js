@@ -251,7 +251,7 @@ function loadMermaid() {
   return mermaidLoadPromise;
 }
 
-function showFallback(container, source, reason) {
+function showFallback(container, source, reason, key = "") {
   const stage = container.querySelector(".md-mermaid-stage") || container;
   const note = reason ? `<div class="md-mermaid-error">⚠️ Mermaid 图表渲染失败，已回退显示源码：${esc(reason)}</div>` : "";
   withChatScrollAnchor(
@@ -259,6 +259,10 @@ function showFallback(container, source, reason) {
     () => {
       stage.innerHTML = `${note}<pre class="md-code-block md-mermaid-fallback"><code>${esc(source)}</code></pre>`;
       container.dataset.mermaidState = "failed";
+      if (key) {
+        container.dataset.mermaidRendered = key;
+        cacheRenderedEntry(key, { error: reason });
+      }
     },
     { mutatedEl: container }
   );
@@ -295,16 +299,16 @@ function mountSvgIntoStage(el, safeSvg, key, theme) {
   el.dataset.mermaidState = "ready";
 }
 
-function cacheRenderedSvg(key, safeSvg) {
+function cacheRenderedEntry(key, entry) {
   if (renderedSvgCache.size >= MAX_SVG_CACHE) {
     const oldest = renderedSvgCache.keys().next().value;
     renderedSvgCache.delete(oldest);
   }
-  renderedSvgCache.set(key, safeSvg);
+  renderedSvgCache.set(key, entry);
 }
 
-// Synchronously restores already-rendered SVGs after chatList innerHTML rebuild so scroll height stays identical
-// and scrollTop is never double-compensated.
+// Synchronously restores already-rendered SVGs or fallback error banners after chatList innerHTML rebuild
+// so scroll height stays identical and scrollTop is never double-compensated.
 export function hydrateCachedMermaid(root = typeof document !== "undefined" ? document : null) {
   if (!root || typeof root.querySelectorAll !== "function") return 0;
   const theme = resolveMermaidTheme();
@@ -315,7 +319,15 @@ export function hydrateCachedMermaid(root = typeof document !== "undefined" ? do
     if (el.dataset.mermaidRendered === key) continue;
     const cached = renderedSvgCache.get(key);
     if (!cached) continue;
-    mountSvgIntoStage(el, cached, key, theme);
+    if (cached.svg) {
+      mountSvgIntoStage(el, cached.svg, key, theme);
+    } else {
+      const stage = el.querySelector(".md-mermaid-stage") || el;
+      const note = cached.error ? `<div class="md-mermaid-error">⚠️ Mermaid 图表渲染失败，已回退显示源码：${esc(cached.error)}</div>` : "";
+      stage.innerHTML = `${note}<pre class="md-code-block md-mermaid-fallback"><code>${esc(source)}</code></pre>`;
+      el.dataset.mermaidRendered = key;
+      el.dataset.mermaidState = "failed";
+    }
     restored += 1;
   }
   return restored;
@@ -358,8 +370,7 @@ export function renderMermaidBlocks(root = typeof document !== "undefined" ? doc
 
       const check = validateMermaidSource(source);
       if (!check.ok) {
-        el.dataset.mermaidRendered = key;
-        showFallback(el, source, check.reason);
+        showFallback(el, source, check.reason, key);
         continue;
       }
 
@@ -367,7 +378,17 @@ export function renderMermaidBlocks(root = typeof document !== "undefined" ? doc
       if (cached) {
         withChatScrollAnchor(
           el?.closest?.("#chatList"),
-          () => mountSvgIntoStage(el, cached, key, theme),
+          () => {
+            if (cached.svg) {
+              mountSvgIntoStage(el, cached.svg, key, theme);
+            } else {
+              const stage = el.querySelector(".md-mermaid-stage") || el;
+              const note = cached.error ? `<div class="md-mermaid-error">⚠️ Mermaid 图表渲染失败，已回退显示源码：${esc(cached.error)}</div>` : "";
+              stage.innerHTML = `${note}<pre class="md-code-block md-mermaid-fallback"><code>${esc(source)}</code></pre>`;
+              el.dataset.mermaidRendered = key;
+              el.dataset.mermaidState = "failed";
+            }
+          },
           { mutatedEl: el }
         );
         continue;
@@ -378,7 +399,7 @@ export function renderMermaidBlocks(root = typeof document !== "undefined" ? doc
         const result = await mermaid.render(id, source);
         const safeSvg = sanitizeMermaidSvg(result?.svg || "");
         if (!safeSvg) throw new Error("SVG 输出为空或未通过安全校验");
-        cacheRenderedSvg(key, safeSvg);
+        cacheRenderedEntry(key, { svg: safeSvg });
         withChatScrollAnchor(
           el?.closest?.("#chatList"),
           () => mountSvgIntoStage(el, safeSvg, key, theme),
@@ -388,8 +409,7 @@ export function renderMermaidBlocks(root = typeof document !== "undefined" ? doc
         try {
           document.getElementById(`d${id}`)?.remove?.();
         } catch {}
-        el.dataset.mermaidRendered = key;
-        showFallback(el, source, String(err?.message || "语法错误").split("\n")[0].slice(0, 140));
+        showFallback(el, source, String(err?.message || "语法错误").split("\n")[0].slice(0, 140), key);
       }
     }
   };
