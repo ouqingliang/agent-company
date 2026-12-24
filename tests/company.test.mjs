@@ -1677,11 +1677,9 @@ test("28. L0 Pre-Tool Transient Retry: Codex retries pre-tool startup/routing fa
   assert.equal(roArgs[roArgs.indexOf("--mode") + 1], "plan");
   assert.equal(roArgs.includes("--dangerously-skip-permissions"), false, "read-only must never skip permissions");
   const roSettingsIdx = roArgs.indexOf("--settings");
-  assert.ok(roSettingsIdx >= 0, "read-only must pass --settings allow/deny policy");
+  assert.ok(roSettingsIdx >= 0, "read-only must pass --settings deny policy");
   const roSettings = JSON.parse(roArgs[roSettingsIdx + 1]);
-  assert.ok(roSettings.permissions.allow.includes("command(git diff)"));
-  assert.ok(roSettings.permissions.allow.includes("command(rg)"));
-  assert.ok(roSettings.permissions.deny.includes("write_file(*)"));
+  assert.deepEqual(roSettings, { permissions: { deny: ["write_file(*)", "command(*)"] } });
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-codex-retry-"));
   try {
@@ -3020,7 +3018,7 @@ process.exit(0);
   }
 });
 
-test("runAntigravityWorker rejects empty SUCCESS response when denied_actions is non-empty", async () => {
+test("runAntigravityWorker rejects empty SUCCESS response when denied_actions is non-empty (even after THINKING text)", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-agy-denied-"));
   try {
     const driver = path.join(tmp, "fake-agy.mjs");
@@ -3030,6 +3028,7 @@ test("runAntigravityWorker rejects empty SUCCESS response when denied_actions is
 const rl = createInterface({ input: process.stdin });
 rl.on("line", () => {
   console.error("agy: no output produced — tool auto-denied");
+  console.log(JSON.stringify({ event: "step_update", step_update: { step_index: 0, state: "DONE", type: "THINKING", text: "Checking diff first" } }));
   console.log(JSON.stringify({ event: "step_update", step_update: { step_index: 1, state: "DONE", type: "TOOL", tool_name: "run_command" } }));
   console.log(JSON.stringify({ event: "result", result: { conversation_id: "conv-1", status: "SUCCESS", response: "", denied_actions: [{ action: "command", display_name: "Bash" }] } }));
   rl.close();

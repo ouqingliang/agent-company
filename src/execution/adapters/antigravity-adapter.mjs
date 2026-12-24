@@ -51,33 +51,9 @@ export function checkAntigravityCli(env = process.env, { binOverride = null } = 
   }
 }
 
-export const ANTIGRAVITY_READ_ONLY_SETTINGS = JSON.stringify({
+const ANTIGRAVITY_READ_ONLY_SETTINGS = JSON.stringify({
   permissions: {
-    allow: [
-      "command(git status)",
-      "command(git diff)",
-      "command(git log)",
-      "command(git show)",
-      "command(git rev-parse)",
-      "command(rg)",
-      "command(grep)",
-      "command(ls)",
-      "command(cat)",
-      "command(head)",
-      "command(tail)",
-      "command(wc)",
-      "command(stat)",
-      "command(sha256sum)",
-      "command(readlink)",
-    ],
-    deny: [
-      "write_file(*)",
-      "command(regex:.*--output(=|\\s|$).*)",
-      "command(regex:.*--ext-diff\\b.*)",
-      "command(regex:.*--textconv\\b.*)",
-      "command(regex:.*--pre(=|\\s|$).*)",
-      "command(regex:.*(^|[\\s/'\"])(\\.env(\\.|$|[\\s'\"/])|\\.ssh(/|$|[\\s'\"])|\\.aws(/|$|[\\s'\"])|id_rsa(\\.|$|[\\s'\"/])|id_ed25519(\\.|$|[\\s'\"/])|secrets(/|$|[\\s'\"])|antigravity-oauth-token([\\s'\"]|$)).*)",
-    ],
+    deny: ["write_file(*)", "command(*)"],
   },
 });
 
@@ -255,9 +231,10 @@ export async function runAntigravityWorker({
 
           const deniedActions = Array.isArray(result?.denied_actions) ? result.denied_actions : [];
           const deniedSummary = deniedActions.map((item) => item?.action || item?.display_name).filter(Boolean).join(", ");
-          const deniedEmpty = result?.status === "SUCCESS" && !payload.text.trim() && deniedActions.length > 0;
+          const rawResponseText = typeof result?.response === "string" ? result.response : "";
+          const deniedEmpty = result?.status === "SUCCESS" && !rawResponseText.trim() && deniedActions.length > 0;
           const ok = result?.status === "SUCCESS" && Boolean(result?.conversation_id) && !deniedEmpty;
-          const turnErr = deniedEmpty
+          const buildTurnError = () => deniedEmpty
             ? Object.assign(
                 new Error(`Antigravity CLI 无头模式自动拒绝了需授权操作 (${deniedSummary || "unknown"})，未产出回复${stderr.trim() ? `：${stderr.trim()}` : ""}`),
                 { mayHaveActed: turnMayHaveActed, workerTransient: false }
@@ -265,14 +242,14 @@ export async function runAntigravityWorker({
             : providerFailure(result?.error?.message || result?.error || "Antigravity injected turn failed", turnMayHaveActed, result?.error?.code, result?.error?.status);
           if (turnQueue.length > 0 && (ok || !turn.isPrimary)) {
             if (ok) turn.resolve(payload);
-            else turn.reject(turnErr);
+            else turn.reject(buildTurnError());
             if (turnQueue[0] && !turnQueue[0].startedAt) turnQueue[0].startedAt = Date.now();
             turnMayHaveActed = false;
             turnStarted = false;
             result = null;
             return;
           }
-          if (deniedEmpty) deniedEmptyError = turnErr;
+          if (deniedEmpty) deniedEmptyError = buildTurnError();
           pendingFinalTurn = { turn, payload: ok ? payload : null };
           ending = true;
           try { onLiveChannel?.(null); } catch {}
