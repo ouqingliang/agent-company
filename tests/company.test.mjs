@@ -1356,6 +1356,7 @@ test("23. Multi-department Barrier: fan-out batch waits for all tasks, aggregate
     );
     const barMatch = batchCliOut.match(/barrierId=([a-z0-9-]+)/i);
     assert.ok(barMatch, `Expected barrierId in co batch output: ${batchCliOut}`);
+    assert.match(batchCliOut, /立即结束当前回合释放会话以接收回调/);
     await app.orchestrator.waitForDrain();
 
     const { stdout: barDetailOut } = await execFileAsync(process.execPath, [coScript, "barrier", barMatch[1]], {

@@ -455,10 +455,62 @@ test("T8-3. Level 3 queue coalescing merges repeated callbacks & evicts barrier_
     assert.ok(mergedRun.prompt_preview.includes("SECOND_CALLBACK_SEGMENT"));
     assert.ok(mergedRun.prompt_preview.includes("---"));
     assert.equal(app.db.listRunsByRole("ops-lead", 10).length, 2, "Independent delegation runs must stay 2");
+    const busyRun = app.db.listRunsByRole("ceo", 30).find((r) => r.trigger_type === "manual");
     const blockedEvents = app.db.db
-      .prepare("SELECT payload_json FROM run_events WHERE role_id = 'ceo' AND event_type = 'status' AND payload_json LIKE '%callback_queued_behind_active_turn%'")
+      .prepare("SELECT run_id, payload_json FROM run_events WHERE role_id = 'ceo' AND event_type = 'status' AND payload_json LIKE '%callback_queued_behind_active_turn%'")
       .all();
-    assert.ok(blockedEvents.length >= 1, "Expected callback_queued_behind_active_turn status event when callbacks queue behind busy session");
+    const blockedTypes = new Set(blockedEvents.map((row) => JSON.parse(row.payload_json).triggerType));
+    assert.deepEqual([...blockedTypes].sort(), ["async_delegate_callback", "barrier_callback", "barrier_each_done"]);
+    assert.ok(blockedEvents.every((row) => row.run_id === busyRun?.id), "Blocked notice must attach to primary busy run");
+  } finally {
+    app.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("T8-3b. Callback-blocked notice targets primary run only, ignores non-callbacks/other sessions, and isolates errors", async () => {
+  const { app, base } = makeTempCompany();
+  try {
+    const o = app.orchestrator;
+    const sess = app.db.ensureDefaultRoleSession("ceo").id;
+    o.activeAbortControllers.set("run-stateless", { runId: "run-stateless", roleId: "ceo", roleSessionId: sess, primary: false });
+    o.activeAbortControllers.set("run-primary", { runId: "run-primary", roleId: "ceo", roleSessionId: sess, primary: true });
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const q = { activeCount: 1, activeSessionIds: new Set([sess]), pending: [] };
+    o.roleQueues.set("ceo", q);
+
+    // Non-callback and cross-session items must not emit notices
+    const pNonCb = o.enqueueForRole("ceo", async () => "ok", { triggerType: "delegation", roleSessionId: sess, label: "普通派单" });
+    const pOtherSess = o.enqueueForRole("ceo", async () => "ok", { triggerType: "barrier_callback", roleSessionId: "sess-other", label: "跨会话回调" });
+    const noticeCount = () => app.db.db
+      .prepare("SELECT run_id, payload_json FROM run_events WHERE event_type = 'status' AND payload_json LIKE '%callback_queued_behind_active_turn%'")
+      .all();
+    assert.equal(noticeCount().length, 0);
+
+    // Primary-only attribution when stateless run was inserted first
+    const pCb = o.enqueueForRole("ceo", () => gate, { triggerType: "barrier_callback", roleSessionId: sess, barrierId: "bar-obs", taskId: "t-obs", label: "同会话聚合" });
+    const rows = noticeCount();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].run_id, "run-primary");
+
+    // Exception isolation: addRunEvent / broadcast throwing must never reject the queued callback promise
+    const origAdd = app.db.addRunEvent.bind(app.db);
+    const origBroadcast = o.broadcast.bind(o);
+    app.db.addRunEvent = () => { throw new Error("db boom"); };
+    const pDbErr = o.enqueueForRole("ceo", async () => "db-survived", { triggerType: "async_delegate_callback", roleSessionId: sess, label: "DB异常隔离" });
+    app.db.addRunEvent = origAdd;
+    o.broadcast = (event, payload) => { if (event === "run_event") throw new Error("sse boom"); return origBroadcast(event, payload); };
+    const pSseErr = o.enqueueForRole("ceo", async () => "sse-survived", { triggerType: "barrier_each_done", roleSessionId: sess, label: "SSE异常隔离" });
+    o.broadcast = origBroadcast;
+
+    // Drain queued items manually
+    q.activeCount = 0;
+    q.activeSessionIds.clear();
+    o.activeAbortControllers.clear();
+    release("cb-ok");
+    o._pumpRoleQueue("ceo");
+    assert.deepEqual(await Promise.all([pNonCb, pOtherSess, pCb, pDbErr, pSseErr]), ["ok", "ok", "cb-ok", "db-survived", "sse-survived"]);
   } finally {
     app.close();
     fs.rmSync(base, { recursive: true, force: true });

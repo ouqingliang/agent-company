@@ -642,21 +642,24 @@ export class CompanyOrchestrator extends EventEmitter {
   }
 
   _recordCallbackBlockedNotice(roleId, sessionId, item) {
-    let activeRunId = null;
-    for (const [rid, entry] of this.activeAbortControllers) {
-      if (entry.roleId === roleId && entry.roleSessionId === sessionId) {
-        activeRunId = rid;
-        break;
-      }
-    }
-    if (!activeRunId) return;
-    const notice = `回调已到达并排队等待当前会话释放：${item.label || item.triggerType}（请尽快结束当前回合接收）`;
-    const nowIso = new Date().toISOString();
-    const payload = { kind: "callback_queued_behind_active_turn", triggerType: item.triggerType, barrierId: item.barrierId || null, taskIds: item.taskIds || [] };
-    const id = this.db.addRunEvent(activeRunId, roleId, "status", notice, payload);
-    this.broadcast("run_event", {
-      runId: activeRunId, roleId, sessionId, taskId: item.taskIds?.[0] || null, type: "status", summary: notice, id, payload, ts: nowIso,
-    });
+    try {
+      const primary = [...this.activeAbortControllers.values()].find(
+        (entry) => entry.primary && entry.roleId === roleId && entry.roleSessionId === sessionId
+      );
+      if (!primary?.runId) return;
+      const notice = `回调已到达并排队等待当前会话释放：${item.label || item.triggerType}（请尽快结束当前回合接收）`;
+      const nowIso = new Date().toISOString();
+      const payload = {
+        kind: "callback_queued_behind_active_turn",
+        triggerType: item.triggerType,
+        barrierId: item.barrierId,
+        taskIds: item.taskIds,
+      };
+      const id = this.db.addRunEvent(primary.runId, roleId, "status", notice, payload);
+      this.broadcast("run_event", {
+        runId: primary.runId, roleId, sessionId, taskId: item.taskIds[0] || null, type: "status", summary: notice, id, payload, ts: nowIso,
+      });
+    } catch {}
   }
 
   // Every merged caller owns both a prompt and a closure bound to its task.

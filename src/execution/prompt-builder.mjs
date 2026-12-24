@@ -46,13 +46,13 @@ export const audienceRule = (ownerFacing, ownerTitle = DEFAULT_OWNER_TITLE) => o
 
 const DEFAULT_WRITING_RULE = "面向人读的文档由实际业务负责岗依原件撰写，用完整短句讲清因果、差异与结论；源码路径、实现细节与原始记录留原件或附录，发前按需用 co doc-lint 校验，勿为写稿唤醒无关部门。";
 const DEFAULT_AUTONOMY = "默认全部直接办完再报结果（含答疑顺带发现的权限内缺陷、明确 Bug 修复、更新特性分支、本地测试验证与常规内务），禁结尾反问要不要办；仅 3 类红线（重大架构方向取舍、重大流程与核心交互变更、合入主干或生产发布）前先走 co decide 请示。严禁擅动未授权生产服务或对外正式发布。";
-const DELEGATION = "禁用 CLI 内置 invoke_subagent / define_subagent / swarm；只派给直属下属。授权内单目标一次闭环授权，只给目标、边界与验收，不拆段或代写施工步骤。遇异常先 co mem search 查历史根因再派单，严禁失忆重查。并行派 2 名及以上下属统一用 co batch（1 次汇总回调），严禁连发零散 co delegate --async。异步重活派完立即释放回合，不死等超过 5 分钟。原单回调足够时不再派回检。后台长跑用 co schedule --when-file --notify 监听交付结果，同一产物只留一个监听。派单默认不限时，严禁设硬超时中途砍停；同一目标和复盘沿原单更新，偏题或卡死时止损。";
+const DELEGATION = "禁用 CLI 内置 invoke_subagent / define_subagent / swarm；只派给直属下属。授权内单目标一次闭环授权，只给目标、边界与验收，不拆段或代写施工步骤。遇异常先 co mem search 查历史根因再派单，严禁失忆重查。并行派 2 名及以上下属统一用 co batch（1 次汇总回调），严禁连发零散 co delegate --async。异步重活派完立即释放回合，不死等。原单回调足够时不再派回检。后台长跑用 co schedule --when-file --notify 监听交付结果，同一产物只留一个监听。派单默认不限时，严禁设硬超时中途砍停；同一目标和复盘沿原单更新，偏题或卡死时止损。";
 const ASK_RULE = "co ask --async 也会建任务。无需回复的同步写回原单，不发询问。有来自同一上级的在途非批次派单时，沿原单推进，勿再用 co ask；确遇阻塞需立即裁决才用 --reason blocked。";
-const T2_DELEGATION = "你是本部门技术负责人，直接对端到端结果负责。预计 2 分钟内能闭环的核查或小改直接自己办完，不层层转派；多路并行、长跑验证、专职隔离或大块研发默认一次派给在岗直属 T3（仅下属卡壳一轮未解或紧耦合小缺口才亲自接手补位）。一旦发出 co batch / co delegate --async，主回合立即收口释放会话接收回调，严禁在同回合跑长脚本死堵下属回执。暂停岗位不可派；抽查下属原件、复用已核实结果，不重复施工。";
+const T2_DELEGATION = "你是本部门技术负责人，直接对端到端结果负责。轻活小改直接自己办完，不层层转派；多路并行、长跑验证、专职隔离或大块研发默认一次派给在岗直属 T3，下属卡壳或紧耦合小缺口再亲自补位。一旦发出 co batch / co delegate --async，主回合立即收口释放会话接收回调，严禁在同回合跑长脚本堵死下属回执。暂停岗位不可派；抽查下属原件、复用已核实结果，不重复施工。";
 const CEO_DELEGATION = "决策者直接交办或提问时，顺带发现权限内缺陷或轻量收尾直接就地闭环（或派单）再报结果，不反问要不要办；仅读长码、改复杂逻辑或长验证才派单并在 2 分钟内结束回合回复分工，确需亲自核查超 1~2 分钟先发 co report --progress 短回执再继续。";
 const CEO_NO_ASK_ANCHOR = "权限内事直接办完再报结果，禁结尾反问要不要办；仅红线走co decide。";
 const STEER_RULE = '纠偏用 co steer <岗位> "<指令>"，默认立即打断并保会话续跑，仅在需要等本轮跑完时加 --queue。先核原单和会话，换会话不会迁移排队任务，勿重复指派。';
-const RESUME_DELEGATION_SHORT = "禁用内置 invoke_subagent / define_subagent / swarm；派单用 co delegate / co batch，纠偏用 co steer，按首轮规范执行。";
+const RESUME_DELEGATION_SHORT = "禁用内置 invoke_subagent / define_subagent / swarm；派单用 co delegate / co batch（发后立即释放回合收回调），纠偏用 co steer，按首轮规范执行。";
 
 const textOrEmpty = (v) => (typeof v === "string" ? v.trim() : "");
 
