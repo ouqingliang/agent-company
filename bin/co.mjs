@@ -181,14 +181,11 @@ const BUILTIN_COMMANDS = new Set([
 
 const JSON_BOOL_COMMANDS = new Set(["mem", "decide", "task", "abort", "doc-lint"]);
 
-const LONG_FLAG_RE = /^--[a-zA-Z0-9][a-zA-Z0-9-]*(?:=[\s\S]*)?$/;
-const SHORT_FLAG_RE = /^-[a-zA-Z][a-zA-Z0-9]*(?:=[\s\S]*)?$/;
+const LONG_FLAG_RE = /^--[a-zA-Z0-9][a-zA-Z0-9_-]*(?:=[\s\S]*)?$/;
+const SHORT_FLAG_RE = /^-[a-zA-Z][a-zA-Z0-9_-]*(?:=[\s\S]*)?$/;
 
 function isOptionLike(arg) {
-  return (
-    typeof arg === "string" &&
-    (arg === "--" || ALL_KNOWN_FLAGS.has(arg) || LONG_FLAG_RE.test(arg) || SHORT_FLAG_RE.test(arg))
-  );
+  return typeof arg === "string" && (arg === "--" || LONG_FLAG_RE.test(arg) || SHORT_FLAG_RE.test(arg));
 }
 
 export function parseFlags(args, { jsonOutput = false } = {}) {
