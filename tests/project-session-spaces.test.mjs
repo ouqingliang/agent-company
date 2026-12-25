@@ -470,9 +470,12 @@ test("5. P1-2 & P1-3: slug validation (400), cross-project cwd rebind, intern cr
   });
   assert.equal(internA.status, 200);
 
-  // Cannot include intern-a in proj-c creation OR invite into proj-b -> 400
+  // Cannot include intern-a in proj-c creation (as member OR lead) OR invite into proj-b -> 400
   const badInit = await req("POST", "/api/projects", { slug: "proj-c", name: "项目 C", members: ["ceo", "intern-a"] });
   assert.equal(badInit.status, 400);
+  assert.equal(fs.existsSync(path.join(companyDir, "projects", "proj-c")), false);
+  const badLead = await req("POST", "/api/projects", { slug: "proj-c", name: "项目 C", lead: "intern-a" });
+  assert.equal(badLead.status, 400);
   assert.equal(fs.existsSync(path.join(companyDir, "projects", "proj-c")), false);
   const badInvite = await req("POST", "/api/projects/proj-b/members", { roleId: "intern-a" });
   assert.equal(badInvite.status, 400);

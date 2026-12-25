@@ -150,6 +150,11 @@ export async function handleEntityRoutes({
       sendJson(res, 403, { error: `越权拦截：${callerId} 无权将项目主责设为 owner` });
       return true;
     }
+    const leadRole = leadId === "owner" ? null : registry.get(leadId);
+    if (leadRole?.scopeProject && leadRole.scopeProject !== slug) {
+      sendJson(res, 400, { error: `实习生 ${leadId} 已绑定项目 ${leadRole.scopeProject}，不能设为 ${slug} 主责` });
+      return true;
+    }
 
     const bindSessionId = String(body.sessionId || "").trim();
     let existingSess = null;
