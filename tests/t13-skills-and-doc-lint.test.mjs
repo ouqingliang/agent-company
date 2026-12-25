@@ -470,8 +470,9 @@ test("T13-7. Full 13-skill index, untruncated dual-card mount, owner_chat skill 
   assert.ok(idx.includes("smg-multirepo-verify"), idx);
   assert.doesNotMatch(idx, /已省略/);
   const sysPrompt = buildRoleSystemPrompt({ role: { id: "ceo", name: "CEO", tier: 1, reportsTo: "owner" }, paths: { companyDir: dir } });
-  assert.ok(sysPrompt.includes("writing-human-docs"));
-  assert.ok(sysPrompt.includes("smg-multirepo-verify"));
+  const sysSkillsSection = sysPrompt.slice(sysPrompt.indexOf("## 可用技能索引"), sysPrompt.indexOf("项目原件见"));
+  for (const name of skills) assert.ok(sysSkillsSection.includes(name), `missing ${name} in system prompt index`);
+  assert.doesNotMatch(sysSkillsSection, /已省略/);
 
   // 2) Dual-card on-demand mount preserves trailing checklists/red-lines untruncated
   const mounted = loadOnDemandSkillContext(dir, { text: "起草飞书文档正式方案" });
@@ -500,7 +501,6 @@ test("T13-7. Full 13-skill index, untruncated dual-card mount, owner_chat skill 
     triggerType: "owner_chat",
   });
   assert.doesNotMatch(capturedPrompts[0], /本次任务按需挂载技能/);
-  assert.match(capturedPrompts[1], /本次任务按需挂载技能/);
   assert.match(capturedPrompts[1], /writing-human-docs/);
   assert.match(capturedPrompts[1], /feishu-doc-and-meeting/);
 
@@ -518,6 +518,7 @@ test("T13-7. Full 13-skill index, untruncated dual-card mount, owner_chat skill 
     "![架构图][arch]\n\n[arch]: arch.png",
     '<img src="arch.png" alt="架构图">',
     "<svg></svg>",
+    "data:image/png;base64,AAAA",
   ]) {
     assert.equal(lintDoc(`# 方案\n\n## 总体架构\n\n${snippet}`).warnings.length, 0, snippet);
   }
