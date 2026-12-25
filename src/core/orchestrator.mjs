@@ -26,6 +26,7 @@ import { handleRoleFailureEscalation } from "./escalation.mjs";
 import { abortMeeting, closeMeeting, interjectMeeting, startMeeting } from "./meetings.mjs";
 import { assertValidWorkingDir, createAbortError } from "../execution/adapters/process-utils.mjs";
 import { REVIEWER, runUnbiasedReview } from "./review.mjs";
+import { getProjectMemberSet, readProjectManifest } from "./projects.mjs";
 import { createBarrier, delegateBatch, evaluateBarrier, getBarrierDetail, sealBarrier } from "./barrier.mjs";
 import {
   askPeer,
@@ -233,6 +234,7 @@ export class CompanyOrchestrator extends EventEmitter {
       const runRow = runEntry ? this.db.getRun(runEntry.runId) : null;
       return {
         ...s,
+        projectSlug: s.project_slug || "",
         runtimeStatus: working ? "working" : "idle",
         activeRunId: runEntry?.runId || null,
         activeActivity: working ? (runRow?.activity || "运行中...") : "",
@@ -242,7 +244,7 @@ export class CompanyOrchestrator extends EventEmitter {
     });
   }
 
-  createRoleTopicSession(roleId, { title, cwd = "", resourceLocks = [], createdBy = "owner" } = {}) {
+  createRoleTopicSession(roleId, { title, cwd = "", resourceLocks = [], createdBy = "owner", projectSlug = "" } = {}) {
     const role = this.registry.get(roleId);
     if (!role) throw Object.assign(new Error(`Role not found: ${roleId}`), { status: 404 });
     const cleanTitle = String(title || "").trim();
@@ -254,6 +256,12 @@ export class CompanyOrchestrator extends EventEmitter {
         { status: 409 }
       );
     }
+    const cleanProjectSlug = String(projectSlug || "").trim();
+    let effectiveCwd = String(cwd || "").trim();
+    if (!effectiveCwd && cleanProjectSlug) {
+      const projDir = path.join(this.paths.companyDir, "projects", cleanProjectSlug);
+      if (fs.existsSync(projDir)) effectiveCwd = projDir;
+    }
     this.db.ensureDefaultRoleSession(roleId, { runtime: role.runtime });
     const session = this.db.createRoleSession({
       id: uid("sess"),
@@ -261,15 +269,16 @@ export class CompanyOrchestrator extends EventEmitter {
       title: cleanTitle,
       kind: "topic",
       runtime: role.runtime,
-      cwd: String(cwd || "").trim(),
+      cwd: effectiveCwd,
       resourceLocks,
       createdBy,
+      projectSlug: cleanProjectSlug,
     });
     this.broadcast("sessions_updated", { roleId, sessions: this.getRoleSessions(roleId) });
     return session;
   }
 
-  updateRoleTopicSession(roleId, sessionId, { title, status, cwd, resourceLocks } = {}) {
+  updateRoleTopicSession(roleId, sessionId, { title, status, cwd, resourceLocks, projectSlug } = {}) {
     const role = this.registry.get(roleId);
     if (!role) throw Object.assign(new Error(`Role not found: ${roleId}`), { status: 404 });
     const existing = this.db.getRoleSession(sessionId);
@@ -302,6 +311,7 @@ export class CompanyOrchestrator extends EventEmitter {
     }
     if (cwd !== undefined) patch.cwd = String(cwd || "").trim();
     if (resourceLocks !== undefined) patch.resourceLocks = resourceLocks;
+    if (projectSlug !== undefined) patch.projectSlug = String(projectSlug || "").trim();
     const updated = Object.keys(patch).length ? this.db.updateRoleSession(sessionId, patch) : this.db.getRoleSession(sessionId);
     this.broadcast("sessions_updated", { roleId, sessions: this.getRoleSessions(roleId) });
     return updated;
@@ -385,6 +395,7 @@ export class CompanyOrchestrator extends EventEmitter {
     title = "",
     cwd = "",
     resourceLocks = [],
+    projectSlug = "",
   }) {
     const targetRole = this.registry.get(toRole);
     if (!targetRole) throw Object.assign(new Error(`目标岗位不存在: ${toRole}`), { status: 400 });
@@ -400,6 +411,9 @@ export class CompanyOrchestrator extends EventEmitter {
       return existing.id;
     }
 
+    const callerSess = callerSessionId ? this.db.getRoleSession(callerSessionId) : null;
+    const resolvedProjectSlug = String(projectSlug || callerSess?.project_slug || "").trim();
+
     const cleanNewTopic = String(newTopic || "").trim();
     if (cleanNewTopic) {
       const created = this.createRoleTopicSession(toRole, {
@@ -407,16 +421,35 @@ export class CompanyOrchestrator extends EventEmitter {
         cwd: cwd || "",
         resourceLocks,
         createdBy: fromRole,
+        projectSlug: resolvedProjectSlug,
       });
       return created.id;
     }
 
-    const callerSess = callerSessionId ? this.db.getRoleSession(callerSessionId) : null;
     if (fromRole === toRole) {
       if (callerSess && callerSess.role_id === toRole && callerSess.status === "active") {
         return callerSess.id;
       }
       return defaultRoleSessionId(toRole);
+    }
+
+    // Project-scoped routing applies to ALL roles (including maxConcurrency = 1):
+    // reuse or create a dedicated topic session per (role, project_slug) with zero new locks.
+    if (resolvedProjectSlug) {
+      const existingProjSess = this.db.findActiveSessionByProject(toRole, resolvedProjectSlug);
+      if (existingProjSess) return existingProjSess.id;
+      const manifest = readProjectManifest(this.paths.companyDir, resolvedProjectSlug);
+      const projTitle = String(manifest?.name || resolvedProjectSlug).trim().slice(0, 60);
+      const projDir = path.join(this.paths.companyDir, "projects", resolvedProjectSlug);
+      const projCwd = cwd || (manifest && fs.existsSync(projDir) ? projDir : "");
+      const created = this.createRoleTopicSession(toRole, {
+        title: projTitle,
+        cwd: projCwd,
+        resourceLocks,
+        createdBy: fromRole,
+        projectSlug: resolvedProjectSlug,
+      });
+      return created.id;
     }
 
     if (callerSess?.kind === "topic" && callerSess.status === "active" && Number(targetRole.maxConcurrency || 1) > 1) {
@@ -487,12 +520,18 @@ export class CompanyOrchestrator extends EventEmitter {
       const companyDefaultDir = resolveCompanyWorkDir(this.paths?.companyDir, this.configStore.loadConfig().defaultCwd);
       const defaultCompanyKey = companyDefaultDir ? cwdKey(companyDefaultDir) : null;
       const workspacesKey = this.paths?.companyDir ? cwdKey(path.join(this.paths.companyDir, "workspaces")) : null;
+      const projectsKey = this.paths?.companyDir ? cwdKey(path.join(this.paths.companyDir, "projects")) : null;
       const isInWorkspaces = Boolean(
         targetKey &&
           workspacesKey &&
           (targetKey === workspacesKey || targetKey.startsWith(workspacesKey + path.sep))
       );
-      if (targetKey && targetKey !== defaultRoleKey && targetKey !== defaultCompanyKey && !isInWorkspaces) {
+      const isInProjects = Boolean(
+        targetKey &&
+          projectsKey &&
+          (targetKey === projectsKey || targetKey.startsWith(projectsKey + path.sep))
+      );
+      if (targetKey && targetKey !== defaultRoleKey && targetKey !== defaultCompanyKey && !isInWorkspaces && !isInProjects) {
         locks.add(`cwd:${targetKey}`);
       }
     }
@@ -1618,6 +1657,8 @@ export class CompanyOrchestrator extends EventEmitter {
           title: s.title,
           kind: s.kind,
           status: s.status,
+          projectSlug: s.project_slug || "",
+          project_slug: s.project_slug || "",
           runtimeStatus: s.runtimeStatus,
           activeRunId: s.activeRunId,
           activeActivity: s.activeActivity,
@@ -1895,6 +1936,10 @@ export class CompanyOrchestrator extends EventEmitter {
     this._checkDrainResolved();
 
     this.registry.deleteRole(roleId);
+    const archivedSessions = this.db.archiveSessionsByRole(roleId);
+    if (archivedSessions.length) {
+      this.broadcast("sessions_updated", { roleId, sessions: [] });
+    }
 
     const { cancelledTasks, cancelledRunCount } = this.db.cleanupTasksForDeletedRole(
       roleId,
@@ -1918,6 +1963,7 @@ export class CompanyOrchestrator extends EventEmitter {
       roleId,
       cancelledTaskIds: cancelledTasks.map((t) => t.id),
       cancelledRunCount,
+      archivedSessionIds: archivedSessions.map((s) => s.id),
     };
   }
 
@@ -2190,7 +2236,15 @@ export class CompanyOrchestrator extends EventEmitter {
     return null;
   }
 
-  _rolePromptInputs(role, companyConfig) {
+  _rolePromptInputs(role, companyConfig, { session = null } = {}) {
+    const projectSlug = String(session?.project_slug || "").trim();
+    const manifest = projectSlug ? readProjectManifest(this.paths.companyDir, projectSlug) : null;
+    const project = projectSlug ? (manifest || { slug: projectSlug, name: projectSlug }) : null;
+    const rawReports = this.registry.getDirectReports(role.id);
+    const memberSet = manifest ? getProjectMemberSet(manifest) : null;
+    const directReports = memberSet
+      ? rawReports.filter((r) => memberSet.has(r.id))
+      : rawReports.filter((r) => !r.scopeProject);
     return {
       role, companyConfig,
       paths: this.paths,
@@ -2198,7 +2252,8 @@ export class CompanyOrchestrator extends EventEmitter {
       unreadInboxCount: role.id === "ceo" ? this.db.listCeoInbox({ status: "unread" }).length : 0,
       memoryIndexText: this.memoryStore?.getIndexText() || "",
       skillsIndexText: loadPromptSkillsIndex(this.paths.companyDir),
-      directReports: this.registry.getDirectReports(role.id),
+      directReports,
+      project,
     };
   }
 
@@ -2964,20 +3019,20 @@ export class CompanyOrchestrator extends EventEmitter {
         startSessionEpoch = this._getSessionEpoch(roleId, platformSessionId);
         this.db.resetRoleSessionProvider({ sessionId: platformSessionId, roleId, resetBy, reason: `上级触发新会话 (${triggerType})` });
       }
-      const promptInputs = this._rolePromptInputs(role, liveConfig);
+      const promptInputs = this._rolePromptInputs(role, liveConfig, { session: platformSession });
       const policy = loadCompanyPromptPolicy({ companyConfig: liveConfig, paths: this.paths });
-      const { directReports, memoryIndexText, skillsIndexText } = promptInputs;
+      const { directReports, project, memoryIndexText, skillsIndexText } = promptInputs;
       const otherSessions = this._getSiblingSessionsForPrompt(roleId, platformSessionId);
       const activeSubtasks = this._getActiveSubtasksForPrompt(roleId, taskId);
       const contextHash = computeContextHash(memoryIndexText, skillsIndexText, {
-        role, directReports, rules: fingerprintWorkspaceRules(this.paths, effectiveCwd, role.domainRefs),
+        role, directReports, project, rules: fingerprintWorkspaceRules(this.paths, effectiveCwd, role.domainRefs),
         policy,
       });
       providerSession = { sessionId: platformSessionId, roleId, runtime: role.runtime, contextHash, cwd: cwd ? effectiveCwd : undefined };
       const systemPrompt = buildRoleSystemPrompt({ ...promptInputs, ownerFacing, cwd: effectiveCwd, otherSessions, activeSubtasks, policy });
       const prevHash = activeCtxHash;
       const resumeAnchor = buildResumeRoleAnchor({
-        role, directReports, ownerFacing, cwd: effectiveCwd, paths: this.paths, otherSessions, activeSubtasks, policy,
+        role, directReports, project, ownerFacing, cwd: effectiveCwd, paths: this.paths, otherSessions, activeSubtasks, policy,
         contextDelta: sessionIdToUse && prevHash && prevHash !== contextHash
           ? { prevHash, nextHash: contextHash, indexPath: this.memoryStore?.indexPath } : null,
       });

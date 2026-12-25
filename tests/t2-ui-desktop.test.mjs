@@ -73,7 +73,7 @@ test("3. main.js uses the lite state, updates alerts from stats and keeps role t
   const mainSrc = fs.readFileSync(path.join(CODE_ROOT, "ui/js/main.js"), "utf8");
   assert.match(mainSrc, /api\("\/api\/state\?view=lite"\)/);
   assert.doesNotMatch(mainSrc, /api\("\/api\/state"\)/);
-  assert.doesNotMatch(mainSrc, /\/api\/(tasks|ceo-inbox|trigger-logs|objectives|projects)\b/);
+  assert.doesNotMatch(mainSrc, /\/api\/(tasks|ceo-inbox|trigger-logs|objectives)\b/);
   assert.match(mainSrc, /addEventListener\("stats_updated"/);
   assert.match(mainSrc, /emp\.hasTriggers/);
   assert.match(mainSrc, /id="actTrigger"/);

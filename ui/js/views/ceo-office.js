@@ -9,21 +9,67 @@ const submittingDecisions = new Set();
 export const DEFAULT_CEO_SESSION_ID = "sess-default-ceo";
 let lastTopicHandlers = {};
 
-export function findCeoSession(sessionId) {
+export function defaultSessionIdForRole(roleId = "ceo") {
+  return `sess-default-${roleId || "ceo"}`;
+}
+
+function getSessionsForRole(roleId = "ceo") {
+  if (roleId === "ceo") return store.ceoSessions || [];
+  const stored = store.roleSessions?.[roleId];
+  if (Array.isArray(stored) && stored.length) return stored;
+  const emp = (store.employees || []).find((e) => e.id === roleId);
+  return Array.isArray(emp?.activeSessions) ? emp.activeSessions : [];
+}
+
+function getArchivedSessionsForRole(roleId = "ceo") {
+  if (roleId === "ceo") return store.ceoArchivedSessions || [];
+  return store.roleArchivedSessions?.[roleId] || [];
+}
+
+function getSelectedSessionIdForRole(roleId = "ceo") {
+  if (roleId === "ceo") return store.selectedCeoSessionId || DEFAULT_CEO_SESSION_ID;
+  return store.selectedSessionByRole?.[roleId] || defaultSessionIdForRole(roleId);
+}
+
+function getShowArchivedForRole(roleId = "ceo") {
+  if (roleId === "ceo") return Boolean(store.ceoShowArchived);
+  return Boolean(store.roleShowArchived?.[roleId]);
+}
+
+function getUnreadMapForRole(roleId = "ceo") {
+  if (roleId === "ceo") return store.ceoUnreadSessions || {};
+  return store.roleUnreadSessions?.[roleId] || {};
+}
+
+export function findSessionForRole(roleId, sessionId) {
   if (!sessionId) return null;
   return (
-    (store.ceoSessions || []).find((s) => s.id === sessionId) ||
-    (store.ceoArchivedSessions || []).find((s) => s.id === sessionId) ||
+    getSessionsForRole(roleId).find((s) => s.id === sessionId) ||
+    getArchivedSessionsForRole(roleId).find((s) => s.id === sessionId) ||
     null
   );
 }
 
-export function resolveCeoSessionTitle(sessionId, fallbackTitle = "") {
+export function findCeoSession(sessionId) {
+  return findSessionForRole("ceo", sessionId);
+}
+
+export function findProjectBySlug(slug) {
+  const clean = String(slug || "").trim();
+  if (!clean) return null;
+  return (store.projects || []).find((p) => p.slug === clean) || { slug: clean, name: clean, status: "active", members: [], tempMembers: [] };
+}
+
+export function resolveSessionTitle(roleId, sessionId, fallbackTitle = "") {
   if (fallbackTitle && String(fallbackTitle).trim()) return String(fallbackTitle).trim();
-  const sess = findCeoSession(sessionId);
+  const sess = findSessionForRole(roleId, sessionId);
   if (sess) return sess.kind === "default" ? "默认会话" : (sess.title || sess.id);
-  if (!sessionId || sessionId === DEFAULT_CEO_SESSION_ID) return "默认会话";
+  if (!sessionId || sessionId === defaultSessionIdForRole(roleId)) return "默认会话";
   return sessionId;
+}
+
+export function resolveCeoSessionTitle(sessionId, fallbackTitle = "") {
+  return resolveSessionTitle("ceo", sessionId, fallbackTitle);
 }
 
 function getSelectedCeoSession() {
@@ -34,17 +80,28 @@ function isSelectedCeoSessionArchived() {
   return Boolean(getSelectedCeoSession()?.status === "archived");
 }
 
+function getSelectedRoleSession(roleId) {
+  if (roleId === "ceo") return getSelectedCeoSession();
+  return findSessionForRole(roleId, getSelectedSessionIdForRole(roleId));
+}
+
 export function liveTurnKey(roleId, sessionId = null) {
-  if (roleId !== "ceo") return roleId;
-  return `ceo:${sessionId || store.selectedCeoSessionId || DEFAULT_CEO_SESSION_ID}`;
+  if (roleId === "ceo") return `ceo:${sessionId || store.selectedCeoSessionId || DEFAULT_CEO_SESSION_ID}`;
+  const sid = sessionId || getSelectedSessionIdForRole(roleId);
+  if (!sid || sid === defaultSessionIdForRole(roleId)) return roleId;
+  return `${roleId}:${sid}`;
 }
 
 export function chatAttachmentKey(roleId, sessionId = null) {
-  if (roleId !== "ceo") return roleId;
-  if (sessionId) return `ceo:${sessionId}`;
-  return store.ceoViewMode === "overview"
-    ? "ceo:__overview__"
-    : `ceo:${store.selectedCeoSessionId || DEFAULT_CEO_SESSION_ID}`;
+  if (roleId === "ceo") {
+    if (sessionId) return `ceo:${sessionId}`;
+    return store.ceoViewMode === "overview"
+      ? "ceo:__overview__"
+      : `ceo:${store.selectedCeoSessionId || DEFAULT_CEO_SESSION_ID}`;
+  }
+  const sid = sessionId || getSelectedSessionIdForRole(roleId);
+  if (!sid || sid === defaultSessionIdForRole(roleId)) return roleId;
+  return `${roleId}:${sid}`;
 }
 
 export function bindDecisionGestures(root) {
@@ -127,23 +184,31 @@ export function getPinnedChatList() {
   return isChatPinnedToBottom(list) ? list : null;
 }
 
-export function renderCeoTopicBar(handlers = lastTopicHandlers) {
+export function renderCeoTopicBar(handlers = lastTopicHandlers, roleId = "ceo") {
   if (handlers) lastTopicHandlers = handlers;
   const box = document.getElementById("ceoTopicBarBox");
   if (!box) return "";
-  const activeSessions = (store.ceoSessions || []).filter((s) => s.status !== "archived");
+  const isCeo = roleId === "ceo";
+  const defSessId = defaultSessionIdForRole(roleId);
+  const selectedSessId = getSelectedSessionIdForRole(roleId);
+  const activeSessions = getSessionsForRole(roleId).filter((s) => s.status !== "archived");
   const sessionsToShow = activeSessions.length
     ? [...activeSessions].sort((a, b) => (a.kind === "default" ? -1 : b.kind === "default" ? 1 : 0))
-    : [{ id: DEFAULT_CEO_SESSION_ID, title: "默认会话", kind: "default", status: "active" }];
-  const archivedSessions = (store.ceoArchivedSessions || []).filter((s) => s.status === "archived");
-  const isOverview = store.ceoViewMode === "overview";
+    : [{ id: defSessId, title: "默认会话", kind: "default", status: "active" }];
+  const archivedSessions = getArchivedSessionsForRole(roleId).filter((s) => s.status === "archived");
+  const showArchived = getShowArchivedForRole(roleId);
+  const unreadMap = getUnreadMapForRole(roleId);
+  const isOverview = isCeo && store.ceoViewMode === "overview";
 
   const pillHtml = sessionsToShow
     .map((s) => {
-      const isSelected = !isOverview && store.selectedCeoSessionId === s.id;
+      const isSelected = !isOverview && selectedSessId === s.id;
       const isWorking = s.runtimeStatus === "working";
-      const hasUnread = Boolean(!isSelected && store.ceoUnreadSessions?.[s.id]);
-      const label = s.kind === "default" ? "默认会话" : (s.title || s.id);
+      const hasUnread = Boolean(!isSelected && unreadMap?.[s.id]);
+      const pSlug = s.projectSlug || s.project_slug || "";
+      const rawLabel = s.kind === "default" ? "默认会话" : (s.title || s.id);
+      const label = pSlug ? `📁 ${rawLabel}` : rawLabel;
+      const projCls = pSlug ? " is-project" : "";
       const dot = isWorking
         ? '<span class="topic-dot working" title="运行中"></span>'
         : hasUnread
@@ -151,31 +216,32 @@ export function renderCeoTopicBar(handlers = lastTopicHandlers) {
         : "";
       if (s.kind === "topic") {
         return `<span class="topic-pill-group${isSelected ? " active" : ""}">
-          <button type="button" class="topic-pill topic-pill-main${isSelected ? " active" : ""}" data-ceo-view="topic" data-session-id="${esc(
+          <button type="button" class="topic-pill topic-pill-main${projCls}${isSelected ? " active" : ""}" data-ceo-view="topic" data-session-id="${esc(
             s.id
           )}" role="tab" aria-selected="${isSelected}">${dot}<span class="topic-pill-label">${esc(label)}</span></button>
           <button type="button" class="topic-archive-btn" data-archive-session="${esc(s.id)}" title="归档话题「${esc(
-            label
-          )}」" aria-label="归档 ${esc(label)}"><svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="3" width="12" height="3" rx="1"/><path d="M3 6v6.5A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6"/><path d="M6.5 9.5h3"/></svg></button>
+            rawLabel
+          )}」" aria-label="归档 ${esc(rawLabel)}"><svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="3" width="12" height="3" rx="1"/><path d="M3 6v6.5A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6"/><path d="M6.5 9.5h3"/></svg></button>
         </span>`;
       }
-      return `<button type="button" class="topic-pill${isSelected ? " active" : ""}" data-ceo-view="topic" data-session-id="${esc(
+      return `<button type="button" class="topic-pill${projCls}${isSelected ? " active" : ""}" data-ceo-view="topic" data-session-id="${esc(
         s.id
       )}" role="tab" aria-selected="${isSelected}">${dot}<span class="topic-pill-label">${esc(label)}</span></button>`;
     })
     .join("");
 
-  const archivedRowHtml = store.ceoShowArchived
+  const archivedRowHtml = showArchived
     ? `<div class="archived-topics-row" id="archivedTopicsRow">
         <span class="archived-row-label">已归档：</span>
         ${
           archivedSessions.length
             ? archivedSessions
                 .map((s) => {
-                  const isSelected = !isOverview && store.selectedCeoSessionId === s.id;
-                  return `<button type="button" class="topic-pill archived${isSelected ? " active" : ""}" data-ceo-view="topic" data-session-id="${esc(
+                  const isSelected = !isOverview && selectedSessId === s.id;
+                  const pSlug = s.projectSlug || s.project_slug || "";
+                  return `<button type="button" class="topic-pill archived${pSlug ? " is-project" : ""}${isSelected ? " active" : ""}" data-ceo-view="topic" data-session-id="${esc(
                     s.id
-                  )}" title="只读查看已归档话题「${esc(s.title || s.id)}」">📦 ${esc(s.title || s.id)}</button>`;
+                  )}" title="只读查看已归档话题「${esc(s.title || s.id)}」">${pSlug ? "📁" : "📦"} ${esc(s.title || s.id)}</button>`;
                 })
                 .join("")
             : '<span class="archived-empty">暂无已归档话题</span>'
@@ -183,35 +249,64 @@ export function renderCeoTopicBar(handlers = lastTopicHandlers) {
       </div>`
     : "";
 
-  box.innerHTML = `<div class="topic-bar" id="ceoTopicBar" role="tablist" aria-label="CEO 话题会话">
-    <button type="button" class="topic-pill topic-overview${isOverview ? " active" : ""}" data-ceo-view="overview" role="tab" aria-selected="${isOverview}">📊 总汇报</button>
+  const currentSess = !isOverview ? findSessionForRole(roleId, selectedSessId) : null;
+  const activeProjSlug = currentSess?.projectSlug || currentSess?.project_slug || "";
+  const activeProj = activeProjSlug ? findProjectBySlug(activeProjSlug) : null;
+  const projMemberCount = activeProj
+    ? new Set([...(activeProj.members || []), ...(activeProj.tempMembers || []), ...(activeProj.lead && activeProj.lead !== "owner" ? [activeProj.lead] : [])]).size
+    : 0;
+  const projectMetaHtml = activeProj
+    ? `<div class="project-meta-bar" id="projectMetaBar" data-project-slug="${esc(activeProj.slug)}">
+        <span>📁 <strong>${esc(activeProj.name)}</strong> · <code>projects/${esc(activeProj.slug)}/</code> · ${projMemberCount} 人${activeProj.status === "archived" ? " · 已归档" : ""}</span>
+        ${activeProj.status !== "archived"
+          ? `<span class="project-meta-actions">
+              <button type="button" class="sm" id="btnProjectInviteMember">+ 拉入成员</button>
+              <button type="button" class="sm" id="btnProjectNewMember">+ 新建成员</button>
+              <button type="button" class="sm danger" id="btnProjectArchive">归档项目</button>
+            </span>`
+          : ""}
+      </div>`
+    : "";
+
+  box.innerHTML = `<div class="topic-bar" id="ceoTopicBar" role="tablist" aria-label="${esc(roleId)} 话题会话">
+    ${isCeo ? `<button type="button" class="topic-pill topic-overview${isOverview ? " active" : ""}" data-ceo-view="overview" role="tab" aria-selected="${isOverview}">📊 总汇报</button>` : ""}
     ${pillHtml}
     <button type="button" class="topic-pill topic-add" id="btnNewCeoTopic" title="新建独立并行话题">+ 新话题</button>
-    <button type="button" class="topic-pill topic-archived-toggle${store.ceoShowArchived ? " expanded" : ""}" id="btnToggleArchivedTopics" aria-expanded="${Boolean(
-      store.ceoShowArchived
-    )}">已归档${archivedSessions.length > 0 ? ` (${archivedSessions.length})` : ""}</button>
-  </div>${archivedRowHtml}`;
+    <button type="button" class="topic-pill topic-archived-toggle${showArchived ? " expanded" : ""}" id="btnToggleArchivedTopics" aria-expanded="${showArchived}">已归档${archivedSessions.length > 0 ? ` (${archivedSessions.length})` : ""}</button>
+  </div>${archivedRowHtml}${projectMetaHtml}`;
 
   box.onclick = (event) => {
+    if (event.target?.closest?.("#btnProjectInviteMember") && activeProj) {
+      lastTopicHandlers?.onInviteProjectMember?.(activeProj);
+      return;
+    }
+    if (event.target?.closest?.("#btnProjectNewMember") && activeProj) {
+      lastTopicHandlers?.onNewProjectMember?.(activeProj);
+      return;
+    }
+    if (event.target?.closest?.("#btnProjectArchive") && activeProj) {
+      lastTopicHandlers?.onArchiveProject?.(activeProj);
+      return;
+    }
     const archiveBtn = event.target?.closest?.("[data-archive-session]");
     if (archiveBtn) {
       event.stopPropagation?.();
-      lastTopicHandlers?.onArchiveTopic?.(archiveBtn.dataset.archiveSession);
+      lastTopicHandlers?.onArchiveTopic?.(archiveBtn.dataset.archiveSession, roleId);
       return;
     }
     if (event.target?.closest?.("#btnNewCeoTopic")) {
-      lastTopicHandlers?.onNewTopic?.();
+      lastTopicHandlers?.onNewTopic?.(roleId);
       return;
     }
     if (event.target?.closest?.("#btnToggleArchivedTopics")) {
-      lastTopicHandlers?.onToggleArchived?.();
+      lastTopicHandlers?.onToggleArchived?.(roleId);
       return;
     }
     const tabBtn = event.target?.closest?.("[data-ceo-view]");
     if (tabBtn) {
       const mode = tabBtn.dataset.ceoView;
-      const sessionId = tabBtn.dataset.sessionId || DEFAULT_CEO_SESSION_ID;
-      lastTopicHandlers?.onSwitchView?.({ mode, sessionId });
+      const sessionId = tabBtn.dataset.sessionId || defSessId;
+      lastTopicHandlers?.onSwitchView?.({ mode, sessionId, roleId });
     }
   };
   box.querySelector?.(".topic-pill.active, .topic-pill-group.active")?.scrollIntoView?.({
@@ -569,7 +664,9 @@ export function formatTraceStepsHtml(steps = []) {
 
 export function recordLiveEvent(ev) {
   if (!ev.runId || (!Object.hasOwn(traceIcon, ev.type) && ev.type !== "message")) return;
-  const key = ev.roleId === "ceo" ? liveTurnKey("ceo", ev.sessionId || DEFAULT_CEO_SESSION_ID) : ev.roleId;
+  const key = ev.roleId === "ceo"
+    ? liveTurnKey("ceo", ev.sessionId || DEFAULT_CEO_SESSION_ID)
+    : liveTurnKey(ev.roleId, ev.sessionId || null);
   let turn = store.liveTurns[key];
   if (!turn || turn.runId !== ev.runId || (ev.taskId && turn.taskId !== ev.taskId)) {
     if (turn && ev.id <= Math.max(turn.steps.at(-1)?.id ?? -1, turn.lastMessage?.id ?? -1)) return;
@@ -593,9 +690,7 @@ export function recordLiveEvent(ev) {
 }
 
 export function restoreLiveTurn(roleId, { runs = [], events = [] }, state) {
-  const runningRuns = roleId === "ceo"
-    ? runs.filter((r) => r.status === "running")
-    : runs.filter((r) => r.id === state?.activeRunId && r.status === "running");
+  const runningRuns = runs.filter((r) => r.status === "running");
   for (const run of runningRuns) {
     const taskId = (run.id === state?.activeRunId && state?.activeTaskId) || run.task_id;
     const sessionId = roleId === "ceo" ? (run.session_id || DEFAULT_CEO_SESSION_ID) : (run.session_id || null);
@@ -634,10 +729,9 @@ export function renderInlineLiveTurn(roleId) {
   const messages = roleId === "ceo" ? store.ceoMessages : store.roleMessages[roleId]?.messages;
   const reply = turn?.taskId && messages?.findLast(m => m.task_id === turn.taskId && m.sender !== "owner" && m.kind !== "instruction" && m.kind !== "activity");
   const emp = store.employees.find(e => e.id === roleId);
-  const expectedRunId = roleId === "ceo"
-    ? (findCeoSession(store.selectedCeoSessionId)?.activeRunId ??
-        ((store.selectedCeoSessionId || DEFAULT_CEO_SESSION_ID) === DEFAULT_CEO_SESSION_ID ? emp?.state?.activeRunId : null))
-    : emp?.state?.activeRunId;
+  const selectedSid = getSelectedSessionIdForRole(roleId);
+  const isDefaultSid = selectedSid === defaultSessionIdForRole(roleId);
+  const expectedRunId = findSessionForRole(roleId, selectedSid)?.activeRunId ?? (isDefaultSid ? emp?.state?.activeRunId : null);
   const active = !reply && Boolean(turn?.runId && turn.runId === expectedRunId);
   box.hidden = !turn || (!turn.steps.length && !turn.lastMessage);
   if (box.hidden) {
@@ -710,14 +804,18 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
   const name = ceo ? "CEO" : emp?.name || roleId;
   const endpoint = ceo ? "/api/ceo" : `/api/roles/${encodeURIComponent(roleId)}`;
   const room = ceo ? null : (store.roleMessages[roleId] ??= { messages: [], hasMore: false, draft: "" });
-  const renderedViewMode = ceo ? store.ceoViewMode : null;
-  const renderedSessionId = ceo ? (store.selectedCeoSessionId || DEFAULT_CEO_SESSION_ID) : null;
-  const renderedDraftKey = ceo ? (renderedViewMode === "overview" ? "__overview__" : renderedSessionId) : null;
+  const renderedViewMode = ceo ? store.ceoViewMode : "topic";
+  const renderedSessionId = ceo ? (store.selectedCeoSessionId || DEFAULT_CEO_SESSION_ID) : getSelectedSessionIdForRole(roleId);
+  const isRoleTopicSession = !ceo && renderedSessionId !== defaultSessionIdForRole(roleId);
+  const renderedDraftKey = ceo ? (renderedViewMode === "overview" ? "__overview__" : renderedSessionId) : renderedSessionId;
   const messages = () => ceo ? store.ceoMessages : room.messages;
   const attachKey = chatAttachmentKey(roleId);
   const attachment = store.chatAttachments[attachKey] ??= { images: [], uploading: 0, sending: false };
   const draft = () => {
-    if (!ceo) return room.draft;
+    if (!ceo) {
+      if (isRoleTopicSession) return room.drafts?.[renderedDraftKey] || "";
+      return room.draft;
+    }
     return Object.prototype.hasOwnProperty.call(store.ceoDrafts || {}, renderedDraftKey)
       ? store.ceoDrafts[renderedDraftKey]
       : "";
@@ -727,20 +825,23 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
       store.ceoDrafts ??= Object.create(null);
       store.ceoDrafts[renderedDraftKey] = value;
       if (roomIsCurrent()) store.ceoDraft = value;
+    } else if (isRoleTopicSession) {
+      room.drafts ??= Object.create(null);
+      room.drafts[renderedDraftKey] = value;
     } else room.draft = value;
   };
   const isShowing = () => store.selectedRoleId === roleId && store.activeTab === "chat";
   const roomIsCurrent = () =>
     ceo
       ? store.ceoViewMode === renderedViewMode && (store.selectedCeoSessionId || DEFAULT_CEO_SESSION_ID) === renderedSessionId
-      : store.roleMessages[roleId] === room;
+      : store.roleMessages[roleId] === room && getSelectedSessionIdForRole(roleId) === renderedSessionId;
   const render = (preserveScroll = true) => {
     if (isShowing() && roomIsCurrent()) renderCeoChat(container, { roleId, onRefresh, preserveScroll, topicHandlers: lastTopicHandlers });
   };
   const view = captureChatView(container);
   const unread = ceo ? store.stats.ceoInboxUnread ?? 0 : 0;
-  const selectedCeoSession = ceo ? getSelectedCeoSession() : null;
-  const archivedLocked = ceo && selectedCeoSession?.status === "archived";
+  const selectedCeoSession = getSelectedRoleSession(roleId);
+  const archivedLocked = Boolean(selectedCeoSession?.status === "archived");
   const isOverview = ceo && store.ceoViewMode === "overview";
   const prevList = preserveScroll ? document.getElementById("chatList") : null;
   const prevScrollHeight = prevList ? prevList.scrollHeight : 0;
@@ -786,7 +887,7 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
   container.innerHTML = `
     <div class="chat-wrap">
       ${ceo ? `<div id="ceoTopicBarBox"></div><div id="ceoTrippedBannerBox"></div>${archivedBannerHtml}${renderPendingDecisionsHtml()}` :
-        `<div class="banner">直连 ${esc(name)} · 不经 CEO 转述</div>`}
+        `<div id="ceoTopicBarBox"></div><div class="banner">直连 ${esc(name)} · 不经 CEO 转述</div>${archivedBannerHtml}`}
       <div class="chat-list" id="chatList" data-role="${esc(roleId)}">
         ${olderBtnHtml}
         ${
@@ -802,7 +903,7 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
           <button class="chip" id="btnClearChat" style="margin-left:auto;"${archivedLocked || isOverview ? " disabled" : ""}${archivedLocked ? ' title="已归档话题为只读，不可清空"' : isOverview ? ' title="请切入具体活跃话题后清空该话题对话"' : ""}>🗑 清空对话</button>
         </div>` : `<div class="chat-composer direct-controls">
           <button hidden data-direct="interrupt" class="sm">⚡ 立即纠偏</button><button hidden data-direct="queue" class="sm">⏳ 排队顺延</button>
-          <button class="sm" id="btnClearChat">🗑 清空对话</button>
+          <button class="sm" id="btnClearChat"${archivedLocked ? " disabled" : ""}>🗑 清空对话</button>
           <span id="directStatus" class="muted"></span>
         </div>`}
         <div class="chat-composer">
@@ -818,12 +919,13 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
 
   updateDirectControls(emp?.state);
   renderInlineLiveTurn(roleId);
-  if (ceo) { renderCeoTopicBar(lastTopicHandlers); renderCeoTrippedBanner({ onRefresh }); renderLiveStrip(); }
+  if (ceo) { renderCeoTopicBar(lastTopicHandlers, "ceo"); renderCeoTrippedBanner({ onRefresh }); renderLiveStrip(); }
+  else { renderCeoTopicBar(lastTopicHandlers, roleId); }
   const unarchiveBtn = document.getElementById("btnUnarchiveTopic");
   if (unarchiveBtn && selectedCeoSession) {
     unarchiveBtn.onclick = () => {
       unarchiveBtn.disabled = true;
-      lastTopicHandlers?.onUnarchiveTopic?.(selectedCeoSession.id);
+      lastTopicHandlers?.onUnarchiveTopic?.(selectedCeoSession.id, roleId);
     };
   }
   const quickToggle = document.getElementById("btnToggleQuickChips");
@@ -857,6 +959,8 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
             : (store.ceoSessions?.length > 0 || renderedSessionId !== DEFAULT_CEO_SESSION_ID)
             ? `sessionId=${encodeURIComponent(renderedSessionId)}&`
             : ""
+          : isRoleTopicSession
+          ? `sessionId=${encodeURIComponent(renderedSessionId)}&`
           : "";
         const res = await api(`${endpoint}/messages?${viewQuery}beforeId=${encodeURIComponent(oldestId)}&limit=20`);
         if (!roomIsCurrent()) return;
@@ -1024,12 +1128,12 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
 
   document.getElementById("btnClearChat").onclick = async () => {
     if (!isShowing() || !roomIsCurrent()) return;
-    if (ceo && (archivedLocked || isOverview)) return;
-    const targetSessionId = ceo ? renderedSessionId : null;
-    const topicTitle = ceo ? resolveCeoSessionTitle(targetSessionId) : name;
+    if (archivedLocked || isOverview) return;
+    const targetSessionId = ceo ? renderedSessionId : (isRoleTopicSession ? renderedSessionId : null);
+    const topicTitle = (ceo || isRoleTopicSession) ? resolveSessionTitle(roleId, targetSessionId) : name;
     const ok = await showConfirm({
-      title: ceo ? `清空话题「${topicTitle}」的对话历史？` : `清空 ${name} 对话历史？`,
-      message: ceo
+      title: (ceo || isRoleTopicSession) ? `清空话题「${topicTitle}」的对话历史？` : `清空 ${name} 对话历史？`,
+      message: (ceo || isRoleTopicSession)
         ? "仅清空当前话题的聊天展示，不影响其他话题、待确认项与独立记忆仓。"
         : "仅清空当前聊天展示；待确认项与独立记忆仓将完整保留。",
       confirmText: "清空对话",
@@ -1050,7 +1154,7 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
       room.hasMore = false;
     }
     if (isShowing()) renderCeoChat(container, { roleId, onRefresh, topicHandlers: lastTopicHandlers });
-    showToast(ceo ? `已清空话题「${topicTitle}」对话展示` : `已清空 ${name} 对话展示`, "info");
+    showToast((ceo || isRoleTopicSession) ? `已清空话题「${topicTitle}」对话展示` : `已清空 ${name} 对话展示`, "info");
   };
 
   if (!ceo) container.querySelectorAll("[data-direct]").forEach(btn => {
@@ -1082,6 +1186,8 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
       ? renderedViewMode === "overview"
         ? DEFAULT_CEO_SESSION_ID
         : renderedSessionId
+      : isRoleTopicSession
+      ? renderedSessionId
       : null;
     const sendingFromOverview = ceo && renderedViewMode === "overview";
     setDraft(textDraft);

@@ -166,6 +166,7 @@ export function slimEmployee(emp) {
     enabled: emp.enabled,
     title: emp.title,
     ...(emp.temporary === true ? { temporary: true } : {}),
+    ...(emp.scopeProject ? { scopeProject: emp.scopeProject } : {}),
     runtime: emp.runtime,
     model: emp.model,
     hasTriggers,

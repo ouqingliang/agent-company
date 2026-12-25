@@ -65,9 +65,7 @@ test("Wave 3 opens legacy SQLite unchanged and serves state, messages, tasks and
     const body = await response.text();
     assert.doesNotMatch(body, /"objective_id"|"objectiveId"|"objectives"|"projects"|goal-retired-fixture/);
   }
-  for (const route of ["/api/objectives", "/api/projects"]) {
-    for (const method of ["GET", "POST"]) assert.equal((await call(route, method)).status, 404);
-  }
+  for (const method of ["GET", "POST"]) assert.equal((await call("/api/objectives", method)).status, 404);
   assert.equal((await call("/api/objectives/" + legacy, "DELETE")).status, 404);
   assert.ok(["objectives.json", "projects.json"].every(name => !fs.existsSync(path.join(dir, name))));
 

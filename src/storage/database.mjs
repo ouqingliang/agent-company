@@ -199,7 +199,8 @@ export class CompanyDatabase {
         created_by TEXT NOT NULL DEFAULT 'owner',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        archived_at TEXT
+        archived_at TEXT,
+        project_slug TEXT DEFAULT ''
       );
       CREATE INDEX IF NOT EXISTS idx_role_sessions_role_status ON role_sessions(role_id, status, updated_at DESC);
 
@@ -304,8 +305,12 @@ export class CompanyDatabase {
     for (const [col, type] of [["objective_id", "TEXT"], ["session_id", "TEXT"], ["action", "TEXT"]]) {
       if (!msgCols.has(col)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${col} ${type}`);
     }
-    if (!this.db.prepare("PRAGMA table_info(role_sessions)").all().some(c => c.name === "summary_normalized")) {
+    const roleSessCols = new Set(this.db.prepare("PRAGMA table_info(role_sessions)").all().map((c) => c.name));
+    if (!roleSessCols.has("summary_normalized")) {
       this.db.exec("ALTER TABLE role_sessions ADD COLUMN summary_normalized INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!roleSessCols.has("project_slug")) {
+      this.db.exec("ALTER TABLE role_sessions ADD COLUMN project_slug TEXT DEFAULT ''");
     }
     const barrierCols = new Set(this.db.prepare("PRAGMA table_info(delegation_barriers)").all().map((c) => c.name));
     if (!barrierCols.has("caller_session_id")) {
@@ -337,6 +342,7 @@ export class CompanyDatabase {
       CREATE INDEX IF NOT EXISTS idx_tasks_caller_session ON tasks(caller_session_id);
       CREATE INDEX IF NOT EXISTS idx_tasks_target_session ON tasks(target_session_id);
       CREATE INDEX IF NOT EXISTS idx_tasks_created_by_status ON tasks(created_by, status);
+      CREATE INDEX IF NOT EXISTS idx_role_sessions_project ON role_sessions(project_slug, role_id, status);
     `);
 
     ensureUsageRollupSchema(this.db);
@@ -1195,16 +1201,17 @@ export class CompanyDatabase {
     );
   }
 
-  createRoleSession({ id, roleId, title, kind = "topic", runtime = null, cwd = "", resourceLocks = [], createdBy = "owner" }) {
+  createRoleSession({ id, roleId, title, kind = "topic", runtime = null, cwd = "", resourceLocks = [], createdBy = "owner", projectSlug = "" }) {
     const ts = this.now();
     const locks = [...new Set((Array.isArray(resourceLocks) ? resourceLocks : []).map((s) => String(s || "").trim()).filter(Boolean))];
+    const cleanProjectSlug = String(projectSlug || "").trim();
     this.db
       .prepare(
         `INSERT INTO role_sessions
-         (id, role_id, title, kind, status, runtime, provider_session_id, context_hash, turn_count, cwd, resource_locks_json, last_summary, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'active', ?, NULL, NULL, 0, ?, ?, '', ?, ?, ?)`
+         (id, role_id, title, kind, status, runtime, provider_session_id, context_hash, turn_count, cwd, resource_locks_json, last_summary, created_by, created_at, updated_at, project_slug)
+         VALUES (?, ?, ?, ?, 'active', ?, NULL, NULL, 0, ?, ?, '', ?, ?, ?, ?)`
       )
-      .run(id, roleId, String(title || "新话题").trim(), kind, runtime || null, String(cwd || ""), JSON.stringify(locks), createdBy || "owner", ts, ts);
+      .run(id, roleId, String(title || "新话题").trim(), kind, runtime || null, String(cwd || ""), JSON.stringify(locks), createdBy || "owner", ts, ts, cleanProjectSlug);
     return this.getRoleSession(id);
   }
 
@@ -1227,11 +1234,17 @@ export class CompanyDatabase {
         : nextStatus === "active"
         ? null
         : existing.archived_at;
+    const nextProjectSlug =
+      patch.projectSlug !== undefined
+        ? String(patch.projectSlug || "").trim()
+        : patch.project_slug !== undefined
+        ? String(patch.project_slug || "").trim()
+        : String(existing.project_slug || "");
     this.db
       .prepare(
         `UPDATE role_sessions
          SET title = ?, status = ?, runtime = ?, provider_session_id = ?, context_hash = ?,
-             turn_count = ?, cwd = ?, resource_locks_json = ?, last_summary = ?, summary_normalized = ?, archived_at = ?, updated_at = ?
+             turn_count = ?, cwd = ?, resource_locks_json = ?, last_summary = ?, summary_normalized = ?, archived_at = ?, updated_at = ?, project_slug = ?
          WHERE id = ?`
       )
       .run(
@@ -1247,6 +1260,7 @@ export class CompanyDatabase {
         patch.lastSummary !== undefined ? Number(Boolean(patch.summaryNormalized)) : existing.summary_normalized,
         archivedAt,
         ts,
+        nextProjectSlug,
         id
       );
     return this.getRoleSession(id);
@@ -1319,6 +1333,47 @@ export class CompanyDatabase {
     const existing = this.getRoleSession(id);
     if (!existing) return null;
     return this.updateRoleSession(id, { status: "active", archivedAt: null });
+  }
+
+  findActiveSessionByProject(roleId, projectSlug) {
+    const slug = String(projectSlug || "").trim();
+    if (!roleId || !slug) return null;
+    const row = this.db
+      .prepare(
+        `SELECT * FROM role_sessions
+         WHERE role_id = ? AND project_slug = ? AND status = 'active'
+         ORDER BY CASE WHEN kind = 'topic' THEN 0 ELSE 1 END ASC, updated_at DESC LIMIT 1`
+      )
+      .get(roleId, slug);
+    return this._hydrateRoleSession(row || null);
+  }
+
+  archiveSessionsByProject(projectSlug) {
+    const slug = String(projectSlug || "").trim();
+    if (!slug) return [];
+    const ts = this.now();
+    const rows = this.db
+      .prepare("SELECT * FROM role_sessions WHERE project_slug = ? AND status = 'active' AND kind != 'default'")
+      .all(slug);
+    if (!rows.length) return [];
+    this.db
+      .prepare("UPDATE role_sessions SET status = 'archived', archived_at = ?, updated_at = ? WHERE project_slug = ? AND status = 'active' AND kind != 'default'")
+      .run(ts, ts, slug);
+    return rows.map((r) => this._hydrateRoleSession({ ...r, status: "archived", archived_at: ts, updated_at: ts }));
+  }
+
+  archiveSessionsByRole(roleId) {
+    const cleanRoleId = String(roleId || "").trim();
+    if (!cleanRoleId) return [];
+    const ts = this.now();
+    const rows = this.db
+      .prepare("SELECT * FROM role_sessions WHERE role_id = ? AND status = 'active'")
+      .all(cleanRoleId);
+    if (!rows.length) return [];
+    this.db
+      .prepare("UPDATE role_sessions SET status = 'archived', archived_at = ?, updated_at = ? WHERE role_id = ? AND status = 'active'")
+      .run(ts, ts, cleanRoleId);
+    return rows.map((r) => this._hydrateRoleSession({ ...r, status: "archived", archived_at: ts, updated_at: ts }));
   }
 
   findActiveChildSessionForCaller(callerSessionId, targetRoleId) {

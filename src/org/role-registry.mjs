@@ -19,6 +19,17 @@ function readConcurrency(value = 1) {
   return value;
 }
 
+function readScopeProject(value) {
+  if (value == null || value === "") return "";
+  if (typeof value !== "string") throw new Error("scopeProject 必须为字符串");
+  const slug = value.trim();
+  if (!slug) return "";
+  if (slug === "_template" || !/^[a-z0-9][a-z0-9_-]*$/.test(slug)) {
+    throw new Error(`非法 scopeProject: "${slug}"`);
+  }
+  return slug;
+}
+
 function readDomainRefs(value) {
   if (value == null || (Array.isArray(value) && value.length === 0)) return undefined;
   if (!Array.isArray(value) || value.length > 4) throw new Error("domainRefs 必须为最多 4 条部门参考指针的数组");
@@ -120,12 +131,14 @@ export class RoleRegistry extends EventEmitter {
       }
     }
     const domainRefs = readDomainRefs(rawRefs);
+    const scopeProject = readScopeProject(raw.scopeProject);
     const role = {
       ...raw,
       model: roleModel(raw),
       directOwnerContact: true,
-      defaultDir: resolveCompanyWorkDir(this.companyDir, raw.defaultDir || `workspaces/${raw.id}`),
+      defaultDir: resolveCompanyWorkDir(this.companyDir, raw.defaultDir || (scopeProject ? `projects/${scopeProject}` : `workspaces/${raw.id}`)),
       guardrails: guard,
+      ...(scopeProject && { scopeProject, temporary: true }),
       ...(domainRefs && { domainRefs }),
       maxConcurrency: readConcurrency(raw.maxConcurrency),
       agentsMd,
@@ -235,7 +248,12 @@ export class RoleRegistry extends EventEmitter {
     this.validateHierarchy(spec.id, reportsTo);
 
     const domainRefs = readDomainRefs(spec.domainRefs);
-    const defaultDir = spec.defaultDir === undefined ? this.get(spec.id)?.defaultDir : spec.defaultDir;
+    const scopeProject = spec.scopeProject !== undefined
+      ? readScopeProject(spec.scopeProject)
+      : readScopeProject(this.get(spec.id)?.scopeProject);
+    const defaultDir = spec.defaultDir === undefined
+      ? (this.get(spec.id)?.defaultDir ?? (scopeProject ? `projects/${scopeProject}` : undefined))
+      : spec.defaultDir;
     if (defaultDir != null && typeof defaultDir !== "string") throw new Error("defaultDir 必须为目录字符串");
     const configuredDir = defaultDir?.trim() || null;
     const relative = configuredDir && path.relative(this.companyDir, resolveCompanyWorkDir(this.companyDir, configuredDir));
@@ -282,7 +300,8 @@ export class RoleRegistry extends EventEmitter {
       reportsTo,
       directOwnerContact: true,
       enabled: meta.enabled !== false,
-      ...(meta.temporary === true && { temporary: true }),
+      ...((meta.temporary === true || Boolean(scopeProject)) && { temporary: true }),
+      ...(scopeProject && { scopeProject }),
       defaultDir: localDir ? relative.split(path.sep).join("/") || "." : configuredDir,
       ...(domainRefs && { domainRefs }),
       ...(maxConcurrency > 1 && { maxConcurrency }),

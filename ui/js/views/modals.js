@@ -44,14 +44,16 @@ export function closeModal() {
   $("modalBackdrop")?.classList?.remove("open");
 }
 
-export function openNewRoleModal({ onCreated }) {
+export function openNewRoleModal({ onCreated, defaultScopeProject = "" }) {
   const catalog = store.runtimeCatalog || FALLBACK_RUNTIME_CATALOG;
   const firstRole = !store.employees.length;
+  const activeProjects = (store.projects || []).filter((p) => p.status !== "archived");
   const specialistEngine = { runtime: "codex", provider: "openai-codex", model: ASTRA, thinking: "max" };
   const managerEngine = { runtime: "antigravity-cli", provider: "google", model: "gemini-4-neon-high", thinking: "high" };
   const starterEngine = { runtime: "mock", provider: "mock", model: "mock-1", thinking: "low" };
   let draft = { ...(firstRole ? starterEngine : specialistEngine), permissionMode: "full" };
   let userEditedEngine = false;
+  const initIntern = Boolean(!firstRole && defaultScopeProject);
 
   openModal(`
     <h3>${firstRole ? "创建 CEO" : "新增岗位"}</h3>
@@ -59,7 +61,7 @@ export function openNewRoleModal({ onCreated }) {
       <div class="field"><label>岗位 ID (小写字母与连字符)</label><input id="nrId" placeholder="例如 eng-lead" ${firstRole ? 'value="ceo" readonly' : ""} /></div>
       <div class="field"><label>岗位名称</label><input id="nrName" placeholder="例如工程负责人" ${firstRole ? 'value="CEO"' : ""} /></div>
       <div class="field"><label>职称</label><input id="nrTitle" placeholder="例如研发与交付" /></div>
-      <div class="field"><label>汇报给</label><select id="nrReportsTo">${firstRole ? '<option value="owner">所有者</option>' : optHtml(store.employees, (e) => e.id, (e) => `${e.name} (${e.id})`)}</select></div>
+      <div class="field"><label>汇报给</label><select id="nrReportsTo">${firstRole ? '<option value="owner">所有者</option>' : optHtml(store.employees.filter((e) => !e.scopeProject), (e) => e.id, (e) => `${e.name} (${e.id})`)}</select></div>
       <div class="field">
         <label>职级</label>
         <select id="nrTier">${firstRole ? '<option value="1">Tier 1 · CEO</option>' : `
@@ -67,6 +69,19 @@ export function openNewRoleModal({ onCreated }) {
           <option value="3" selected>Tier 3 · 执行专员</option>`}
         </select>
       </div>
+      ${firstRole ? "" : `
+      <div class="field full">
+        <label>编制类型</label>
+        <div class="role-scope-radios">
+          <label><input type="radio" name="nrScopeKind" value="permanent"${initIntern ? "" : " checked"} /> 永久员工（进入全公司花名册）</label>
+          <label><input type="radio" name="nrScopeKind" value="intern"${initIntern ? " checked" : ""} /> 实习生（临时成员，仅限绑定项目）</label>
+        </div>
+        <select id="nrScopeProject" style="margin-top:6px;${initIntern ? "" : "display:none;"}">
+          ${activeProjects.length
+            ? activeProjects.map((p) => `<option value="${esc(p.slug)}"${p.slug === defaultScopeProject ? " selected" : ""}>📁 ${esc(p.name)} (${esc(p.slug)})</option>`).join("")
+            : '<option value="">请先创建项目空间</option>'}
+        </select>
+      </div>`}
       <div class="field">
         <label>执行引擎 (Runtime)</label>
         <select id="nrRuntime">${optHtml(getRuntimeOptions(catalog, draft.runtime), (rt) => rt.id, (rt) => rt.label, draft.runtime)}</select>
@@ -157,16 +172,29 @@ export function openNewRoleModal({ onCreated }) {
     draft.permissionMode = nrPermissionMode.value;
   };
   syncModalControls();
+  const nrScopeProject = $("nrScopeProject");
+  document.querySelectorAll?.('input[name="nrScopeKind"]')?.forEach((radio) => {
+    radio.onchange = () => {
+      if (nrScopeProject) nrScopeProject.style.display = radio.value === "intern" && radio.checked ? "" : "none";
+    };
+  });
 
   bindClick("btnCancelModal", closeModal);
   bindClick("btnCreateConfirm", async () => {
     const rt = getRuntimeSpec(catalog, nrRuntime.value);
+    const selectedKind = document.querySelector?.('input[name="nrScopeKind"]:checked')?.value || "permanent";
+    const scopeProject = selectedKind === "intern" ? nrScopeProject?.value?.trim() || "" : "";
+    if (selectedKind === "intern" && !scopeProject) {
+      showToast("实习生须绑定一个现役项目空间", "warn");
+      return;
+    }
     const payload = {
       id: $("nrId").value.trim(),
       name: $("nrName").value.trim(),
       title: $("nrTitle").value.trim() || (firstRole ? "首席执行官" : "专员"),
       tier: Number($("nrTier").value),
       reportsTo: $("nrReportsTo").value,
+      ...(scopeProject ? { scopeProject, temporary: true } : {}),
       runtime: nrRuntime.value,
       provider: rt?.usesProvider ? nrProvider.value.trim() || rt.defaultProvider : rt?.defaultProvider || "openai-codex",
       model: selectedModel(nrModel.value.trim() || rt?.defaultModel || draft.model),
@@ -613,16 +641,24 @@ export async function openFilePanel(filePath, { baseDir = "", history = [] } = {
 
 export const openMarkdownReaderModal = openFilePanel;
 
-export function openNewCeoTopicModal({ onCreate } = {}) {
+export function openNewCeoTopicModal({ onCreate, projects = [], roleLabel = "CEO" } = {}) {
+  const activeProjects = (Array.isArray(projects) ? projects : []).filter((p) => p.status !== "archived");
   openModal(`
-    <h3>💬 新建 CEO 话题会话</h3>
+    <h3>💬 新建 ${esc(roleLabel)} 话题会话</h3>
     <div class="form-grid">
       <div class="field full">
         <label for="newTopicTitle">话题标题（必填）</label>
         <input id="newTopicTitle" placeholder="如：架构重构 / 缺陷排查 / 版本发布" autofocus />
       </div>
       <div class="field full">
-        <label for="newTopicCwd">工作目录（可选，留空沿用公司默认目录）</label>
+        <label for="newTopicProject">绑定项目空间（可选）</label>
+        <select id="newTopicProject">
+          <option value="">不绑定项目（普通话题）</option>
+          ${activeProjects.map((p) => `<option value="${esc(p.slug)}">📁 ${esc(p.name)} (${esc(p.slug)})</option>`).join("")}
+        </select>
+      </div>
+      <div class="field full">
+        <label for="newTopicCwd">工作目录（可选，留空沿用项目目录或默认目录）</label>
         <input id="newTopicCwd" placeholder="如：/path/to/workspace" />
       </div>
     </div>
@@ -632,10 +668,21 @@ export function openNewCeoTopicModal({ onCreate } = {}) {
     </div>
   `);
   const titleEl = $("newTopicTitle");
+  const projEl = $("newTopicProject");
   const cwdEl = $("newTopicCwd");
+  if (projEl && titleEl) {
+    projEl.onchange = () => {
+      const slug = projEl.value;
+      if (slug && !titleEl.value.trim()) {
+        const proj = activeProjects.find((p) => p.slug === slug);
+        if (proj) titleEl.value = proj.name;
+      }
+    };
+  }
   const submit = async () => {
     const title = titleEl?.value?.trim() || "";
     const cwd = cwdEl?.value?.trim() || "";
+    const projectSlug = projEl?.value?.trim() || "";
     if (!title) {
       showToast("请先输入话题标题", "warn");
       titleEl?.focus?.();
@@ -644,7 +691,7 @@ export function openNewCeoTopicModal({ onCreate } = {}) {
     const btn = $("btnConfirmNewTopic");
     if (btn) btn.disabled = true;
     try {
-      await onCreate?.({ title, cwd });
+      await onCreate?.({ title, cwd, projectSlug });
       closeModal();
     } catch (err) {
       if (btn) btn.disabled = false;
@@ -662,6 +709,79 @@ export function openNewCeoTopicModal({ onCreate } = {}) {
     };
     setTimeout(() => titleEl.focus?.(), 20);
   }
+}
+
+export function openInviteProjectMemberModal({ project, roles = [], onInvite } = {}) {
+  const existing = new Set([...(project?.members || []), ...(project?.tempMembers || [])]);
+  if (project?.lead && project.lead !== "owner") existing.add(project.lead);
+  const candidates = (Array.isArray(roles) ? roles : []).filter((r) => !r.scopeProject && !existing.has(r.id));
+  openModal(`
+    <h3>➕ 拉入成员至「${esc(project?.name || project?.slug || "")}」</h3>
+    <div class="invite-member-list">
+      ${
+        candidates.length
+          ? candidates
+              .map(
+                (r) => `<div class="invite-member-row">
+                  <div>
+                    <strong>${esc(r.avatar || "🤖")} ${esc(r.name)}</strong>
+                    <span class="muted">(${esc(r.id)} · T${esc(r.tier)})</span>
+                    <div class="muted" style="font-size:12px;">${esc(r.title || "专员")}</div>
+                  </div>
+                  <button class="primary sm" data-invite-role="${esc(r.id)}">拉入</button>
+                </div>`
+              )
+              .join("")
+          : '<p class="muted">所有永久员工均已在项目中。</p>'
+      }
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+      <button id="btnCloseInviteModal">关闭</button>
+    </div>
+  `);
+  bindClick("btnCloseInviteModal", closeModal);
+  document.querySelectorAll?.("[data-invite-role]")?.forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+        await onInvite?.(btn.dataset.inviteRole);
+        btn.textContent = "已拉入";
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err?.message || "拉入失败", "error");
+      }
+    };
+  });
+}
+
+export function openArchiveProjectModal({ project, onArchive } = {}) {
+  const tempCount = (project?.tempMembers || []).length;
+  openModal(`
+    <h3>📦 归档项目「${esc(project?.name || project?.slug || "")}」</h3>
+    <p style="line-height:1.6;">将项目清单标为已归档，并批量归档全员同项目会话为只读。<code>projects/${esc(project?.slug || "")}/</code> 目录与全部历史消息完整保留，不自动删除任何文件。</p>
+    ${
+      tempCount > 0
+        ? `<label style="display:flex;align-items:center;gap:8px;margin:10px 0;"><input type="checkbox" id="chkRetireTempMembers" /> 同时裁撤本项目 ${tempCount} 名实习生（回执将列出其工作区遗留文件）</label>`
+        : ""
+    }
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+      <button id="btnCancelArchiveProject">取消</button>
+      <button class="danger" id="btnConfirmArchiveProject">确认归档</button>
+    </div>
+  `);
+  bindClick("btnCancelArchiveProject", closeModal);
+  bindClick("btnConfirmArchiveProject", async () => {
+    const btn = $("btnConfirmArchiveProject");
+    if (btn) btn.disabled = true;
+    try {
+      const retireTempMembers = Boolean($("chkRetireTempMembers")?.checked);
+      await onArchive?.({ retireTempMembers });
+      closeModal();
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      showToast(err?.message || "归档项目失败", "error");
+    }
+  });
 }
 
 export function closeImageLightbox() {

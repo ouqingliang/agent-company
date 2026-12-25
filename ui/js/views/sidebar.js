@@ -25,11 +25,40 @@ function buildOrgOrder(employees) {
   return out;
 }
 
+function getActiveProjectForSidebar() {
+  const roleId = store.selectedRoleId || "ceo";
+  if (roleId === "ceo" && store.ceoViewMode === "overview") return null;
+  const sessionId = roleId === "ceo"
+    ? store.selectedCeoSessionId
+    : store.selectedSessionByRole?.[roleId];
+  if (!sessionId || sessionId === `sess-default-${roleId}`) return null;
+  const list = roleId === "ceo"
+    ? [...(store.ceoSessions || []), ...(store.ceoArchivedSessions || [])]
+    : [...(store.roleSessions?.[roleId] || []), ...(store.roleArchivedSessions?.[roleId] || [])];
+  const sess = list.find((s) => s.id === sessionId);
+  const slug = sess?.projectSlug || sess?.project_slug || "";
+  if (!slug) return null;
+  return (store.projects || []).find((p) => p.slug === slug) || { slug, name: slug, members: [], tempMembers: [] };
+}
+
 export function renderSidebar({ onSelectRole }) {
   const roster = document.getElementById("roster");
-  const ordered = buildOrgOrder(store.employees);
+  if (!roster) return;
+  const activeProject = getActiveProjectForSidebar();
+  let visibleEmployees = store.employees || [];
+  if (activeProject) {
+    const memberSet = new Set([...(activeProject.members || []), ...(activeProject.tempMembers || [])]);
+    if (activeProject.lead && activeProject.lead !== "owner") memberSet.add(activeProject.lead);
+    visibleEmployees = visibleEmployees.filter((e) => memberSet.has(e.id));
+  } else {
+    visibleEmployees = visibleEmployees.filter((e) => !e.scopeProject);
+  }
+  const ordered = buildOrgOrder(visibleEmployees);
+  const headerHtml = activeProject
+    ? `<div class="sidebar-project-tag" title="当前按项目空间过滤成员">📁 ${esc(activeProject.name || activeProject.slug)} · ${ordered.length} 人</div>`
+    : "";
 
-  roster.innerHTML = ordered
+  roster.innerHTML = headerHtml + (ordered
     .map(({ emp, depth }) => {
       const st = emp.state || { status: "idle", currentActivity: "待命中" };
       const isWorking = st.status === "working" || st.status === "waiting_subordinates";
@@ -47,6 +76,7 @@ export function renderSidebar({ onSelectRole }) {
               <span class="emp-name">${esc(emp.name)}</span>
             </span>
             <span>
+              ${emp.scopeProject ? '<span class="badge intern">实习</span>' : ""}
               ${store.stats.activeMeetingRoles?.includes(emp.id) ? '<span class="badge">在会</span>' : ""}
               ${st.queuedCount > 0 ? `<span class="badge unread" title="${esc(st.queuedHead || "")}">排队 ${st.queuedCount}</span>` : ""}
               ${st.status === "tripped" ? '<span class="badge">熔断</span>' : ""}
@@ -58,7 +88,7 @@ export function renderSidebar({ onSelectRole }) {
         </button>
       `;
     })
-    .join("") || '<p class="roster-empty">暂无岗位</p>';
+    .join("") || `<p class="roster-empty">${activeProject ? "本项目暂无成员" : "暂无岗位"}</p>`);
 
   roster.querySelectorAll(".emp-card").forEach((el) => {
     el.onclick = () => onSelectRole(el.dataset.role);

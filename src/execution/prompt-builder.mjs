@@ -83,11 +83,16 @@ export function loadCompanyPromptPolicy({ companyConfig = null, paths = null } =
   return { ownerTitle, writingRule, autonomyRule, filePolicy, extraAll, extraManager, extraCeo };
 }
 
-export function computeContextHash(memoryIndexText = "", skillsIndexText = "", { role, rules, directReports = [], companyConfig = null, paths = null,
+export function computeContextHash(memoryIndexText = "", skillsIndexText = "", { role, rules, directReports = [], project = null, companyConfig = null, paths = null,
     policy = companyConfig || paths ? loadCompanyPromptPolicy({ companyConfig, paths }) : null } = {}) {
   return createHash("sha256").update(JSON.stringify([memoryIndexText, skillsIndexText,
-    roleDocs(role), role?.domainRefs, role?.guardrails, rules, roster(directReports), policy])).digest("hex").slice(0, 12);
+    roleDocs(role), role?.domainRefs, role?.guardrails, rules, roster(directReports), project?.slug || "", policy])).digest("hex").slice(0, 12);
 }
+
+const projectHint = (project) =>
+  project?.slug
+    ? `当前项目空间：${project.name || project.slug}（\`${project.slug}\`）。项目产出请直接写入 \`projects/${project.slug}/\`。`
+    : "";
 
 const decisionRule = "co decide 由 CEO 提交，其他岗位沿原单报上级。";
 const roster = (reports) => reports.map((r) =>
@@ -177,7 +182,7 @@ export function formatActiveSubtasksSection(activeSubtasks = []) {
 }
 
 export function buildResumeRoleAnchor({
-  role, directReports = [], cwd = "", contextDelta = null, paths, companyConfig = null, otherSessions = [],
+  role, directReports = [], project = null, cwd = "", contextDelta = null, paths, companyConfig = null, otherSessions = [],
   activeSubtasks = [],
   ownerFacing = false, policy = loadCompanyPromptPolicy({ companyConfig, paths }),
 }) {
@@ -190,6 +195,7 @@ export function buildResumeRoleAnchor({
   const activeSubtasksSection = formatActiveSubtasksSection(activeSubtasks);
   return [
     `[当前身份: ${role.id} (${role.name}, T${role.tier}) | 当前目录: ${cwd}]`,
+    projectHint(project),
     audienceRule(ownerFacing, policy.ownerTitle),
     orgView(directReports),
     t2NoT3 && "当前没有在岗直属 T3，暂停岗位不可派。请在授权范围内自行完成。",
@@ -217,7 +223,7 @@ export function buildResumeRoleAnchor({
 
 export function buildRoleSystemPrompt({
   role, companyConfig = {}, pendingDecisions = [],
-  memoryIndexText = "", skillsIndexText, directReports = [], paths, cwd, unreadInboxCount = 0, otherSessions = [],
+  memoryIndexText = "", skillsIndexText, directReports = [], project = null, paths, cwd, unreadInboxCount = 0, otherSessions = [],
   activeSubtasks = [],
   ownerFacing = false, policy = loadCompanyPromptPolicy({ companyConfig, paths }),
 }) {
@@ -261,6 +267,7 @@ ${STEER_RULE}`,
     '项目原件见公司 projects/，知识地图见 memory/INDEX.md（co mem search "<关键词>" 检索）。',
     memoryIndexText && `## Agent 内部知识地图（只读指针）\n${memoryIndexText}`,
     `本次启动目录：\`${cwd || companyConfig?.defaultCwd || process.cwd()}\`。`,
+    projectHint(project),
     !brief && orgView(directReports),
     ceo && pendingDecisions.length && `当前待${policy.ownerTitle}确认事项 (${pendingDecisions.length})：${pendingDecisions.map((d) => `${d.id} ${d.title}`).join(" | ")}`,
     ceo && unreadInboxCount > 0 && `CEO 收件箱有 ${unreadInboxCount} 条未读。`,

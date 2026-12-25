@@ -1,4 +1,14 @@
 import { listAvailablePrechecks } from "../autonomy/prechecks.mjs";
+import {
+  addProjectMember,
+  archiveProjectManifest,
+  createOrBindProject,
+  listProjects,
+  listRoleWorkspaceLeftovers,
+  normalizeProjectSlug,
+  projectDir,
+  readProjectManifest,
+} from "../core/projects.mjs";
 import { REVIEWER } from "../core/review.mjs";
 import { checkOrgManagementPermission } from "../domain/types.mjs";
 import { isOwnerDirectRun, roleApiView } from "../domain/task-view.mjs";
@@ -25,6 +35,7 @@ export async function handleEntityRoutes({
   res,
   url,
   pathname,
+  paths,
   db,
   stateStore,
   registry,
@@ -86,10 +97,172 @@ export async function handleEntityRoutes({
     return true;
   }
 
+  // Projects (lightweight manifest-backed project spaces)
+  if (req.method === "GET" && pathname === "/api/projects") {
+    const includeArchived = url.searchParams.get("includeArchived") !== "0";
+    sendJson(res, 200, { projects: listProjects(paths.companyDir, { includeArchived }) });
+    return true;
+  }
+  if (req.method === "POST" && pathname === "/api/projects") {
+    if (rejectIfDraining()) return true;
+    const body = await readJsonBody(req);
+    const callerId = getCallerRoleId(req, url, body);
+    const callerRole = callerId === "owner" ? null : registry.get(callerId);
+    if (!["owner", "ceo"].includes(callerId) && Number(callerRole?.tier ?? 3) !== 2) {
+      sendJson(res, 403, { error: "仅老板、CEO 或部门负责人可创建/绑定项目空间" });
+      return true;
+    }
+    const slug = normalizeProjectSlug(body.slug);
+    if (!slug) {
+      sendJson(res, 400, { error: "项目 slug 不能为空" });
+      return true;
+    }
+    const initialMembers = Array.isArray(body.members) ? body.members.filter((id) => registry.get(id)) : [];
+    const ownerRoleId = body.roleId && registry.get(body.roleId) ? body.roleId : (callerId === "owner" ? "ceo" : callerId);
+    if (ownerRoleId && registry.get(ownerRoleId) && !initialMembers.includes(ownerRoleId)) {
+      initialMembers.push(ownerRoleId);
+    }
+    const { manifest, dir } = createOrBindProject(paths.companyDir, {
+      slug,
+      name: body.name,
+      lead: body.lead || (callerId === "owner" ? "ceo" : callerId),
+      members: initialMembers,
+      summary: body.summary || "",
+      briefPath: body.briefPath,
+    });
+    let session = null;
+    const bindSessionId = String(body.sessionId || "").trim();
+    if (bindSessionId) {
+      const existingSess = db.getRoleSession(bindSessionId);
+      if (existingSess) {
+        session = orchestrator.updateRoleTopicSession(existingSess.role_id, existingSess.id, {
+          projectSlug: manifest.slug,
+          title: body.keepTitle ? undefined : manifest.name,
+          cwd: existingSess.cwd || dir,
+        });
+      }
+    } else if (body.createSession !== false && ownerRoleId && registry.get(ownerRoleId)) {
+      session = db.findActiveSessionByProject(ownerRoleId, manifest.slug) || orchestrator.createRoleTopicSession(ownerRoleId, {
+        title: manifest.name,
+        cwd: dir,
+        createdBy: callerId,
+        projectSlug: manifest.slug,
+      });
+    }
+    orchestrator.broadcast("projects_updated", { projects: listProjects(paths.companyDir) });
+    sendJson(res, 200, { ok: true, project: manifest, session, projects: listProjects(paths.companyDir) });
+    return true;
+  }
+  const projectGetMatch = pathname.match(/^\/api\/projects\/([a-z0-9][a-z0-9_-]*)$/i);
+  if (projectGetMatch && req.method === "GET") {
+    const slug = normalizeProjectSlug(projectGetMatch[1]);
+    const project = readProjectManifest(paths.companyDir, slug);
+    if (!project) {
+      sendJson(res, 404, { error: `项目不存在: ${slug}` });
+      return true;
+    }
+    const sessions = db.db
+      .prepare("SELECT * FROM role_sessions WHERE project_slug = ? ORDER BY updated_at DESC")
+      .all(slug)
+      .map((r) => db._hydrateRoleSession(r));
+    sendJson(res, 200, { project, sessions });
+    return true;
+  }
+  const projectMembersMatch = pathname.match(/^\/api\/projects\/([a-z0-9][a-z0-9_-]*)\/members$/i);
+  if (projectMembersMatch && req.method === "POST") {
+    if (rejectIfDraining()) return true;
+    const body = await readJsonBody(req);
+    const callerId = getCallerRoleId(req, url, body);
+    const callerRole = callerId === "owner" ? null : registry.get(callerId);
+    const slug = normalizeProjectSlug(projectMembersMatch[1]);
+    const existing = readProjectManifest(paths.companyDir, slug);
+    if (!existing) {
+      sendJson(res, 404, { error: `项目不存在: ${slug}` });
+      return true;
+    }
+    if (!["owner", "ceo"].includes(callerId) && callerId !== existing.lead && Number(callerRole?.tier ?? 3) !== 2) {
+      sendJson(res, 403, { error: "权限不足：无权向项目拉入成员" });
+      return true;
+    }
+    const roleId = String(body.roleId || "").trim();
+    const role = registry.get(roleId);
+    if (!role) {
+      sendJson(res, 404, { error: `岗位不存在: ${roleId}` });
+      return true;
+    }
+    const isTemp = Boolean(body.isTemp || role.scopeProject === slug);
+    const project = addProjectMember(paths.companyDir, slug, roleId, { isTemp });
+    const dir = projectDir(paths.companyDir, slug);
+    const session = db.findActiveSessionByProject(roleId, slug) || orchestrator.createRoleTopicSession(roleId, {
+      title: project.name,
+      cwd: dir,
+      createdBy: callerId,
+      projectSlug: slug,
+    });
+    orchestrator.broadcast("projects_updated", { projects: listProjects(paths.companyDir) });
+    orchestrator.broadcast("org_updated", { employees: orchestrator.getEmployeeSnapshots() });
+    sendJson(res, 200, { ok: true, project, session, projects: listProjects(paths.companyDir) });
+    return true;
+  }
+  const projectArchiveMatch = pathname.match(/^\/api\/projects\/([a-z0-9][a-z0-9_-]*)\/archive$/i);
+  if (projectArchiveMatch && req.method === "POST") {
+    if (rejectIfDraining()) return true;
+    const body = await readJsonBody(req).catch(() => ({}));
+    const callerId = getCallerRoleId(req, url, body);
+    const callerRole = callerId === "owner" ? null : registry.get(callerId);
+    const slug = normalizeProjectSlug(projectArchiveMatch[1]);
+    const existing = readProjectManifest(paths.companyDir, slug);
+    if (!existing) {
+      sendJson(res, 404, { error: `项目不存在: ${slug}` });
+      return true;
+    }
+    if (!["owner", "ceo"].includes(callerId) && callerId !== existing.lead && Number(callerRole?.tier ?? 3) !== 2) {
+      sendJson(res, 403, { error: "权限不足：无权归档该项目" });
+      return true;
+    }
+    const leftoverFiles = listRoleWorkspaceLeftovers(paths.companyDir, existing.tempMembers);
+    const project = archiveProjectManifest(paths.companyDir, slug);
+    const archivedSessions = db.archiveSessionsByProject(slug);
+    const affectedRoles = new Set(archivedSessions.map((s) => s.role_id));
+    for (const rid of affectedRoles) {
+      orchestrator.broadcast("sessions_updated", { roleId: rid, sessions: orchestrator.getRoleSessions(rid) });
+    }
+    const retiredTempRoles = [];
+    if (body.retireTempMembers === true || body.deleteTempMembers === true) {
+      for (const tempId of existing.tempMembers) {
+        const tempRole = registry.get(tempId);
+        if (tempRole && tempRole.scopeProject === slug) {
+          await orchestrator.deleteRole(tempId, {
+            requestedBy: callerId,
+            reason: `项目「${existing.name}」归档裁撤临时成员`,
+          });
+          retiredTempRoles.push(tempId);
+        }
+      }
+    }
+    orchestrator.broadcast("projects_updated", { projects: listProjects(paths.companyDir) });
+    orchestrator.broadcast("org_updated", { employees: orchestrator.getEmployeeSnapshots() });
+    sendJson(res, 200, {
+      ok: true,
+      project,
+      archivedSessionIds: archivedSessions.map((s) => s.id),
+      retiredTempRoles,
+      leftoverFiles,
+      projects: listProjects(paths.companyDir),
+    });
+    return true;
+  }
+
   // Roles CRUD & actions
   if (req.method === "GET" && pathname === "/api/roles") {
     const full = url.searchParams.get("full") === "1" || url.searchParams.get("full") === "true";
-    const snapshots = orchestrator.getEmployeeSnapshots();
+    const includeInterns = url.searchParams.get("includeInterns") === "1" || url.searchParams.get("all") === "1";
+    const scopeProject = (url.searchParams.get("scopeProject") || "").trim();
+    const snapshots = orchestrator.getEmployeeSnapshots().filter((emp) => {
+      if (includeInterns) return true;
+      if (!emp.scopeProject) return true;
+      return Boolean(scopeProject && emp.scopeProject === scopeProject);
+    });
     sendJson(res, 200, {
       roles: full ? snapshots : snapshots.map(slimEmployee),
     });
@@ -142,7 +315,22 @@ export async function handleEntityRoutes({
     if (prev && (prev.runtime !== saved.runtime || prev.model !== saved.model || prev.provider !== saved.provider)) {
       orchestrator.resetCircuitBreaker(saved.id);
     }
-    sendJson(res, 200, { role: roleApiView(saved), employees: orchestrator.getEmployeeSnapshots() });
+    let projectSession = null;
+    if (saved.scopeProject && readProjectManifest(paths.companyDir, saved.scopeProject)) {
+      const proj = addProjectMember(paths.companyDir, saved.scopeProject, saved.id, { isTemp: true });
+      projectSession = db.findActiveSessionByProject(saved.id, saved.scopeProject) || orchestrator.createRoleTopicSession(saved.id, {
+        title: proj.name,
+        cwd: projectDir(paths.companyDir, saved.scopeProject),
+        createdBy: callerId,
+        projectSlug: saved.scopeProject,
+      });
+      orchestrator.broadcast("projects_updated", { projects: listProjects(paths.companyDir) });
+    }
+    sendJson(res, 200, {
+      role: roleApiView(saved),
+      ...(projectSession ? { session: projectSession } : {}),
+      employees: orchestrator.getEmployeeSnapshots(),
+    });
     return true;
   }
 
@@ -245,6 +433,7 @@ export async function handleEntityRoutes({
         cwd: body.cwd || "",
         resourceLocks: body.resourceLocks || body.locks || [],
         createdBy: callerId,
+        projectSlug: body.projectSlug || body.project_slug || "",
       });
       sendJson(res, 200, { ok: true, session });
       return true;
@@ -262,6 +451,7 @@ export async function handleEntityRoutes({
         status: body.status,
         cwd: body.cwd,
         resourceLocks: body.resourceLocks,
+        projectSlug: body.projectSlug ?? body.project_slug,
       });
       sendJson(res, 200, { ok: true, session });
       return true;
@@ -293,6 +483,7 @@ export async function handleEntityRoutes({
       status: body.status,
       cwd: body.cwd,
       resourceLocks: body.resourceLocks,
+      projectSlug: body.projectSlug ?? body.project_slug,
     });
     sendJson(res, 200, { ok: true, session });
     return true;
