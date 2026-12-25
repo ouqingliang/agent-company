@@ -376,6 +376,13 @@ test("T13-3. Generic doc linter blocks bloat, internal IDs, local paths, and tel
   assert.equal(cleanRepoDoc.ok, true);
   assert.deepEqual(cleanRepoDoc.warnings, []);
 
+  // P2-1: companyDir basename only triggers in path context (e.g. `test/`), never on `npm test`.
+  const namedTestRoot = path.join(dir, "test");
+  fs.mkdirSync(namedTestRoot, { recursive: true });
+  assert.deepEqual(lintDoc("Run `npm test` in CI.", { profile: "repo-doc", companyDir: namedTestRoot }).warnings, []);
+  const pathLeak = lintDoc("See test/memory/INDEX.md for notes.", { profile: "repo-doc", companyDir: namedTestRoot });
+  assert.ok(pathLeak.warnings.some((w) => w.rule === "repo_doc_private_dir"));
+
   const internalLeakDoc = [
     "任务 task-mx4d372v-538aac、协作 collab-mx123456-abc123 与批次 bar-mx4d372r-fb0af0 归属 goal-demo-1（关联 run-mx2h2lez-34710a）。",
     "原始回执落盘 /home/demo/secret.txt 与 /tmp/review-note.md。",

@@ -38,9 +38,24 @@ export function resolveReportLimits(companyConfig, maxChars, maxLines) {
 }
 
 function formatOmissionMarker(omittedChars, omittedLines) {
-  return omittedLines > 0
-    ? `…（已省略 ${omittedChars} 字/${omittedLines} 行，完整内容见原件）…`
-    : `…（已省略 ${omittedChars} 字，完整内容见原件）…`;
+  if (omittedChars > 0 && omittedLines > 0) {
+    return `…（已省略 ${omittedChars} 字/${omittedLines} 行，完整内容见原件）…`;
+  }
+  if (omittedLines > 0) {
+    return `…（已省略 ${omittedLines} 行，完整内容见原件）…`;
+  }
+  return `…（已省略 ${omittedChars} 字，完整内容见原件）…`;
+}
+
+function compactHeadTail(chars, maxChars) {
+  if (maxChars <= 0) return "";
+  if (chars.length <= maxChars) return chars.join("");
+  if (maxChars === 1) return chars[0];
+  if (maxChars === 2) return chars[0] + chars.at(-1);
+  const avail = maxChars - 1;
+  const headLen = Math.min(avail - 1, Math.max(1, Math.ceil(avail * 0.6)));
+  const tailLen = avail - headLen;
+  return `${chars.slice(0, headLen).join("")}…${chars.slice(chars.length - tailLen).join("")}`;
 }
 
 function clipReportBodyHeadTail(body, maxChars, maxLines) {
@@ -52,73 +67,171 @@ function clipReportBodyHeadTail(body, maxChars, maxLines) {
 
   const totalChars = codePoints.length;
   const totalLines = lines.length;
-  let headText = "";
-  let tailText = "";
-  let separateMarker = maxLines >= 3;
+  const maxMarkerLen = [...formatOmissionMarker(totalChars, totalLines)].length;
 
-  if (lines.length > maxLines && maxLines >= 3) {
+  const fitSingleLine = () => {
+    const flat = [...text.replace(/\n+/g, " ").replace(/ {2,}/g, " ").trim()];
+    if (flat.length <= maxChars) return flat.join("");
+    if (maxChars < maxMarkerLen + 2) return compactHeadTail(flat, maxChars);
+    const avail = maxChars - maxMarkerLen;
+    const headLen = Math.min(avail - 1, Math.max(1, Math.ceil(avail * 0.6)));
+    const tailLen = avail - headLen;
+    const head = flat.slice(0, headLen).join("").trimEnd() || flat[0];
+    const tail = flat.slice(flat.length - tailLen).join("").trimStart() || flat.at(-1);
+    const omittedChars = Math.max(1, totalChars - [...head].length - [...tail].length);
+    const omittedLines = Math.max(0, totalLines - 1);
+    const marker = formatOmissionMarker(omittedChars, omittedLines);
+    const out = `${head}${marker}${tail}`;
+    return [...out].length <= maxChars ? out : compactHeadTail(flat, maxChars);
+  };
+
+  if (maxLines === 1) return fitSingleLine();
+
+  if (maxLines === 2) {
+    const firstLine = [...lines[0].trim()];
+    const lastLine = [...(lines.at(-1) || "").trim()];
+    const hasDistinctEnds = totalLines >= 2 && firstLine.length > 0 && lastLine.length > 0;
+    // Reserve 1 char for '\n' between line 1 and line 2.
+    const availTotal = maxChars - 1 - maxMarkerLen;
+    if (availTotal < 2) {
+      if (maxChars >= 4 && hasDistinctEnds) {
+        const compactAvail = maxChars - 2; // '\n' + '…'
+        const hShare = Math.min(compactAvail - 1, Math.max(1, Math.floor(compactAvail * 0.55)));
+        const tShare = compactAvail - hShare;
+        let hLen;
+        let tLen;
+        if (firstLine.length <= hShare) {
+          hLen = firstLine.length;
+          tLen = Math.min(lastLine.length, compactAvail - hLen);
+        } else if (lastLine.length <= tShare) {
+          tLen = lastLine.length;
+          hLen = Math.min(firstLine.length, compactAvail - tLen);
+        } else {
+          hLen = hShare;
+          tLen = tShare;
+        }
+        const head = firstLine.slice(0, hLen).join("").trimEnd() || firstLine[0];
+        const tail = lastLine.slice(lastLine.length - tLen).join("").trimStart() || lastLine.at(-1);
+        return `${head}\n…${tail}`;
+      }
+      return fitSingleLine();
+    }
+
+    let head;
+    let tail;
+    let omittedLines = Math.max(0, totalLines - 2);
+    if (hasDistinctEnds) {
+      const hShare = Math.min(availTotal - 1, Math.max(1, Math.floor(availTotal * 0.55)));
+      const tShare = availTotal - hShare;
+      let hLen;
+      let tLen;
+      if (firstLine.length <= hShare) {
+        hLen = firstLine.length;
+        tLen = Math.min(lastLine.length, availTotal - hLen);
+      } else if (lastLine.length <= tShare) {
+        tLen = lastLine.length;
+        hLen = Math.min(firstLine.length, availTotal - tLen);
+      } else {
+        hLen = hShare;
+        tLen = tShare;
+      }
+      head = firstLine.slice(0, hLen).join("").trimEnd() || firstLine[0];
+      tail = lastLine.slice(lastLine.length - tLen).join("").trimStart() || lastLine.at(-1);
+    } else {
+      const flat = [...text.replace(/\n+/g, " ").replace(/ {2,}/g, " ").trim()];
+      if (flat.length <= maxChars) return flat.join("");
+      const hLen = Math.min(availTotal - 1, Math.max(1, Math.floor(availTotal * 0.55)));
+      const tLen = availTotal - hLen;
+      head = flat.slice(0, hLen).join("").trimEnd() || flat[0];
+      tail = flat.slice(flat.length - tLen).join("").trimStart() || flat.at(-1);
+    }
+    const omittedChars = Math.max(0, totalChars - [...head].length - [...tail].length);
+    const marker = formatOmissionMarker(
+      omittedChars === 0 && omittedLines === 0 ? 1 : omittedChars,
+      omittedLines
+    );
+    const out = `${head}\n${marker}${tail}`;
+    return [...out].length <= maxChars && out.split("\n").length <= 2 ? out : fitSingleLine();
+  }
+
+  // maxLines >= 3: head lines + standalone marker line + tail lines.
+  const overhead = maxMarkerLen + 2; // 2 newlines around marker line
+  if (maxChars < overhead + 2) {
+    const flat = [...text.replace(/\n+/g, " ").replace(/ {2,}/g, " ").trim()];
+    return compactHeadTail(flat, maxChars);
+  }
+
+  let headLines = [];
+  let tailLines = [];
+  if (totalLines > maxLines) {
     const lineBudget = maxLines - 1;
     const headLineCount = Math.max(1, Math.ceil(lineBudget * 0.7));
     const tailLineCount = Math.max(1, lineBudget - headLineCount);
-    headText = lines.slice(0, headLineCount).join("\n");
-    tailText = lines.slice(-tailLineCount).join("\n");
-  } else {
-    separateMarker = maxLines > lines.length;
-    headText = text;
-    tailText = "";
-  }
-
-  const sep = separateMarker ? "\n" : "";
-  const minMarkerLen = [...formatOmissionMarker(totalChars, totalLines)].length;
-  const overhead = minMarkerLen + (separateMarker ? 2 : 0);
-
-  if (maxChars <= overhead + 1) {
-    // Budget too tiny for an omission notice + body; fall back to hard code-point cap.
-    return codePoints.slice(0, maxChars).join("").trim();
+    headLines = lines.slice(0, headLineCount);
+    tailLines = lines.slice(totalLines - tailLineCount);
+  } else if (totalLines >= 2) {
+    const mid = Math.max(1, Math.min(totalLines - 1, Math.ceil(totalLines * 0.6)));
+    headLines = lines.slice(0, mid);
+    tailLines = lines.slice(mid);
   }
 
   const availChars = maxChars - overhead;
-  const headChars = [...headText];
-  const tailChars = [...tailText];
-  const combined = separateMarker ? headChars.length + tailChars.length : totalChars;
-
-  if (combined > availChars || !tailChars.length) {
-    const sourceHead = tailChars.length ? headChars : codePoints;
-    const sourceTail = tailChars.length ? tailChars : codePoints;
-    const headShare = Math.max(1, Math.floor(availChars * 0.7));
-    const tailShare = Math.max(1, availChars - headShare);
-    let keptHead;
-    let keptTail;
-    if (tailChars.length) {
-      // Preserve intact short head or intact short tail (e.g. closing risks/todos) whenever it fits.
-      if (sourceHead.length <= headShare) {
-        keptHead = sourceHead.length;
-        keptTail = Math.min(sourceTail.length, availChars - keptHead);
-      } else if (sourceTail.length <= tailShare) {
-        keptTail = sourceTail.length;
-        keptHead = Math.min(sourceHead.length, availChars - keptTail);
-      } else {
-        keptHead = headShare;
-        keptTail = tailShare;
-      }
+  let headText;
+  let tailText;
+  let omittedLines;
+  if (headLines.length || tailLines.length) {
+    const rawHead = headLines.join("\n");
+    const rawTail = tailLines.join("\n");
+    const hChars = [...rawHead];
+    const tChars = [...rawTail];
+    if (hChars.length + tChars.length <= availChars) {
+      headText = rawHead;
+      tailText = rawTail;
     } else {
-      keptHead = headShare;
-      keptTail = tailShare;
+      const hShare = Math.min(availChars - 1, Math.max(1, Math.floor(availChars * 0.7)));
+      const tShare = availChars - hShare;
+      let keptHead;
+      let keptTail;
+      if (hChars.length <= hShare) {
+        keptHead = hChars.length;
+        keptTail = Math.min(tChars.length, availChars - keptHead);
+      } else if (tChars.length <= tShare) {
+        keptTail = tChars.length;
+        keptHead = Math.min(hChars.length, availChars - keptTail);
+      } else {
+        keptHead = hShare;
+        keptTail = tShare;
+      }
+      headText = hChars.slice(0, keptHead).join("").trimEnd();
+      tailText = tChars.slice(tChars.length - keptTail).join("").trimStart();
     }
-    headText = sourceHead.slice(0, keptHead).join("").trimEnd();
-    tailText = sourceTail.slice(sourceTail.length - keptTail).join("").trimStart();
+    const keptHeadLines = headText ? headText.split("\n").length : 0;
+    const keptTailLines = tailText ? tailText.split("\n").length : 0;
+    omittedLines = Math.max(0, totalLines - keptHeadLines - keptTailLines);
+  } else {
+    const hShare = Math.min(availChars - 1, Math.max(1, Math.floor(availChars * 0.7)));
+    const tShare = availChars - hShare;
+    headText = codePoints.slice(0, hShare).join("").trimEnd();
+    tailText = codePoints.slice(codePoints.length - tShare).join("").trimStart();
+    omittedLines = 0;
   }
 
+  const omittedChars = Math.max(0, totalChars - [...headText].length - [...tailText].length);
+  if (omittedChars === 0 && omittedLines === 0) {
+    const joined = `${headText}\n${tailText}`.trim();
+    if ([...joined].length <= maxChars && joined.split("\n").length <= maxLines) return joined;
+  }
+  const marker = formatOmissionMarker(omittedChars, omittedLines);
   const keptHeadLines = headText ? headText.split("\n").length : 0;
   const keptTailLines = tailText ? tailText.split("\n").length : 0;
-  const omittedChars = Math.max(0, totalChars - [...headText].length - [...tailText].length);
-  const omittedLines = Math.max(0, totalLines - keptHeadLines - keptTailLines);
-  const marker = formatOmissionMarker(omittedChars, omittedLines);
-
-  if (separateMarker && keptHeadLines + 1 + keptTailLines <= maxLines) {
-    return `${headText}${sep}${marker}${sep}${tailText}`.trim();
+  if (keptHeadLines + 1 + keptTailLines <= maxLines) {
+    const out = `${headText}\n${marker}\n${tailText}`.trim();
+    if ([...out].length <= maxChars && out.split("\n").length <= maxLines) return out;
   }
-  return `${headText}${marker}${tailText}`.trim();
+  const inlineOut = `${headText}\n${marker}${tailText}`.trim();
+  if ([...inlineOut].length <= maxChars && inlineOut.split("\n").length <= maxLines) return inlineOut;
+  const flat = [...text.replace(/\n+/g, " ").replace(/ {2,}/g, " ").trim()];
+  return compactHeadTail(flat, maxChars);
 }
 
 function* reportImages(text, options) {

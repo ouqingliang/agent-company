@@ -669,6 +669,37 @@ test("T10-8b. Report fallback preserves accessible images and code samples withi
   assert.match(preserved.content, /已省略 \d+ 字.*完整内容见原件/);
   assert.match(preserved.content, /末尾关键风险：灰度切换需保留回滚窗口/);
   assert.match(preserved.content, /末尾待办：明早核对监控曲线/);
+
+  // Small line budgets (maxLines=1, 2, titled maxLines=3/4) and tight maxChars preserve head+tail without placeholder fallback.
+  const threeLines = "核心结论\n中间说明\n末尾风险";
+  const twoLineRes = sanitizeCeoReportContent(threeLines, { maxChars: 100, maxLines: 2 });
+  assert.ok(twoLineRes.ok && twoLineRes.content.split("\n").length <= 2 && [...twoLineRes.content].length <= 100);
+  assert.match(twoLineRes.content, /核心结论/);
+  assert.match(twoLineRes.content, /末尾风险/);
+  assert.doesNotMatch(twoLineRes.content, /省略 0 字|原始汇报已收到/);
+
+  const oneLineRes = sanitizeCeoReportContent(threeLines, { maxChars: 100, maxLines: 1 });
+  assert.ok(oneLineRes.ok && !oneLineRes.content.includes("\n") && [...oneLineRes.content].length <= 100);
+  assert.match(oneLineRes.content, /核心结论/);
+  assert.match(oneLineRes.content, /末尾风险/);
+  assert.doesNotMatch(oneLineRes.content, /原始汇报已收到/);
+
+  for (const ml of [3, 4]) {
+    const titled = sanitizeCeoReportContent(threeLines, { title: "汇报", maxChars: 100, maxLines: ml });
+    assert.ok(titled.ok && titled.content.split("\n").length <= ml && [...titled.content].length <= 100, `maxLines=${ml}`);
+    assert.match(titled.content, /核心结论/);
+    assert.match(titled.content, /末尾风险/);
+    assert.doesNotMatch(titled.content, /省略 0 字|原始汇报已收到/);
+  }
+
+  const tightBody = "核心结论：" + "中".repeat(40) + "\n末尾风险：回滚";
+  for (const [mc, ml] of [[16, 2], [18, 3], [40, 1]]) {
+    const tight = sanitizeCeoReportContent(tightBody, { maxChars: mc, maxLines: ml });
+    assert.ok(tight.ok && [...tight.content].length <= mc && tight.content.split("\n").length <= ml, `${mc}/${ml}`);
+    assert.match(tight.content, /核心/);
+    assert.match(tight.content, /回滚/);
+    assert.doesNotMatch(tight.content, /省略 0 字|原始汇报已收到/);
+  }
   const flags = sanitizeCeoReportContent('已完成 co mem search --scope=topics --limit="5" --json。验收通过。');
   assert.ok(flags.ok && flags.content.endsWith("。验收通过。"));
   assert.doesNotMatch(flags.content, /--|=|topics|"5"/);

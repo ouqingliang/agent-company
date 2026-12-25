@@ -224,7 +224,7 @@ export function lintDoc(
     const privateDirPatterns = [REPO_DOC_PRIVATE_DIR_RE];
     const companyBase = companyDir ? path.basename(path.resolve(companyDir)) : "";
     if (companyBase && companyBase !== "agent-hq" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{2,}$/.test(companyBase)) {
-      privateDirPatterns.push(new RegExp(`(?<![A-Za-z0-9_-])${companyBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_-])`, "g"));
+      privateDirPatterns.push(new RegExp(`(?<![A-Za-z0-9_-])${companyBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\\\/]`, "g"));
     }
     profileRules.push(
       {

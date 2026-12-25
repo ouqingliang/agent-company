@@ -134,7 +134,10 @@ test("Wave 2 owner API returns the actual two prompt variants and accepts one ed
 });
 
 test("RoleRegistry warns and falls back when workspace AGENTS.md is empty or whitespace-only", t => {
-  const dir = company(t);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wave2-agents-fallback-"));
+  const dir = path.join(root, "company");
+  fs.mkdirSync(dir, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   execFileSync("git", ["init", "-q", dir]);
   const roleDir = path.join(roles(dir), "hub-lead");
   fs.mkdirSync(roleDir, { recursive: true });
@@ -156,12 +159,21 @@ test("RoleRegistry warns and falls back when workspace AGENTS.md is empty or whi
   fs.writeFileSync(path.join(legDir, "charter.md"), "旧版职责正文");
   fs.writeFileSync(agents(dir, "leg-eng"), "   \n\t ");
 
-  // Symlink in roles/<id>/AGENTS.md must be ignored safely
+  // Empty workspace AGENTS.md with NO fallback (Codex runtime must NOT trust empty file as covered)
+  const emptyDir = path.join(roles(dir), "empty-codex");
+  fs.mkdirSync(emptyDir, { recursive: true });
+  fs.mkdirSync(path.join(dir, "workspaces", "empty-codex"), { recursive: true });
+  fs.writeFileSync(path.join(emptyDir, "role.json"), JSON.stringify({
+    id: "empty-codex", name: "Empty Codex", tier: 3, reportsTo: "hub-lead", runtime: "codex",
+  }));
+  fs.writeFileSync(agents(dir, "empty-codex"), "  \n ");
+
+  // Symlink in roles/<id>/AGENTS.md must be ignored safely (stays within isolated temp root)
   if (process.platform !== "win32") {
     const symDir = path.join(roles(dir), "sym-eng");
     fs.mkdirSync(symDir, { recursive: true });
     fs.mkdirSync(path.join(dir, "workspaces", "sym-eng"), { recursive: true });
-    const outside = path.join(path.dirname(dir), "secret.md");
+    const outside = path.join(root, "secret.md");
     fs.writeFileSync(outside, "不应跟随符号链接");
     fs.symlinkSync(outside, path.join(symDir, "AGENTS.md"));
     fs.writeFileSync(path.join(symDir, "role.json"), JSON.stringify({
@@ -196,16 +208,33 @@ test("RoleRegistry warns and falls back when workspace AGENTS.md is empty or whi
   assert.equal(leg.agentsSource, "legacy");
   assert.ok(warnings.some((w) => w.includes("leg-eng") && w.includes("legacy")));
 
+  const emptyRole = registry.get("empty-codex");
+  assert.equal(emptyRole.agentsMd, "  \n ");
+  assert.equal(emptyRole.agentsSource, "empty");
+  assert.equal(isCwdCoveredByRoleAgents(emptyRole, path.dirname(emptyRole.agentsPath)), false);
+  assert.ok(warnings.some((w) => w.includes("empty-codex") && w.includes("未找到可用")));
+
   if (process.platform !== "win32") {
     const sym = registry.get("sym-eng");
     assert.equal(sym.agentsMd, "");
-    assert.equal(sym.agentsSource, "workspace");
+    assert.equal(sym.agentsSource, "empty");
+    assert.ok(warnings.some((w) => w.includes("sym-eng") && w.includes("未找到可用")));
   }
 
   const ok = registry.get("ok-eng");
   assert.equal(ok.agentsMd, "有效工作区规范");
   assert.equal(ok.agentsSource, "workspace");
   assert.ok(!warnings.some((w) => w.includes("ok-eng")));
+
+  // Metadata-only saveRole on legacy role with whitespace workspace AGENTS.md must NOT wipe valid docs
+  const { agentsMd: _omit, ...legMeta } = registry.get("leg-eng");
+  registry.saveRole({ ...legMeta, title: "新标题" });
+  registry.loadAll();
+  const legAfter = registry.get("leg-eng");
+  assert.equal(legAfter.title, "新标题");
+  assert.equal(legAfter.agentsMd, "旧版职责正文");
+  assert.equal(fs.readFileSync(agents(dir, "leg-eng"), "utf8"), "旧版职责正文");
+  assert.equal(legAfter.agentsSource, "workspace");
 
   // migrateRoleDocs writes fallback role-dir doc into empty workspace AGENTS.md
   registry.migrateRoleDocs();
