@@ -10,7 +10,6 @@ const clip = (value, limit) => {
   const text = String(value ?? "").trim().replace(/\s+/g, " ");
   return text.length > limit ? text.slice(0, limit - 1) + "…" : text;
 };
-const thinIndex = (text, limit) => text.length <= limit ? text : text.slice(0, Math.max(0, text.lastIndexOf("\n", limit)) || limit);
 
 const NATIVE_AGENTS_RUNTIMES = new Set(["codex", "antigravity-cli"]);
 const roleDocs = (role) => role?.agentsMd ?? mergeLegacyRoleDocs(role?.charter, role?.sop);
@@ -256,12 +255,12 @@ ${STEER_RULE}`,
       "强制 Review 门槛：抽检真实 diff、原始日志或回执，严禁只看摘要直接放行。竞速用 first_hit，流式用 each_done，异步不阻塞。",
     ].join("\n"),
     "## 公司协作命令 co", commands,
-    thinIndex(skillsIndexText ?? loadPromptSkillsIndex(paths?.companyDir), 1200),
+    skillsIndexText ?? loadPromptSkillsIndex(paths?.companyDir),
     '项目原件见公司 projects/，知识地图见 memory/INDEX.md（co mem search "<关键词>" 检索）。',
-    memoryIndexText && `## Agent 内部知识地图（只读指针）\n${thinIndex(memoryIndexText, 1400)}`,
+    memoryIndexText && `## Agent 内部知识地图（只读指针）\n${memoryIndexText}`,
     `本次启动目录：\`${cwd || companyConfig?.defaultCwd || process.cwd()}\`。`,
     !brief && orgView(directReports),
-    ceo && pendingDecisions.length && `当前待${policy.ownerTitle}确认事项 (${pendingDecisions.length})：${clip(pendingDecisions.map((d) => `${d.id} ${d.title}`).join(" | "), 240)}`,
+    ceo && pendingDecisions.length && `当前待${policy.ownerTitle}确认事项 (${pendingDecisions.length})：${pendingDecisions.map((d) => `${d.id} ${d.title}`).join(" | ")}`,
     ceo && unreadInboxCount > 0 && `CEO 收件箱有 ${unreadInboxCount} 条未读。`,
     formatSiblingSessionsSection(otherSessions, Math.max(role?.maxConcurrency || 1, 4)),
     formatActiveSubtasksSection(activeSubtasks),

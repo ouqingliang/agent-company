@@ -151,7 +151,7 @@ function clipText(text, maxLen) {
 
 export function loadProgressiveSkillsIndex(
   companyDir,
-  { maxChars = 2400, maxSkills = 60, maxEntryChars = 110, compact = false } = {}
+  { maxChars = Infinity, maxSkills = Infinity, maxEntryChars = Infinity, compact = false } = {}
 ) {
   if (!companyDir || maxChars < 1) return "";
   const catalog = loadSkillCatalog(companyDir);
@@ -159,8 +159,10 @@ export function loadProgressiveSkillsIndex(
   let text = "## 可用技能索引（按需挂载，不注正文）";
   if (compact) text += `\n目录 \`${path.resolve(companyDir, "skills")}\`，按下列目录名读取对应 SKILL.md。`;
   const omitted = (count) => (count ? `\n… 已省略 ${count} 项技能` : "");
+  const boundedChars = Number.isFinite(maxChars);
+  const boundedEntry = Number.isFinite(maxEntryChars);
+  const limit = Number.isFinite(maxSkills) ? Math.floor(maxSkills) : catalog.length;
   let shown = 0;
-  const limit = Math.floor(maxSkills);
 
   for (const skill of catalog) {
     if (shown >= limit) break;
@@ -168,27 +170,33 @@ export function loadProgressiveSkillsIndex(
     const label = compact
       ? `\n- \`${skill.name}\`${dir === skill.name ? "" : ` (\`${dir}\`)`}: `
       : `\n- \`${skill.name}\` (\`${skill.file}\`): `;
-    const room = maxChars - text.length - label.length - omitted(catalog.length - shown - 1).length;
-    if (room < 1) break;
-    const entryBudget = Math.min(room, maxEntryChars);
+    const entryBudget = boundedChars
+      ? Math.min(maxChars - text.length - label.length - omitted(catalog.length - shown - 1).length, maxEntryChars)
+      : maxEntryChars;
+    if (boundedChars && entryBudget < 1) break;
     let summary = skill.description;
     if (skill.triggers.length > 0) {
-      const trigTag = ` [触发: ${skill.triggers.slice(0, 4).join("/")}]`;
-      const descBudget = entryBudget - trigTag.length;
-      if (descBudget >= 8) {
-        summary = `${clipText(skill.description, descBudget)}${trigTag}`;
+      const trigList = boundedEntry ? skill.triggers.slice(0, 4) : skill.triggers;
+      const trigTag = ` [触发: ${trigList.join("/")}]`;
+      if (!boundedEntry) {
+        summary = summary ? `${summary}${trigTag}` : trigTag.trim();
+      } else {
+        const descBudget = entryBudget - trigTag.length;
+        if (descBudget >= 8) {
+          summary = `${clipText(skill.description, descBudget)}${trigTag}`;
+        }
       }
     }
-    text += label + clipText(summary, entryBudget);
+    text += label + (boundedEntry || boundedChars ? clipText(summary, entryBudget) : summary);
     shown++;
   }
   const footer = omitted(catalog.length - shown);
-  if (!shown && text.length + footer.length > maxChars) return footer.trim().slice(0, maxChars);
+  if (!shown && boundedChars && text.length + footer.length > maxChars) return footer.trim().slice(0, maxChars);
   return text + footer;
 }
 
 export function loadPromptSkillsIndex(companyDir) {
-  return loadProgressiveSkillsIndex(companyDir, { maxChars: 1200, maxEntryChars: 36, compact: true });
+  return loadProgressiveSkillsIndex(companyDir, { compact: true });
 }
 
 function escapeRegex(value) {
@@ -205,7 +213,7 @@ function matchesKeyword(haystackLower, kw) {
   return haystackLower.includes(k);
 }
 
-export function matchSkillsForText(companyDir, text = "", { actionTags = [], maxSkills = 3 } = {}) {
+export function matchSkillsForText(companyDir, text = "", { actionTags = [], maxSkills = Infinity } = {}) {
   const tags = Array.isArray(actionTags) ? actionTags : [actionTags];
   const haystack = [text, ...tags].map((s) => String(s ?? "").trim()).filter(Boolean).join("\n");
   if (!haystack || maxSkills < 1) return [];
@@ -238,7 +246,7 @@ export function matchSkillsForText(companyDir, text = "", { actionTags = [], max
   }
 
   matches.sort((a, b) => (b.score - a.score) || a.name.localeCompare(b.name));
-  return matches.slice(0, Math.floor(maxSkills));
+  return Number.isFinite(maxSkills) ? matches.slice(0, Math.floor(maxSkills)) : matches;
 }
 
 export function loadOnDemandSkillContext(
@@ -246,13 +254,14 @@ export function loadOnDemandSkillContext(
   {
     text = "",
     actionTags = [],
-    maxSkills = 3,
-    maxCharsPerSkill = 2400,
-    maxTotalChars = 5200,
+    maxSkills = Infinity,
+    maxChars = Infinity,
+    maxCharsPerSkill = maxChars,
+    maxTotalChars = Infinity,
   } = {}
 ) {
   const matched = matchSkillsForText(companyDir, text, { actionTags, maxSkills });
-  if (!matched.length || maxTotalChars < 1) {
+  if (!matched.length || maxTotalChars < 1 || maxCharsPerSkill < 1) {
     return { matched: [], promptSection: "" };
   }
 
@@ -275,13 +284,15 @@ export function loadOnDemandSkillContext(
       .replace(/\n{3,}/g, "\n\n")
       .trim();
     const cardHeader = `### \`${skill.name}\` (\`${skill.file}\`) | 命中: ${skill.matchedTriggers.join("、")}`;
-    const remainingTotal = maxTotalChars - usedChars - 2 - cardHeader.length - 1;
+    const remainingTotal = Number.isFinite(maxTotalChars)
+      ? maxTotalChars - usedChars - 2 - cardHeader.length - 1
+      : Infinity;
     if (remainingTotal < 40) break;
 
     const bodyLimit = Math.min(maxCharsPerSkill, remainingTotal);
     const clipNote = "\n…（完整规范见上述 SKILL.md）";
     let clippedBody = body;
-    if (body.length > bodyLimit) {
+    if (Number.isFinite(bodyLimit) && body.length > bodyLimit) {
       const sliceLen = Math.max(0, bodyLimit - clipNote.length);
       clippedBody = `${body.slice(0, sliceLen).trimEnd()}${clipNote}`;
     }

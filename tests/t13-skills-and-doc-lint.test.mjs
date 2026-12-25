@@ -127,7 +127,11 @@ test("T13-1. Ultra-thin skill catalog stays strictly bounded for 55+ skills with
   const proseMatches = matchSkillsForText(dir, "请帮我整理排班表");
   assert.equal(proseMatches[0].name, "prose-fallback-skill");
 
-  const index = loadProgressiveSkillsIndex(dir);
+  const fullIndex = loadProgressiveSkillsIndex(dir);
+  assert.equal(fullIndex.split("\n").filter((l) => l.startsWith("- ")).length, 56);
+  assert.doesNotMatch(fullIndex, /已省略|SECRET_BODY_TOKEN|BODY_LEAK_GUARD|冗余正文内容/);
+
+  const index = loadProgressiveSkillsIndex(dir, { maxChars: 2400, maxSkills: 60, maxEntryChars: 110 });
   assert.ok(index.length <= 2400, `index length ${index.length} exceeded 2400`);
   assert.match(index, /可用技能索引/);
   assert.match(index, /\[触发: 协作文档\/写文档\/汇报文档\]/);
@@ -474,12 +478,18 @@ test("T13-7. Full 13-skill index, untruncated dual-card mount, owner_chat skill 
   for (const name of skills) assert.ok(sysSkillsSection.includes(name), `missing ${name} in system prompt index`);
   assert.doesNotMatch(sysSkillsSection, /已省略/);
 
-  // 2) Dual-card on-demand mount preserves trailing checklists/red-lines untruncated
+  // 2) On-demand mount injects full bodies without arbitrary low-char truncation (and honors explicit maxChars)
+  write(`skills/huge-sop/SKILL.md`, `---\nname: huge-sop\ndescription: 超长规范\ntriggers: [正式方案]\n---\n${"长".repeat(12000)}\n尾部终极验收线`);
+  write(`skills/fourth-sop/SKILL.md`, `---\nname: fourth-sop\ndescription: 第四张命中卡\ntriggers: [正式方案]\n---\n第四张正文`);
   const mounted = loadOnDemandSkillContext(dir, { text: "起草飞书文档正式方案" });
-  assert.equal(mounted.matched.length, 2);
+  assert.equal(mounted.matched.length, 4);
   assert.match(mounted.promptSection, /尾部硬红线检查/);
   assert.match(mounted.promptSection, /尾部发布前自检/);
+  assert.match(mounted.promptSection, /尾部终极验收线/);
+  assert.match(mounted.promptSection, /第四张正文/);
   assert.doesNotMatch(mounted.promptSection, /完整规范见上述/);
+  const capped = loadOnDemandSkillContext(dir, { text: "起草飞书文档正式方案", maxChars: 200 });
+  assert.match(capped.promptSection, /完整规范见上述/);
 
   // 3) owner_chat mounts skills from skillText and ignores inboxHint noise (both false-positive & suppression)
   app.registry.saveRole({ id: "ceo", name: "CEO", tier: 1, runtime: "mock", reportsTo: "owner" });
