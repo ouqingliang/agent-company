@@ -53,7 +53,7 @@ function setupCompany(t, { startApp = false } = {}) {
   };
 }
 
-test("T13-1. Ultra-thin skill catalog stays strictly bounded for 55+ skills with zero body leakage", (t) => {
+test("T13-1. Skill catalog emits all skills uncapped by default and honors explicit positive bounds with zero body leakage", (t) => {
   const { dir, write } = setupCompany(t);
   write(
     "skills/00-inline-array/SKILL.md",
@@ -102,7 +102,7 @@ test("T13-1. Ultra-thin skill catalog stays strictly bounded for 55+ skills with
       "SECRET_BODY_TOKEN_03",
     ].join("\n")
   );
-  for (let i = 4; i < 56; i++) {
+  for (let i = 4; i < 65; i++) {
     const slug = `z-skill-${String(i).padStart(2, "0")}`;
     write(
       `skills/${slug}/SKILL.md`,
@@ -118,7 +118,7 @@ test("T13-1. Ultra-thin skill catalog stays strictly bounded for 55+ skills with
   }
 
   const catalog = loadSkillCatalog(dir);
-  assert.equal(catalog.length, 56);
+  assert.equal(catalog.length, 65);
   assert.deepEqual(catalog[0].triggers, ["协作文档", "写文档", "汇报文档"]);
   assert.deepEqual(catalog[1].triggers, ["跑分对比", "样本 JSONL", "配对 t 检验"]);
   assert.deepEqual(catalog[2].triggers, ["多仓协同", "跨仓验收"]);
@@ -128,8 +128,12 @@ test("T13-1. Ultra-thin skill catalog stays strictly bounded for 55+ skills with
   assert.equal(proseMatches[0].name, "prose-fallback-skill");
 
   const fullIndex = loadProgressiveSkillsIndex(dir);
-  assert.equal(fullIndex.split("\n").filter((l) => l.startsWith("- ")).length, 56);
+  assert.equal(fullIndex.split("\n").filter((l) => l.startsWith("- ")).length, 65);
   assert.doesNotMatch(fullIndex, /已省略|SECRET_BODY_TOKEN|BODY_LEAK_GUARD|冗余正文内容/);
+
+  // Non-positive caps behave as unbounded; loadPromptSkillsIndex forwards explicit limits
+  assert.equal(loadProgressiveSkillsIndex(dir, { maxChars: 0, maxSkills: 0, maxEntryChars: 0 }), fullIndex);
+  assert.equal(loadPromptSkillsIndex(dir, { maxSkills: 1 }).split("\n").filter((l) => l.startsWith("- ")).length, 1);
 
   const index = loadProgressiveSkillsIndex(dir, { maxChars: 2400, maxSkills: 60, maxEntryChars: 110 });
   assert.ok(index.length <= 2400, `index length ${index.length} exceeded 2400`);
@@ -478,9 +482,11 @@ test("T13-7. Full 13-skill index, untruncated dual-card mount, owner_chat skill 
   for (const name of skills) assert.ok(sysSkillsSection.includes(name), `missing ${name} in system prompt index`);
   assert.doesNotMatch(sysSkillsSection, /已省略/);
 
-  // 2) On-demand mount injects full bodies without arbitrary low-char truncation (and honors explicit maxChars)
-  write(`skills/huge-sop/SKILL.md`, `---\nname: huge-sop\ndescription: 超长规范\ntriggers: [正式方案]\n---\n${"长".repeat(12000)}\n尾部终极验收线`);
+  // 2) On-demand mount injects full bodies without arbitrary low-char truncation (and honors explicit positive maxChars)
+  write(`skills/huge-sop/SKILL.md`, `---\nname: huge-sop\ndescription: 超长规范\ntriggers: [t1, t2, t3, t4, t5, 正式方案]\n---\n${"长".repeat(12000)}\n尾部终极验收线`);
   write(`skills/fourth-sop/SKILL.md`, `---\nname: fourth-sop\ndescription: 第四张命中卡\ntriggers: [正式方案]\n---\n第四张正文`);
+  const boundedWithRoom = loadProgressiveSkillsIndex(dir, { maxEntryChars: 1000 });
+  assert.match(boundedWithRoom, /\[触发: t1\/t2\/t3\/t4\/t5\/正式方案\]/);
   const mounted = loadOnDemandSkillContext(dir, { text: "起草飞书文档正式方案" });
   assert.equal(mounted.matched.length, 4);
   assert.match(mounted.promptSection, /尾部硬红线检查/);
@@ -488,8 +494,12 @@ test("T13-7. Full 13-skill index, untruncated dual-card mount, owner_chat skill 
   assert.match(mounted.promptSection, /尾部终极验收线/);
   assert.match(mounted.promptSection, /第四张正文/);
   assert.doesNotMatch(mounted.promptSection, /完整规范见上述/);
+  assert.equal(loadOnDemandSkillContext(dir, { text: "起草飞书文档正式方案", maxChars: 0, maxTotalChars: 0, maxSkills: 0 }).matched.length, 4);
   const capped = loadOnDemandSkillContext(dir, { text: "起草飞书文档正式方案", maxChars: 200 });
   assert.match(capped.promptSection, /完整规范见上述/);
+  const tiny = loadOnDemandSkillContext(dir, { text: "起草飞书文档正式方案", maxChars: 1, maxSkills: 1 });
+  const tinyBody = tiny.promptSection.split("\n").slice(-1)[0];
+  assert.equal(tinyBody.length, 1);
 
   // 3) owner_chat mounts skills from skillText and ignores inboxHint noise (both false-positive & suppression)
   app.registry.saveRole({ id: "ceo", name: "CEO", tier: 1, runtime: "mock", reportsTo: "owner" });

@@ -48,8 +48,9 @@ test("T12-1. Prompt layers keep byte-identical prefixes and disclose only a boun
   const short = loadProgressiveSkillsIndex(dir, { maxChars: 45 });
   assert.ok(short.length <= 45 && short.includes("已省略 2 项"));
   const a = buildRoleSystemPrompt(args);
+  const manyDecisions = Array.from({ length: 10 }, (_, i) => ({ id: `dec-${i}`, title: `待拍板长标题-${"甲".repeat(25)}-${i}` }));
   const b = buildRoleSystemPrompt({ ...args, cwd: "/volatile/two",
-    pendingDecisions: [{ id: "dec-two", title: "待批乙" }], unreadInboxCount: 42 });
+    pendingDecisions: manyDecisions, unreadInboxCount: 42 });
   const prefix = (s, marker) => { assert.ok(s.includes(marker)); return Buffer.from(s.slice(0, s.indexOf(marker))); };
   assert.deepEqual(prefix(a, "本次启动目录"), prefix(b, "本次启动目录"));
   const c = buildRoleSystemPrompt({ ...args, projects: [{ id: "b", name: "其他项目" }], directReports: [], memoryIndexText: "新地图" });
@@ -59,11 +60,12 @@ test("T12-1. Prompt layers keep byte-identical prefixes and disclose only a boun
   assert.ok(stable.toString().includes(promptIndex));
   assert.ok(a.includes('co mem search "<关键词>"'));
   const order = ["职级授权边界", "岗位说明", "岗位职责", "工作规范", "额外禁止", "管理者强制 Review", "公司协作命令", promptIndex,
-    "项目原件见公司", "Agent 内部知识地图", "/volatile/two", "实时组织视图（动态注入）\n- lead", "dec-two", "42 条未读"];
+    "项目原件见公司", "Agent 内部知识地图", "/volatile/two", "实时组织视图（动态注入）\n- lead", "dec-9", "42 条未读"];
   let last = -1;
   for (const item of order) { const index = b.indexOf(item); assert.ok(index > last, item); last = index; }
   assert.doesNotMatch(b, /禁止注入|第二段|dec-one|volatile\/one/);
   assert.ok(b.includes("表".repeat(2200)));
+  assert.ok(b.includes(`待拍板长标题-${"甲".repeat(25)}-9`));
   assert.ok(!buildRoleSystemPrompt({ ...args, skillsIndexText: "" }).includes("可用技能索引"));
   t.diagnostic(`Byte-identical stable prefix: ${stable.length} bytes; skills catalog: ${promptIndex.length} characters.`);
 });

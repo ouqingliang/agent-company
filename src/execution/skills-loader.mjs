@@ -149,19 +149,27 @@ function clipText(text, maxLen) {
   return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
 }
 
+function positiveLimit(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : Infinity;
+}
+
 export function loadProgressiveSkillsIndex(
   companyDir,
-  { maxChars = Infinity, maxSkills = Infinity, maxEntryChars = Infinity, compact = false } = {}
+  { maxChars, maxSkills, maxEntryChars, compact = false } = {}
 ) {
-  if (!companyDir || maxChars < 1) return "";
+  if (!companyDir) return "";
   const catalog = loadSkillCatalog(companyDir);
   if (!catalog.length) return "";
+  const charCap = positiveLimit(maxChars);
+  const entryCap = positiveLimit(maxEntryChars);
+  const skillCap = positiveLimit(maxSkills);
+  const boundedChars = Number.isFinite(charCap);
+  const boundedEntry = Number.isFinite(entryCap);
+  const limit = Number.isFinite(skillCap) ? skillCap : catalog.length;
   let text = "## 可用技能索引（按需挂载，不注正文）";
   if (compact) text += `\n目录 \`${path.resolve(companyDir, "skills")}\`，按下列目录名读取对应 SKILL.md。`;
   const omitted = (count) => (count ? `\n… 已省略 ${count} 项技能` : "");
-  const boundedChars = Number.isFinite(maxChars);
-  const boundedEntry = Number.isFinite(maxEntryChars);
-  const limit = Number.isFinite(maxSkills) ? Math.floor(maxSkills) : catalog.length;
   let shown = 0;
 
   for (const skill of catalog) {
@@ -171,13 +179,12 @@ export function loadProgressiveSkillsIndex(
       ? `\n- \`${skill.name}\`${dir === skill.name ? "" : ` (\`${dir}\`)`}: `
       : `\n- \`${skill.name}\` (\`${skill.file}\`): `;
     const entryBudget = boundedChars
-      ? Math.min(maxChars - text.length - label.length - omitted(catalog.length - shown - 1).length, maxEntryChars)
-      : maxEntryChars;
+      ? Math.min(charCap - text.length - label.length - omitted(catalog.length - shown - 1).length, entryCap)
+      : entryCap;
     if (boundedChars && entryBudget < 1) break;
     let summary = skill.description;
     if (skill.triggers.length > 0) {
-      const trigList = boundedEntry ? skill.triggers.slice(0, 4) : skill.triggers;
-      const trigTag = ` [触发: ${trigList.join("/")}]`;
+      const trigTag = ` [触发: ${skill.triggers.join("/")}]`;
       if (!boundedEntry) {
         summary = summary ? `${summary}${trigTag}` : trigTag.trim();
       } else {
@@ -191,12 +198,12 @@ export function loadProgressiveSkillsIndex(
     shown++;
   }
   const footer = omitted(catalog.length - shown);
-  if (!shown && boundedChars && text.length + footer.length > maxChars) return footer.trim().slice(0, maxChars);
+  if (!shown && boundedChars && text.length + footer.length > charCap) return footer.trim().slice(0, charCap);
   return text + footer;
 }
 
-export function loadPromptSkillsIndex(companyDir) {
-  return loadProgressiveSkillsIndex(companyDir, { compact: true });
+export function loadPromptSkillsIndex(companyDir, options = {}) {
+  return loadProgressiveSkillsIndex(companyDir, { ...options, compact: true });
 }
 
 function escapeRegex(value) {
@@ -213,10 +220,11 @@ function matchesKeyword(haystackLower, kw) {
   return haystackLower.includes(k);
 }
 
-export function matchSkillsForText(companyDir, text = "", { actionTags = [], maxSkills = Infinity } = {}) {
+export function matchSkillsForText(companyDir, text = "", { actionTags = [], maxSkills } = {}) {
   const tags = Array.isArray(actionTags) ? actionTags : [actionTags];
   const haystack = [text, ...tags].map((s) => String(s ?? "").trim()).filter(Boolean).join("\n");
-  if (!haystack || maxSkills < 1) return [];
+  if (!haystack) return [];
+  const skillCap = positiveLimit(maxSkills);
   const haystackLower = haystack.toLowerCase();
 
   const matches = [];
@@ -246,7 +254,7 @@ export function matchSkillsForText(companyDir, text = "", { actionTags = [], max
   }
 
   matches.sort((a, b) => (b.score - a.score) || a.name.localeCompare(b.name));
-  return Number.isFinite(maxSkills) ? matches.slice(0, Math.floor(maxSkills)) : matches;
+  return Number.isFinite(skillCap) ? matches.slice(0, skillCap) : matches;
 }
 
 export function loadOnDemandSkillContext(
@@ -254,16 +262,18 @@ export function loadOnDemandSkillContext(
   {
     text = "",
     actionTags = [],
-    maxSkills = Infinity,
-    maxChars = Infinity,
-    maxCharsPerSkill = maxChars,
-    maxTotalChars = Infinity,
+    maxSkills,
+    maxChars,
+    maxCharsPerSkill,
+    maxTotalChars,
   } = {}
 ) {
   const matched = matchSkillsForText(companyDir, text, { actionTags, maxSkills });
-  if (!matched.length || maxTotalChars < 1 || maxCharsPerSkill < 1) {
+  if (!matched.length) {
     return { matched: [], promptSection: "" };
   }
+  const perSkillCap = positiveLimit(maxCharsPerSkill ?? maxChars);
+  const totalCap = positiveLimit(maxTotalChars);
 
   const header = "## 本次任务按需挂载技能（仅本轮生效，任务结束即释放，不带入无关任务）";
   const mounted = [];
@@ -284,17 +294,18 @@ export function loadOnDemandSkillContext(
       .replace(/\n{3,}/g, "\n\n")
       .trim();
     const cardHeader = `### \`${skill.name}\` (\`${skill.file}\`) | 命中: ${skill.matchedTriggers.join("、")}`;
-    const remainingTotal = Number.isFinite(maxTotalChars)
-      ? maxTotalChars - usedChars - 2 - cardHeader.length - 1
+    const remainingTotal = Number.isFinite(totalCap)
+      ? totalCap - usedChars - 2 - cardHeader.length - 1
       : Infinity;
-    if (remainingTotal < 40) break;
+    if (remainingTotal < 1) break;
 
-    const bodyLimit = Math.min(maxCharsPerSkill, remainingTotal);
+    const bodyLimit = Math.min(perSkillCap, remainingTotal);
     const clipNote = "\n…（完整规范见上述 SKILL.md）";
     let clippedBody = body;
-    if (Number.isFinite(bodyLimit) && body.length > bodyLimit) {
-      const sliceLen = Math.max(0, bodyLimit - clipNote.length);
-      clippedBody = `${body.slice(0, sliceLen).trimEnd()}${clipNote}`;
+    if (body.length > bodyLimit) {
+      clippedBody = bodyLimit > clipNote.length
+        ? `${body.slice(0, bodyLimit - clipNote.length).trimEnd()}${clipNote}`
+        : clipText(body, bodyLimit);
     }
     const card = clippedBody ? `${cardHeader}\n${clippedBody}` : cardHeader;
     mounted.push(skill);
