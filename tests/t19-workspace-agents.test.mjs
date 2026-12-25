@@ -226,15 +226,17 @@ test("RoleRegistry warns and falls back when workspace AGENTS.md is empty or whi
   assert.equal(ok.agentsSource, "workspace");
   assert.ok(!warnings.some((w) => w.includes("ok-eng")));
 
-  // Metadata-only saveRole on legacy role with whitespace workspace AGENTS.md must NOT wipe valid docs
+  // Metadata-only saveRole on legacy role with whitespace workspace AGENTS.md must persist LIVE disk docs (not stale cache)
+  fs.writeFileSync(path.join(dir, "roles", "leg-eng", "charter.md"), "磁盘更新后的职责正文 B");
   const { agentsMd: _omit, ...legMeta } = registry.get("leg-eng");
   registry.saveRole({ ...legMeta, title: "新标题" });
   registry.loadAll();
   const legAfter = registry.get("leg-eng");
   assert.equal(legAfter.title, "新标题");
-  assert.equal(legAfter.agentsMd, "旧版职责正文");
-  assert.equal(fs.readFileSync(agents(dir, "leg-eng"), "utf8"), "旧版职责正文");
+  assert.equal(legAfter.agentsMd, "磁盘更新后的职责正文 B");
+  assert.equal(fs.readFileSync(agents(dir, "leg-eng"), "utf8"), "磁盘更新后的职责正文 B");
   assert.equal(legAfter.agentsSource, "workspace");
+  assert.equal(fs.existsSync(path.join(dir, "roles", "leg-eng", "charter.md")), false);
 
   // migrateRoleDocs writes fallback role-dir doc into empty workspace AGENTS.md
   registry.migrateRoleDocs();

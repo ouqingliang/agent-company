@@ -67,6 +67,15 @@ function writeAgents(file, contents) {
   }
 }
 
+function readFallbackRoleDocs(roleDir) {
+  const roleAgentsFile = path.join(roleDir, "AGENTS.md");
+  const roleAgentsDocs = readOptionalRegularFile(roleAgentsFile);
+  if (roleAgentsDocs?.trim()) return { text: roleAgentsDocs, source: "role-dir", file: roleAgentsFile };
+  const legacyDocsMerged = mergeLegacyRoleDocs(...legacyDocs.map(name => readOptionalRegularFile(path.join(roleDir, name))));
+  if (legacyDocsMerged.trim()) return { text: legacyDocsMerged, source: "legacy", file: roleDir };
+  return null;
+}
+
 const legacyDocs = ["charter.md", "sop.md"];
 const removeLegacyDocs = roleDir => legacyDocs.forEach(name => fs.rmSync(path.join(roleDir, name), { force: true }));
 
@@ -91,32 +100,23 @@ export class RoleRegistry extends EventEmitter {
     const { workspaceScope: _unusedScope, ...guard } = guardrails || {};
     const agentsPath = workspaceAgentsPath(this.companyDir, raw.id);
     const workspaceDocs = readOptionalRegularFile(agentsPath);
-    const roleAgentsFile = path.join(roleDir, "AGENTS.md");
     let agentsMd = workspaceDocs;
     let agentsSource = "workspace";
     if (workspaceDocs === undefined || !workspaceDocs.trim()) {
-      const roleAgentsDocs = readOptionalRegularFile(roleAgentsFile);
-      if (roleAgentsDocs?.trim()) {
+      const fallback = readFallbackRoleDocs(roleDir);
+      if (fallback) {
         if (workspaceDocs !== undefined) {
-          console.warn(`[RoleRegistry] 岗位 ${raw.id} 的 ${agentsPath} 为空或仅含空白，已回退加载 ${roleAgentsFile}`);
+          const fallbackTarget = fallback.source === "role-dir" ? fallback.file : `${fallback.file} 下的 legacy 规范`;
+          console.warn(`[RoleRegistry] 岗位 ${raw.id} 的 ${agentsPath} 为空或仅含空白，已回退加载 ${fallbackTarget}`);
         }
-        agentsMd = roleAgentsDocs;
-        agentsSource = "role-dir";
+        agentsMd = fallback.text;
+        agentsSource = fallback.source;
+      } else if (workspaceDocs !== undefined) {
+        console.warn(`[RoleRegistry] 岗位 ${raw.id} 的 ${agentsPath} 为空或仅含空白，且未找到可用的 roles/AGENTS.md 或 legacy 规范`);
+        agentsSource = "empty";
       } else {
-        const legacyDocsMerged = mergeLegacyRoleDocs(...legacyDocs.map(name => readOptionalRegularFile(path.join(roleDir, name))));
-        if (legacyDocsMerged.trim()) {
-          if (workspaceDocs !== undefined) {
-            console.warn(`[RoleRegistry] 岗位 ${raw.id} 的 ${agentsPath} 为空或仅含空白，已回退加载 ${roleDir} 下的 legacy 规范`);
-          }
-          agentsMd = legacyDocsMerged;
-          agentsSource = "legacy";
-        } else if (workspaceDocs !== undefined) {
-          console.warn(`[RoleRegistry] 岗位 ${raw.id} 的 ${agentsPath} 为空或仅含空白，且未找到可用的 roles/AGENTS.md 或 legacy 规范`);
-          agentsSource = "empty";
-        } else {
-          agentsMd = "";
-          agentsSource = "legacy";
-        }
+        agentsMd = "";
+        agentsSource = "legacy";
       }
     }
     const domainRefs = readDomainRefs(rawRefs);
@@ -249,7 +249,9 @@ export class RoleRegistry extends EventEmitter {
     const workspaceFileDocs = explicitDocs ? undefined : readOptionalRegularFile(file);
     const docs = agentsMd !== undefined ? agentsMd
       : charter !== undefined || sop !== undefined ? mergeLegacyRoleDocs(charter, sop)
-      : (workspaceFileDocs?.trim() ? workspaceFileDocs : this.get(spec.id)?.agentsMd ?? workspaceFileDocs ?? "");
+      : (workspaceFileDocs?.trim()
+        ? workspaceFileDocs
+        : readFallbackRoleDocs(roleDir)?.text ?? this.get(spec.id)?.agentsMd ?? workspaceFileDocs ?? "");
     if (typeof docs !== "string") throw new Error("AGENTS.md 正文必须为字符串");
     const tier = spec.id === "ceo" ? 1 : Number(meta.tier ?? 3);
     const previousAuthority = this.get(spec.id)?.authority;
