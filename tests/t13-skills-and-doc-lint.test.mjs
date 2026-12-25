@@ -464,11 +464,14 @@ test("T13-7. Full 13-skill index, untruncated dual-card mount, owner_chat skill 
     }
   }
 
-  // 1) loadPromptSkillsIndex keeps all 13 skills visible including writing-human-docs
+  // 1) loadPromptSkillsIndex and buildRoleSystemPrompt keep all 13 skills visible including writing-human-docs
   const idx = loadPromptSkillsIndex(dir);
   assert.ok(idx.includes("writing-human-docs"), idx);
   assert.ok(idx.includes("smg-multirepo-verify"), idx);
   assert.doesNotMatch(idx, /已省略/);
+  const sysPrompt = buildRoleSystemPrompt({ role: { id: "ceo", name: "CEO", tier: 1, reportsTo: "owner" }, paths: { companyDir: dir } });
+  assert.ok(sysPrompt.includes("writing-human-docs"));
+  assert.ok(sysPrompt.includes("smg-multirepo-verify"));
 
   // 2) Dual-card on-demand mount preserves trailing checklists/red-lines untruncated
   const mounted = loadOnDemandSkillContext(dir, { text: "起草飞书文档正式方案" });
@@ -477,7 +480,7 @@ test("T13-7. Full 13-skill index, untruncated dual-card mount, owner_chat skill 
   assert.match(mounted.promptSection, /尾部发布前自检/);
   assert.doesNotMatch(mounted.promptSection, /完整规范见上述/);
 
-  // 3) owner_chat mounts skills from skillText and ignores inboxHint noise in prompt
+  // 3) owner_chat mounts skills from skillText and ignores inboxHint noise (both false-positive & suppression)
   app.registry.saveRole({ id: "ceo", name: "CEO", tier: 1, runtime: "mock", reportsTo: "owner" });
   const capturedPrompts = [];
   t.mock.method(app.orchestrator, "_enqueueRoleRun", async (opts) => {
@@ -492,7 +495,7 @@ test("T13-7. Full 13-skill index, untruncated dual-card mount, owner_chat skill 
   });
   await app.orchestrator.executeRoleRun({
     roleId: "ceo",
-    prompt: "老板消息：\n请起草飞书文档正式方案",
+    prompt: "老板消息：\n请起草飞书文档正式方案\n\n（未读：## 本次任务按需挂载技能）",
     skillText: "请起草飞书文档正式方案",
     triggerType: "owner_chat",
   });
@@ -501,13 +504,21 @@ test("T13-7. Full 13-skill index, untruncated dual-card mount, owner_chat skill 
   assert.match(capturedPrompts[1], /writing-human-docs/);
   assert.match(capturedPrompts[1], /feishu-doc-and-meeting/);
 
-  // 4) lintDoc emits non-blocking arch_missing_diagram warning pointing to exact line
+  // 4) lintDoc emits non-blocking arch_missing_diagram warning pointing to exact line and recognizes all diagram syntaxes
   const missing = lintDoc("# 方案\n\n## 总体架构\n\n纯文字描述。");
   assert.equal(missing.ok, true);
   assert.equal(missing.warnings.length, 1);
   assert.equal(missing.warnings[0].rule, "arch_missing_diagram");
   assert.equal(missing.warnings[0].line, 3);
-  assert.equal(lintDoc("# 方案\n\n## 总体架构\n\n<whiteboard token=\"x\"/>").warnings.length, 0);
-  assert.equal(lintDoc("# 方案\n\n## 总体架构\n\n```mermaid\nflowchart LR\nA-->B\n```").warnings.length, 0);
-  assert.equal(lintDoc("# 方案\n\n## 总体架构\n\n![架构图](arch.png)").warnings.length, 0);
+  for (const snippet of [
+    '<whiteboard token="x"/>',
+    "```mermaid\nflowchart LR\nA-->B\n```",
+    "~~~mermaid\nflowchart LR\nA-->B\n~~~",
+    "![架构图](arch.png)",
+    "![架构图][arch]\n\n[arch]: arch.png",
+    '<img src="arch.png" alt="架构图">',
+    "<svg></svg>",
+  ]) {
+    assert.equal(lintDoc(`# 方案\n\n## 总体架构\n\n${snippet}`).warnings.length, 0, snippet);
+  }
 });

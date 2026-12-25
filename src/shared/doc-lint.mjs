@@ -220,7 +220,7 @@ export function lintDoc(
     }
   }
 
-  if (nonWsChars > 0 && !/<whiteboard\b|```mermaid\b|!\[[^\]]*\]\(|<svg\b|data:image\//i.test(rawText)) {
+  if (!/<whiteboard\b|<img\b|<svg\b|```mermaid\b|~~~mermaid\b|!\[[^\]]*\](?:\(|\[)|data:image\//i.test(rawText)) {
     const archIdx = lines.findIndex((line) => /^#{1,3}\s+.*(?:总体架构|系统架构|架构设计)/.test(line));
     if (archIdx !== -1) {
       warnings.push({

@@ -2256,7 +2256,7 @@ export class CompanyOrchestrator extends EventEmitter {
     if (
       (actionTags.length > 0 || triggerType === "owner_chat") &&
       this.paths?.companyDir &&
-      !String(effectivePrompt || "").includes("## 本次任务按需挂载技能")
+      !String(opts.skillText ?? effectivePrompt ?? "").includes("## 本次任务按需挂载技能")
     ) {
       const onDemand = loadOnDemandSkillContext(this.paths.companyDir, {
         text: opts.skillText ?? effectivePrompt,
