@@ -26,7 +26,7 @@ import { handleRoleFailureEscalation } from "./escalation.mjs";
 import { abortMeeting, closeMeeting, interjectMeeting, startMeeting } from "./meetings.mjs";
 import { assertValidWorkingDir, createAbortError } from "../execution/adapters/process-utils.mjs";
 import { REVIEWER, runUnbiasedReview } from "./review.mjs";
-import { getProjectMemberSet, readProjectManifest } from "./projects.mjs";
+import { getProjectMemberSet, normalizeProjectSlug, readProjectManifest } from "./projects.mjs";
 import { createBarrier, delegateBatch, evaluateBarrier, getBarrierDetail, sealBarrier } from "./barrier.mjs";
 import {
   askPeer,
@@ -244,11 +244,29 @@ export class CompanyOrchestrator extends EventEmitter {
     });
   }
 
+  _resolveReboundProjectCwd(existingCwd, nextSlug) {
+    const cleanSlug = normalizeProjectSlug(nextSlug);
+    if (!cleanSlug) return undefined;
+    const projectsRoot = path.resolve(this.paths.companyDir, "projects");
+    const targetDir = path.join(projectsRoot, cleanSlug);
+    const cur = String(existingCwd || "").trim();
+    if (!cur) return fs.existsSync(targetDir) ? targetDir : "";
+    const resolvedCur = path.resolve(cur);
+    const rel = path.relative(projectsRoot, resolvedCur);
+    const isInsideProjects = rel && !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep);
+    if (isInsideProjects) {
+      const firstSeg = rel.split(path.sep)[0];
+      if (firstSeg && firstSeg !== cleanSlug) return targetDir;
+    }
+    return cur;
+  }
+
   createRoleTopicSession(roleId, { title, cwd = "", resourceLocks = [], createdBy = "owner", projectSlug = "" } = {}) {
     const role = this.registry.get(roleId);
     if (!role) throw Object.assign(new Error(`Role not found: ${roleId}`), { status: 404 });
     const cleanTitle = String(title || "").trim();
     if (!cleanTitle) throw Object.assign(new Error("话题标题 title 不能为空"), { status: 400 });
+    const cleanProjectSlug = normalizeProjectSlug(projectSlug);
     const maxActive = this._maxActiveSessionsForRole(role);
     if (this.db.countActiveTopicSessions(roleId) >= maxActive) {
       throw Object.assign(
@@ -256,7 +274,6 @@ export class CompanyOrchestrator extends EventEmitter {
         { status: 409 }
       );
     }
-    const cleanProjectSlug = String(projectSlug || "").trim();
     let effectiveCwd = String(cwd || "").trim();
     if (!effectiveCwd && cleanProjectSlug) {
       const projDir = path.join(this.paths.companyDir, "projects", cleanProjectSlug);
@@ -311,7 +328,14 @@ export class CompanyOrchestrator extends EventEmitter {
     }
     if (cwd !== undefined) patch.cwd = String(cwd || "").trim();
     if (resourceLocks !== undefined) patch.resourceLocks = resourceLocks;
-    if (projectSlug !== undefined) patch.projectSlug = String(projectSlug || "").trim();
+    if (projectSlug !== undefined) {
+      const nextSlug = normalizeProjectSlug(projectSlug);
+      patch.projectSlug = nextSlug;
+      if (cwd === undefined && nextSlug) {
+        const reboundCwd = this._resolveReboundProjectCwd(existing.cwd, nextSlug);
+        if (reboundCwd !== undefined && reboundCwd !== existing.cwd) patch.cwd = reboundCwd;
+      }
+    }
     const updated = Object.keys(patch).length ? this.db.updateRoleSession(sessionId, patch) : this.db.getRoleSession(sessionId);
     this.broadcast("sessions_updated", { roleId, sessions: this.getRoleSessions(roleId) });
     return updated;
@@ -412,7 +436,7 @@ export class CompanyOrchestrator extends EventEmitter {
     }
 
     const callerSess = callerSessionId ? this.db.getRoleSession(callerSessionId) : null;
-    const resolvedProjectSlug = String(projectSlug || callerSess?.project_slug || "").trim();
+    const resolvedProjectSlug = normalizeProjectSlug(projectSlug || callerSess?.project_slug || "");
 
     const cleanNewTopic = String(newTopic || "").trim();
     if (cleanNewTopic) {

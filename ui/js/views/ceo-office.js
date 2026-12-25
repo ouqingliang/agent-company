@@ -85,6 +85,13 @@ function getSelectedRoleSession(roleId) {
   return findSessionForRole(roleId, getSelectedSessionIdForRole(roleId));
 }
 
+export function chatRoomKey(roleId, sessionId = null) {
+  if (roleId === "ceo") return "ceo";
+  const sid = sessionId || getSelectedSessionIdForRole(roleId);
+  if (!sid || sid === defaultSessionIdForRole(roleId)) return roleId;
+  return `${roleId}:${sid}`;
+}
+
 export function liveTurnKey(roleId, sessionId = null) {
   if (roleId === "ceo") return `ceo:${sessionId || store.selectedCeoSessionId || DEFAULT_CEO_SESSION_ID}`;
   const sid = sessionId || getSelectedSessionIdForRole(roleId);
@@ -726,7 +733,7 @@ export function renderInlineLiveTurn(roleId) {
   const pinned = getPinnedChatList();
   const turnKey = liveTurnKey(roleId);
   const turn = store.liveTurns[turnKey];
-  const messages = roleId === "ceo" ? store.ceoMessages : store.roleMessages[roleId]?.messages;
+  const messages = roleId === "ceo" ? store.ceoMessages : store.roleMessages[chatRoomKey(roleId)]?.messages;
   const reply = turn?.taskId && messages?.findLast(m => m.task_id === turn.taskId && m.sender !== "owner" && m.kind !== "instruction" && m.kind !== "activity");
   const emp = store.employees.find(e => e.id === roleId);
   const selectedSid = getSelectedSessionIdForRole(roleId);
@@ -775,6 +782,9 @@ export function renderInlineLiveTurn(roleId) {
 export function updateChatMessage(roleId, message) {
   const list = document.getElementById("chatList");
   if (list?.dataset?.role !== roleId) return;
+  if (roleId !== "ceo" && list.dataset.session && message?.session_id) {
+    if (message.session_id !== list.dataset.session) return;
+  }
   const pinned = getPinnedChatList();
   const msgSel = `.msg[data-msg-id="${CSS.escape(String(message.id))}"]`;
   const previous = list.querySelector(msgSel);
@@ -803,19 +813,17 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
   const emp = store.employees.find(e => e.id === roleId);
   const name = ceo ? "CEO" : emp?.name || roleId;
   const endpoint = ceo ? "/api/ceo" : `/api/roles/${encodeURIComponent(roleId)}`;
-  const room = ceo ? null : (store.roleMessages[roleId] ??= { messages: [], hasMore: false, draft: "" });
   const renderedViewMode = ceo ? store.ceoViewMode : "topic";
   const renderedSessionId = ceo ? (store.selectedCeoSessionId || DEFAULT_CEO_SESSION_ID) : getSelectedSessionIdForRole(roleId);
   const isRoleTopicSession = !ceo && renderedSessionId !== defaultSessionIdForRole(roleId);
+  const roomKey = ceo ? null : chatRoomKey(roleId, renderedSessionId);
+  const room = ceo ? null : (store.roleMessages[roomKey] ??= { messages: [], hasMore: false, draft: "" });
   const renderedDraftKey = ceo ? (renderedViewMode === "overview" ? "__overview__" : renderedSessionId) : renderedSessionId;
   const messages = () => ceo ? store.ceoMessages : room.messages;
   const attachKey = chatAttachmentKey(roleId);
   const attachment = store.chatAttachments[attachKey] ??= { images: [], uploading: 0, sending: false };
   const draft = () => {
-    if (!ceo) {
-      if (isRoleTopicSession) return room.drafts?.[renderedDraftKey] || "";
-      return room.draft;
-    }
+    if (!ceo) return room.draft;
     return Object.prototype.hasOwnProperty.call(store.ceoDrafts || {}, renderedDraftKey)
       ? store.ceoDrafts[renderedDraftKey]
       : "";
@@ -825,16 +833,13 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
       store.ceoDrafts ??= Object.create(null);
       store.ceoDrafts[renderedDraftKey] = value;
       if (roomIsCurrent()) store.ceoDraft = value;
-    } else if (isRoleTopicSession) {
-      room.drafts ??= Object.create(null);
-      room.drafts[renderedDraftKey] = value;
     } else room.draft = value;
   };
   const isShowing = () => store.selectedRoleId === roleId && store.activeTab === "chat";
   const roomIsCurrent = () =>
     ceo
       ? store.ceoViewMode === renderedViewMode && (store.selectedCeoSessionId || DEFAULT_CEO_SESSION_ID) === renderedSessionId
-      : store.roleMessages[roleId] === room && getSelectedSessionIdForRole(roleId) === renderedSessionId;
+      : store.roleMessages[roomKey] === room && getSelectedSessionIdForRole(roleId) === renderedSessionId;
   const render = (preserveScroll = true) => {
     if (isShowing() && roomIsCurrent()) renderCeoChat(container, { roleId, onRefresh, preserveScroll, topicHandlers: lastTopicHandlers });
   };
@@ -888,7 +893,7 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
     <div class="chat-wrap">
       ${ceo ? `<div id="ceoTopicBarBox"></div><div id="ceoTrippedBannerBox"></div>${archivedBannerHtml}${renderPendingDecisionsHtml()}` :
         `<div id="ceoTopicBarBox"></div><div class="banner">直连 ${esc(name)} · 不经 CEO 转述</div>${archivedBannerHtml}`}
-      <div class="chat-list" id="chatList" data-role="${esc(roleId)}">
+      <div class="chat-list" id="chatList" data-role="${esc(roleId)}" data-session="${esc(renderedSessionId)}">
         ${olderBtnHtml}
         ${
           msgs || (ceo

@@ -8,7 +8,7 @@ import { defaultRoleSessionId } from "../src/storage/database.mjs";
 import { buildRoleSystemPrompt, computeContextHash } from "../src/execution/prompt-builder.mjs";
 import { readProjectManifest } from "../src/core/projects.mjs";
 import { store } from "../ui/js/store.js";
-import { chatAttachmentKey, liveTurnKey, renderCeoTopicBar } from "../ui/js/views/ceo-office.js";
+import { chatAttachmentKey, chatRoomKey, liveTurnKey, renderCeoChat, renderCeoTopicBar, updateChatMessage } from "../ui/js/views/ceo-office.js";
 import { renderSidebar } from "../ui/js/views/sidebar.js";
 
 function createTestApp(t) {
@@ -341,5 +341,212 @@ test("3. UI topic bar, sidebar project filtering, and per-role liveTurn/attachme
     assert.doesNotMatch(defaultRoster, /data-role="tmp-1"/);
   } finally {
     globalThis.document = prevDoc;
+  }
+});
+
+test("4. P1-1: tier2 cross-department 403 guards on create/bind, invite, and archive", async (t) => {
+  const { app } = createTestApp(t);
+  const { req } = await startHttp(t, app);
+  app.registry.saveRole({
+    id: "beta-lead",
+    name: "Beta Lead",
+    title: "Beta 负责人",
+    tier: 2,
+    reportsTo: "ceo",
+    runtime: "mock",
+    model: "mock-1",
+    agentsMd: "Beta lead duties",
+  });
+  app.registry.saveRole({
+    id: "alpha-dev",
+    name: "Alpha Dev",
+    title: "Alpha 研发",
+    tier: 3,
+    reportsTo: "alpha-lead",
+    runtime: "mock",
+    model: "mock-1",
+    agentsMd: "Alpha dev duties",
+  });
+
+  // Alpha lead creates own project -> 200
+  const okCreate = await req("POST", "/api/projects", {
+    slug: "alpha-owned",
+    name: "Alpha 专属项目",
+    callerRole: "alpha-lead",
+  });
+  assert.equal(okCreate.status, 200);
+  const alphaSessId = okCreate.data.session.id;
+
+  // Beta lead tries to hijack alpha-lead as owner/roleId/lead/sessionId -> 403
+  assert.equal(
+    (await req("POST", "/api/projects", { slug: "hijack-1", name: "H1", roleId: "alpha-lead", callerRole: "beta-lead" })).status,
+    403
+  );
+  assert.equal(
+    (await req("POST", "/api/projects", { slug: "hijack-2", name: "H2", lead: "alpha-lead", callerRole: "beta-lead" })).status,
+    403
+  );
+  assert.equal(
+    (await req("POST", "/api/projects", { slug: "hijack-3", name: "H3", sessionId: alphaSessId, callerRole: "beta-lead" })).status,
+    403
+  );
+  assert.equal(fs.existsSync(path.join(app.paths.companyDir, "projects", "hijack-1")), false);
+  assert.equal(fs.existsSync(path.join(app.paths.companyDir, "projects", "hijack-2")), false);
+  assert.equal(fs.existsSync(path.join(app.paths.companyDir, "projects", "hijack-3")), false);
+
+  // Beta lead tries to invite into or archive alpha-owned -> 403
+  assert.equal(
+    (await req("POST", "/api/projects/alpha-owned/members", { roleId: "beta-eng", callerRole: "beta-lead" })).status,
+    403
+  );
+  assert.equal(
+    (await req("POST", "/api/projects/alpha-owned/archive", { callerRole: "beta-lead" })).status,
+    403
+  );
+
+  // Alpha lead (project lead) can invite own subordinate and archive own project
+  assert.equal(
+    (await req("POST", "/api/projects/alpha-owned/members", { roleId: "alpha-dev", callerRole: "alpha-lead" })).status,
+    200
+  );
+  assert.equal(
+    (await req("POST", "/api/projects/alpha-owned/archive", { callerRole: "alpha-lead" })).status,
+    200
+  );
+});
+
+test("5. P1-2 & P1-3: slug validation (400), cross-project cwd rebind, intern cross-project rejection, and ignoring spoofed isTemp", async (t) => {
+  const { app, companyDir, tmp } = createTestApp(t);
+  const { req } = await startHttp(t, app);
+
+  // Invalid slugs rejected with 400 in orchestrator helpers
+  for (const badSlug of ["../escape", "_template", "BAD SLUG", "a/b"]) {
+    assert.throws(
+      () => app.orchestrator.createRoleTopicSession("ceo", { title: "坏项目", projectSlug: badSlug }),
+      (err) => err.status === 400
+    );
+    assert.throws(
+      () => app.orchestrator.resolveTargetSessionForDelegation({ fromRole: "ceo", toRole: "solo-dev", projectSlug: badSlug }),
+      (err) => err.status === 400
+    );
+    const badCreate = await req("POST", "/api/projects", { slug: badSlug, name: "Bad" });
+    assert.equal(badCreate.status, 400);
+  }
+
+  // Create two projects
+  const pA = await req("POST", "/api/projects", { slug: "proj-a", name: "项目 A" });
+  const pB = await req("POST", "/api/projects", { slug: "proj-b", name: "项目 B" });
+  assert.equal(pA.status, 200);
+  assert.equal(pB.status, 200);
+
+  // Rebinding a session whose cwd is under projects/proj-a/ to proj-b resets cwd to projects/proj-b
+  const sessInA = app.orchestrator.createRoleTopicSession("solo-dev", {
+    title: "迁移测试",
+    projectSlug: "proj-a",
+  });
+  assert.equal(sessInA.cwd, path.join(companyDir, "projects", "proj-a"));
+  const rebound = app.orchestrator.updateRoleTopicSession("solo-dev", sessInA.id, { projectSlug: "proj-b" });
+  assert.equal(rebound.project_slug, "proj-b");
+  assert.equal(rebound.cwd, path.join(companyDir, "projects", "proj-b"));
+
+  // Rebinding a session with a non-projects/ historical cwd preserves that cwd
+  const histCwd = path.join(tmp, "external-run-dir");
+  fs.mkdirSync(histCwd, { recursive: true });
+  const histSess = app.orchestrator.createRoleTopicSession("solo-dev", { title: "历史目录会话", cwd: histCwd });
+  const boundHist = await req("POST", "/api/projects", { slug: "proj-b", name: "项目 B", sessionId: histSess.id });
+  assert.equal(boundHist.status, 200);
+  assert.equal(boundHist.data.session.cwd, histCwd);
+
+  // Create intern scoped to proj-a
+  const internA = await req("POST", "/api/roles", {
+    id: "intern-a",
+    name: "A 实习生",
+    tier: 3,
+    reportsTo: "ceo",
+    scopeProject: "proj-a",
+    runtime: "mock",
+    model: "mock-1",
+    agentsMd: "Intern A",
+  });
+  assert.equal(internA.status, 200);
+
+  // Cannot include intern-a in proj-c creation OR invite into proj-b -> 400
+  const badInit = await req("POST", "/api/projects", { slug: "proj-c", name: "项目 C", members: ["ceo", "intern-a"] });
+  assert.equal(badInit.status, 400);
+  assert.equal(fs.existsSync(path.join(companyDir, "projects", "proj-c")), false);
+  const badInvite = await req("POST", "/api/projects/proj-b/members", { roleId: "intern-a" });
+  assert.equal(badInvite.status, 400);
+
+  // Spoofed body.isTemp is ignored both ways
+  const spoofPermAsTemp = await req("POST", "/api/projects/proj-a/members", { roleId: "solo-dev", isTemp: true });
+  assert.equal(spoofPermAsTemp.status, 200);
+  assert.equal(spoofPermAsTemp.data.project.members.includes("solo-dev"), true);
+  assert.equal(spoofPermAsTemp.data.project.tempMembers.includes("solo-dev"), false);
+
+  const spoofInternAsPerm = await req("POST", "/api/projects/proj-a/members", { roleId: "intern-a", isTemp: false });
+  assert.equal(spoofInternAsPerm.status, 200);
+  assert.equal(spoofInternAsPerm.data.project.tempMembers.includes("intern-a"), true);
+  assert.equal(spoofInternAsPerm.data.project.members.includes("intern-a"), false);
+});
+
+test("6. P1-4: non-CEO chatRoomKey buckets messages/drafts per session and updateChatMessage ignores cross-session DOM writes", () => {
+  const prevDoc = globalThis.document;
+  const prevCss = globalThis.CSS;
+  try {
+    assert.equal(chatRoomKey("solo-dev", "sess-default-solo-dev"), "solo-dev");
+    assert.equal(chatRoomKey("solo-dev", "sess-proj-a"), "solo-dev:sess-proj-a");
+    assert.equal(chatRoomKey("solo-dev", "sess-proj-b"), "solo-dev:sess-proj-b");
+
+    const inserted = [];
+    const list = {
+      dataset: { role: "solo-dev", session: "sess-proj-a" },
+      scrollHeight: 100,
+      scrollTop: 100,
+      clientHeight: 100,
+      querySelector: () => null,
+      insertAdjacentHTML: (_pos, html) => inserted.push(html),
+    };
+    const els = new Map([["chatList", list]]);
+    globalThis.CSS = { escape: String };
+    globalThis.document = {
+      getElementById: (id) => els.get(id) || null,
+      activeElement: null,
+    };
+    Object.assign(store, {
+      selectedRoleId: "solo-dev",
+      activeTab: "chat",
+      selectedSessionByRole: { "solo-dev": "sess-proj-a" },
+      roleMessages: {
+        "solo-dev:sess-proj-a": { messages: [], hasMore: false, draft: "草稿 A", loaded: true },
+        "solo-dev:sess-proj-b": { messages: [{ id: 99, sender: "owner", content: "B 会话消息" }], hasMore: false, draft: "草稿 B", loaded: true },
+      },
+      employees: [{ id: "solo-dev", name: "Solo", state: { status: "idle" } }],
+    });
+
+    // Cross-session message must NOT be injected into active proj-a DOM
+    updateChatMessage("solo-dev", { id: 100, session_id: "sess-proj-b", sender: "solo-dev", content: "不应串入 A" });
+    assert.equal(inserted.length, 0);
+
+    // Same-session message renders normally
+    updateChatMessage("solo-dev", { id: 101, session_id: "sess-proj-a", sender: "solo-dev", content: "属于 A 的消息" });
+    assert.equal(inserted.length, 1);
+    assert.match(inserted[0], /属于 A 的消息/);
+
+    // renderCeoChat mounts data-session and reads isolated room draft/messages
+    const container = {
+      innerHTML: "",
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    els.set("ceoInput", { value: "", oninput: null, onpaste: null, onkeydown: null });
+    els.set("btnSendCeo", { onclick: null });
+    els.set("btnClearChat", { onclick: null });
+    renderCeoChat(container, { roleId: "solo-dev" });
+    assert.match(container.innerHTML, /data-session="sess-proj-a"/);
+    assert.doesNotMatch(container.innerHTML, /B 会话消息/);
+    assert.equal(els.get("ceoInput").value, "草稿 A");
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.CSS = prevCss;
   }
 });

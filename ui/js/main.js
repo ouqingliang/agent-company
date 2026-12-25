@@ -8,6 +8,7 @@ import { renderSidebar } from "./views/sidebar.js";
 import {
   DEFAULT_CEO_SESSION_ID,
   bindDecisionGestures,
+  chatRoomKey,
   getPinnedChatList,
   renderCeoChat,
   renderCeoTopicBar,
@@ -323,14 +324,31 @@ async function loadRoleSessions(roleId, { includeArchived = Boolean(store.roleSh
 }
 
 async function loadRoleMessages(roleId, { incremental = false, sessionId = null } = {}) {
-  const room = store.roleMessages[roleId] ??= { messages: [], hasMore: false, draft: "", loaded: false };
   const targetSess = sessionId || store.selectedSessionByRole?.[roleId] || `sess-default-${roleId}`;
+  const roomKey = chatRoomKey(roleId, targetSess);
+  const room = store.roleMessages[roomKey] ??= { messages: [], hasMore: false, draft: "", loaded: false };
   const isCustomSess = targetSess !== `sess-default-${roleId}`;
+  const isActiveView = () =>
+    store.selectedRoleId === roleId &&
+    store.activeTab === "chat" &&
+    (store.selectedSessionByRole?.[roleId] || `sess-default-${roleId}`) === targetSess;
   try {
     const qs = isCustomSess ? `sessionId=${encodeURIComponent(targetSess)}&lite=1&limit=30` : "lite=1&limit=30";
     const page = await api(`/api/roles/${encodeURIComponent(roleId)}/messages?${qs}`);
-    if (store.roleMessages[roleId] !== room) return;
-    if ((store.selectedSessionByRole?.[roleId] || `sess-default-${roleId}`) !== targetSess) return;
+    if (store.roleMessages[roomKey] !== room) return;
+    if ((store.selectedSessionByRole?.[roleId] || `sess-default-${roleId}`) !== targetSess && !incremental) {
+      // Still hydrate the requested session's own bucket cleanly without touching active DOM.
+      const bucketById = new Map((page.messages || []).map((m) => [String(m.id), m]));
+      const kindOrder = m => typeof m.id === "number" ? 1 : String(m.id).endsWith(":in") ? 0 : 2;
+      room.messages = [...bucketById.values()].sort((a, b) =>
+        String(a.created_at || "").localeCompare(String(b.created_at || "")) ||
+        (kindOrder(a) - kindOrder(b)) ||
+        (typeof a.id === "number" && typeof b.id === "number" ? a.id - b.id : String(a.id).localeCompare(String(b.id)))
+      );
+      room.hasMore = Boolean(page.hasMore);
+      room.loaded = true;
+      return;
+    }
     const added = [];
     const byId = incremental ? new Map((room.messages || []).map((m) => [String(m.id), m])) : new Map();
     for (const m of page.messages || []) {
@@ -345,13 +363,13 @@ async function loadRoleMessages(roleId, { incremental = false, sessionId = null 
       (typeof a.id === "number" && typeof b.id === "number" ? a.id - b.id : String(a.id).localeCompare(String(b.id)))
     );
     room.hasMore = Boolean(page.hasMore);
-    if (incremental && safeGetEl("chatList")?.dataset?.role === roleId && store.activeTab === "chat") {
+    if (incremental && safeGetEl("chatList")?.dataset?.role === roleId && isActiveView()) {
       for (const m of added) updateChatMessage(roleId, m);
       return;
     }
   } finally {
-    if (store.roleMessages[roleId] === room) room.loaded = true;
-    if (!incremental && store.selectedRoleId === roleId && store.activeTab === "chat") renderMain();
+    if (store.roleMessages[roomKey] === room) room.loaded = true;
+    if (!incremental && isActiveView()) renderMain();
   }
 }
 
@@ -500,6 +518,11 @@ async function switchRoleSession(roleId, sessionId) {
   store.selectedSessionByRole[roleId] = target;
   if (store.roleUnreadSessions?.[roleId]) delete store.roleUnreadSessions[roleId][target];
   renderSidebar({ onSelectRole: selectRole });
+  // Switch chat container & empty state immediately to the target session's own bucket
+  // so messages from the previous session never linger while history loads.
+  if (store.selectedRoleId === roleId && store.activeTab === "chat" && safeGetEl("mainBody")) {
+    renderMain();
+  }
   await loadRoleMessages(roleId, { incremental: false, sessionId: target });
 }
 
@@ -1163,7 +1186,17 @@ function connectSSE() {
   es.addEventListener("chat_activity", (e) => {
     const { roleId, message } = JSON.parse(e.data);
     if (roleId === "ceo" && !ceoMessageMatchesView(message)) return;
-    const messages = roleId === "ceo" ? store.ceoMessages : store.roleMessages[roleId]?.messages;
+    if (roleId !== "ceo") {
+      const curSess = store.selectedSessionByRole?.[roleId] || `sess-default-${roleId}`;
+      const msgSess = message?.session_id || `sess-default-${roleId}`;
+      const bucket = store.roleMessages[chatRoomKey(roleId, msgSess)]?.messages;
+      if (bucket && !bucket.some(m => m.id === message.id)) bucket.push(message);
+      if (msgSess === curSess && store.selectedRoleId === roleId && store.activeTab === "chat") {
+        updateChatMessage(roleId, message);
+      }
+      return;
+    }
+    const messages = store.ceoMessages;
     if (!messages || messages.some(m => m.id === message.id)) return;
     messages.push(message);
     if (store.selectedRoleId === roleId && store.activeTab === "chat") updateChatMessage(roleId, message);
@@ -1173,6 +1206,10 @@ function connectSSE() {
     if (!roleId || roleId === "ceo") return;
     const curSess = store.selectedSessionByRole?.[roleId] || `sess-default-${roleId}`;
     const msgSess = message?.session_id || `sess-default-${roleId}`;
+    const msgRoomKey = chatRoomKey(roleId, msgSess);
+    if (store.roleMessages[msgRoomKey]) {
+      upsertById(store.roleMessages[msgRoomKey].messages, message, { prepend: false });
+    }
     if (msgSess !== curSess) {
       if (message?.sender !== "owner") {
         store.roleUnreadSessions ??= Object.create(null);
@@ -1184,8 +1221,10 @@ function connectSSE() {
       }
       return;
     }
-    const room = store.roleMessages[roleId] ??= { messages: [], hasMore: false, draft: "" };
-    upsertById(room.messages, message, { prepend: false });
+    if (!store.roleMessages[msgRoomKey]) {
+      const room = store.roleMessages[msgRoomKey] = { messages: [], hasMore: false, draft: "" };
+      upsertById(room.messages, message, { prepend: false });
+    }
     if (store.selectedRoleId === roleId && store.activeTab === "chat") updateChatMessage(roleId, message);
   });
   es.addEventListener("run_event", (e) => {
