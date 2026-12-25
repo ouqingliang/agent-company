@@ -9,6 +9,7 @@ import { CompanyStateStore } from "./storage/company-state.mjs";
 import { RoleRegistry } from "./org/role-registry.mjs";
 import { MemoryStore } from "./memory/memory-store.mjs";
 import { CircuitBreaker } from "./execution/circuit-breaker.mjs";
+import { refreshAntigravityModelsAsync } from "./execution/runtime-catalog.mjs";
 import { createRoleMetricsService } from "./core/role-metrics.mjs";
 import { writeWhiteboard } from "./core/meetings.mjs";
 import { importChatHistory } from "./core/chat-activity.mjs";
@@ -85,6 +86,7 @@ export function createCompanyApp({
   });
   let metricsTimer, recoveryTimer = null;
   if (startBackground) {
+    refreshAntigravityModelsAsync(companyConfig, configStore.loadLocalEnv()).catch(() => {});
     metricsTimer = setTimeout(() => {
       roleMetrics.getMetrics().catch((err) => console.warn("[OrgMetrics]", err.code || err.name));
     }, 3000);

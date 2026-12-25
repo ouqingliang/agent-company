@@ -75,6 +75,7 @@ try {
     "/src/shared/usage-model.mjs",
     "/js/desktop-ux.js",
     "/js/role-form-model.js",
+    "/js/model-picker.js",
     "/js/views/role-editor.js",
     "/js/views/system-hub.js",
     "/js/views/meetings-view.js",

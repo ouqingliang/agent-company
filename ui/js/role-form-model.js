@@ -1,4 +1,6 @@
-import { ASTRA, defaultGptModel, selectedModel } from "../../src/shared/model-id.mjs";
+import { ASTRA, defaultGptModel, getAgyFixedThinking, resolveModelAlias, selectedModel, supportsExplicitThinking } from "../../src/shared/model-id.mjs";
+
+export { getAgyFixedThinking, resolveModelAlias, supportsExplicitThinking };
 
 const DEFAULT_THINKING_LABELS = {
   off: "off (关闭/默认)",
@@ -143,19 +145,11 @@ export function applyProviderChange(formState, provider, catalog) {
   return applyModelChange({ ...formState, provider }, model, catalog);
 }
 
-const getAgyFixedThinking = (runtimeId, modelId) => {
-  if (runtimeId !== "antigravity-cli") return null;
-  const m = String(modelId || "").trim();
-  return /^gemini-pro-orchestrator/i.test(m)
-    ? null
-    : m.match(/-(low|medium|high|xhigh|max)$/i)?.[1]?.toLowerCase() || null;
-};
-
 export function applyModelChange(formState, model, catalog) {
   const nextModel = selectedModel(String(model || "").trim());
   const rt = getRuntimeSpec(catalog, formState.runtime);
   if (!rt) return { ...formState, model: nextModel };
-  const fixedAgy = getAgyFixedThinking(rt.id, nextModel);
+  const fixedAgy = rt.id === "antigravity-cli" ? getAgyFixedThinking(nextModel) : null;
   let thinking = formState.thinking;
   const pi = rt.id === "pi" && rt.models?.find(m => m.id === nextModel && m.provider === formState.provider);
   if (pi?.supportedThinking && !pi.supportedThinking.includes(thinking)) {
@@ -171,7 +165,7 @@ export function applyModelChange(formState, model, catalog) {
 export function getThinkingOptions(catalog, runtimeId, modelId = "", currentThinking = "", provider) {
   const rt = getRuntimeSpec(catalog, runtimeId);
   const labels = catalog?.thinkingLabels || DEFAULT_THINKING_LABELS;
-  const fixedAgy = getAgyFixedThinking(rt?.id, modelId);
+  const fixedAgy = rt?.id === "antigravity-cli" ? getAgyFixedThinking(modelId) : null;
   const isAgyOrch = rt?.id === "antigravity-cli" && /^gemini-pro-orchestrator/i.test(String(modelId || "").trim());
   let set;
   if (fixedAgy) {

@@ -1,5 +1,7 @@
 import { recordActivity } from "./chat-activity.mjs";
 import { isPiRuntime, piModel, piProvider } from "../execution/pi-runtime.mjs";
+import { getRuntimeCatalog, validateRoleRuntimeConfig } from "../execution/runtime-catalog.mjs";
+import { getAgyFixedThinking, resolveModelAlias } from "../shared/model-id.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -57,6 +59,22 @@ function boundedRunPayload(payload = {}, extra = {}) {
 }
 
 const ACTIVE_TASK_STATUSES = new Set([TASK_STATUS.QUEUED, TASK_STATUS.RUNNING]);
+
+export function resolveEffectiveRoleForSession(role, session) {
+  if (!role || !session) return role;
+  const modelRuntime = String(session.model_runtime ?? session.modelRuntime ?? "").trim();
+  if (!modelRuntime) return role;
+  const modelProvider = session.model_provider ?? session.modelProvider;
+  const modelId = session.model_id ?? session.modelId;
+  const modelThinking = session.model_thinking ?? session.modelThinking;
+  return {
+    ...role,
+    runtime: modelRuntime,
+    provider: modelProvider !== null && modelProvider !== undefined ? String(modelProvider).trim() : "",
+    model: modelId !== null && modelId !== undefined ? String(modelId).trim() : "",
+    thinking: modelThinking !== null && modelThinking !== undefined ? String(modelThinking).trim() : "",
+  };
+}
 
 export function isCallbackReviewTask(task) {
   if (!task) return false;
@@ -176,6 +194,21 @@ export class CompanyOrchestrator extends EventEmitter {
     this.pendingUpgrade = null;
     this.lastPendingUpgradeError = null;
 
+    this.db.backfillRoleSessionModels(this.registry.list(), (role, row) => {
+      const pinnedRuntime = String(row?.model_runtime || "").trim();
+      if (pinnedRuntime) {
+        return this._normalizeModelTuple(
+          { runtime: pinnedRuntime, provider: row?.model_provider || "", model: row?.model_id || "", thinking: row?.model_thinking || "" },
+          {
+            runtime: pinnedRuntime,
+            provider: row?.model_provider || undefined,
+            model: row?.model_id || undefined,
+            thinking: row?.model_thinking || undefined,
+          }
+        );
+      }
+      return this._normalizeModelTuple(role);
+    });
     this.syncStatesFromRegistry();
     this.registry.on("reloaded", () => {
       this.syncStatesFromRegistry();
@@ -218,30 +251,158 @@ export class CompanyOrchestrator extends EventEmitter {
     return locks;
   }
 
+  _normalizeModelTuple(role, { runtime, provider, model, thinking } = {}) {
+    const catalog = getRuntimeCatalog(this.configStore.loadConfig(), this.configStore.loadLocalEnv(), { probeLiveCli: false });
+    const nextRuntime = String(runtime ?? role?.runtime ?? "codex").trim() || "codex";
+    const rt = catalog?.runtimes?.[nextRuntime];
+    const rawProvider = provider !== undefined ? provider : role?.provider;
+    const nextProvider =
+      String(
+        !rt?.usesProvider && rt?.defaultProvider
+          ? rt.defaultProvider
+          : rawProvider && String(rawProvider).trim()
+          ? String(rawProvider).trim()
+          : rt?.defaultProvider || nextRuntime
+      ).trim() || rt?.defaultProvider || nextRuntime;
+    const rawModel = model !== undefined ? model : role?.model;
+    const nextModel =
+      String(rawModel && String(rawModel).trim() ? String(rawModel).trim() : rt?.defaultModel || nextRuntime).trim();
+    const rawThinking = thinking !== undefined ? thinking : role?.thinking;
+    let nextThinking = rawThinking !== null && rawThinking !== undefined ? String(rawThinking).trim() : "";
+    if (!nextThinking) {
+      if (nextRuntime === "antigravity-cli") {
+        nextThinking = /^gemini-pro-orchestrator/i.test(nextModel)
+          ? "off"
+          : getAgyFixedThinking(nextModel) || rt?.defaultThinking || "high";
+      } else {
+        nextThinking = rt?.defaultThinking || "off";
+      }
+    }
+    return { runtime: nextRuntime, provider: nextProvider, model: nextModel, thinking: nextThinking };
+  }
+
+  _defaultSessionModelFields(role) {
+    const tuple = this._normalizeModelTuple(role);
+    return {
+      runtime: tuple.runtime,
+      modelRuntime: tuple.runtime,
+      modelProvider: tuple.provider,
+      modelId: tuple.model,
+      modelThinking: tuple.thinking,
+    };
+  }
+
+  _resolveSessionModelSpec(baseRole, { runtime, provider, model, thinking } = {}) {
+    const catalog = getRuntimeCatalog(this.configStore.loadConfig(), this.configStore.loadLocalEnv(), { probeLiveCli: false });
+    const nextRuntime = runtime !== undefined ? String(runtime ?? "").trim() : String(baseRole?.runtime || "codex").trim();
+    const rt = catalog?.runtimes?.[nextRuntime];
+    if (!rt) {
+      const invalid = validateRoleRuntimeConfig({ runtime: nextRuntime }, catalog);
+      throw Object.assign(new Error(invalid.errors.join("；")), { status: 400, errors: invalid.errors });
+    }
+    const sameRuntime = nextRuntime === baseRole?.runtime;
+    let nextProvider =
+      provider !== undefined && String(provider ?? "").trim() !== ""
+        ? String(provider).trim()
+        : sameRuntime
+        ? baseRole?.provider || rt.defaultProvider || ""
+        : rt.defaultProvider || "";
+    if (!rt.usesProvider) nextProvider = rt.defaultProvider || nextProvider;
+    const rawModel =
+      model !== undefined
+        ? String(model ?? "").trim()
+        : sameRuntime
+        ? baseRole?.model || rt.defaultModel || ""
+        : rt.defaultModel || "";
+    const { model: nextModel, aliasedFrom } = resolveModelAlias(rawModel);
+    let nextThinking;
+    if (thinking !== undefined && String(thinking ?? "").trim() !== "") {
+      nextThinking = String(thinking).trim();
+    } else if (nextRuntime === "antigravity-cli") {
+      nextThinking = /^gemini-pro-orchestrator/i.test(nextModel)
+        ? "off"
+        : getAgyFixedThinking(nextModel) || (sameRuntime ? baseRole?.thinking : null) || rt.defaultThinking || "high";
+    } else if (sameRuntime) {
+      nextThinking = baseRole?.thinking || rt.defaultThinking || "off";
+    } else {
+      nextThinking = rt.defaultThinking || "off";
+    }
+    const validation = validateRoleRuntimeConfig(
+      { runtime: nextRuntime, provider: nextProvider, model: nextModel, thinking: nextThinking },
+      catalog
+    );
+    if (!validation.ok) {
+      throw Object.assign(new Error(validation.errors.join("；")), { status: 400, errors: validation.errors });
+    }
+    return {
+      effectiveModel: { runtime: nextRuntime, provider: nextProvider, model: nextModel, thinking: nextThinking },
+      aliasedFrom,
+    };
+  }
+
+  _formatSessionView(role, s, { activeRunsBySess = null, queue = null } = {}) {
+    const eff = resolveEffectiveRoleForSession(role, s);
+    const runEntry = activeRunsBySess ? activeRunsBySess.get(s.id) || null : null;
+    const working = Boolean(queue?.activeSessionIds?.has(s.id) || runEntry);
+    const activeLocks = [...new Set([...(s.resourceLocks || []), ...this._sessionActiveLocks(s.id)])];
+    const runRow = runEntry ? this.db.getRun(runEntry.runId) : null;
+    return {
+      ...s,
+      projectSlug: s.project_slug || "",
+      model_runtime: s.model_runtime || eff.runtime || null,
+      model_provider: s.model_provider || eff.provider || null,
+      model_id: s.model_id || eff.model || null,
+      model_thinking: s.model_thinking || eff.thinking || null,
+      modelRuntime: eff.runtime || null,
+      modelProvider: eff.provider || null,
+      modelId: eff.model || null,
+      modelThinking: eff.thinking || null,
+      runtimeStatus: working ? "working" : "idle",
+      activeRunId: runEntry?.runId || null,
+      activeActivity: working ? (runRow?.activity || "运行中...") : "",
+      activeStartedAt: working ? (runRow?.started_at || null) : null,
+      activeLocks,
+    };
+  }
+
   getRoleSessions(roleId, { includeArchived = false } = {}) {
     const role = this.registry.get(roleId);
     if (!role) return [];
-    this.db.ensureDefaultRoleSession(roleId, { runtime: role.runtime });
     const q = this.roleQueues.get(roleId);
     const activeRunsBySess = new Map();
     for (const [runId, entry] of this.activeAbortControllers) {
       if (entry.roleId === roleId && entry.roleSessionId) activeRunsBySess.set(entry.roleSessionId, { runId, ...entry });
     }
-    return this.db.listRoleSessions(roleId, { includeArchived }).map((s) => {
-      const runEntry = activeRunsBySess.get(s.id) || null;
-      const working = Boolean(q?.activeSessionIds?.has(s.id) || runEntry);
-      const activeLocks = [...new Set([...(s.resourceLocks || []), ...this._sessionActiveLocks(s.id)])];
-      const runRow = runEntry ? this.db.getRun(runEntry.runId) : null;
-      return {
-        ...s,
-        projectSlug: s.project_slug || "",
-        runtimeStatus: working ? "working" : "idle",
-        activeRunId: runEntry?.runId || null,
-        activeActivity: working ? (runRow?.activity || "运行中...") : "",
-        activeStartedAt: working ? (runRow?.started_at || null) : null,
-        activeLocks,
-      };
-    });
+    const rows = this.db.listRoleSessions(roleId, { includeArchived });
+    const defId = defaultRoleSessionId(roleId);
+    if (!rows.some((r) => r.id === defId)) {
+      const ts = new Date().toISOString();
+      rows.unshift({
+        id: defId,
+        role_id: roleId,
+        title: "默认会话",
+        kind: "default",
+        status: "active",
+        project_slug: "",
+        runtime: role.runtime || null,
+        provider_session_id: null,
+        model_runtime: role.runtime || null,
+        model_provider: role.provider || null,
+        model_id: role.model || null,
+        model_thinking: role.thinking || null,
+        context_hash: null,
+        turn_count: 0,
+        cwd: "",
+        resource_locks_json: "[]",
+        resourceLocks: [],
+        last_summary: "",
+        created_by: "system",
+        created_at: ts,
+        updated_at: ts,
+        archived_at: null,
+      });
+    }
+    return rows.map((s) => this._formatSessionView(role, s, { activeRunsBySess, queue: q }));
   }
 
   _resolveReboundProjectCwd(existingCwd, nextSlug) {
@@ -261,7 +422,10 @@ export class CompanyOrchestrator extends EventEmitter {
     return cur;
   }
 
-  createRoleTopicSession(roleId, { title, cwd = "", resourceLocks = [], createdBy = "owner", projectSlug = "" } = {}) {
+  createRoleTopicSession(
+    roleId,
+    { title, cwd = "", resourceLocks = [], createdBy = "owner", projectSlug = "", modelRuntime, modelProvider, modelId, modelThinking } = {}
+  ) {
     const role = this.registry.get(roleId);
     if (!role) throw Object.assign(new Error(`Role not found: ${roleId}`), { status: 404 });
     const cleanTitle = String(title || "").trim();
@@ -279,66 +443,187 @@ export class CompanyOrchestrator extends EventEmitter {
       const projDir = path.join(this.paths.companyDir, "projects", cleanProjectSlug);
       if (fs.existsSync(projDir)) effectiveCwd = projDir;
     }
-    this.db.ensureDefaultRoleSession(roleId, { runtime: role.runtime });
+    const hasOverride = [modelRuntime, modelProvider, modelId, modelThinking].some((v) => v !== undefined);
+    const resolvedModel = hasOverride
+      ? this._resolveSessionModelSpec(role, {
+          runtime: modelRuntime,
+          provider: modelProvider,
+          model: modelId,
+          thinking: modelThinking,
+        }).effectiveModel
+      : this._normalizeModelTuple(role);
+    this.db.ensureDefaultRoleSession(roleId, this._defaultSessionModelFields(role));
     const session = this.db.createRoleSession({
       id: uid("sess"),
       roleId,
       title: cleanTitle,
       kind: "topic",
-      runtime: role.runtime,
+      runtime: resolvedModel.runtime,
+      modelRuntime: resolvedModel.runtime,
+      modelProvider: resolvedModel.provider,
+      modelId: resolvedModel.model,
+      modelThinking: resolvedModel.thinking,
       cwd: effectiveCwd,
       resourceLocks,
       createdBy,
       projectSlug: cleanProjectSlug,
     });
     this.broadcast("sessions_updated", { roleId, sessions: this.getRoleSessions(roleId) });
-    return session;
+    return this._formatSessionView(role, session);
   }
 
-  updateRoleTopicSession(roleId, sessionId, { title, status, cwd, resourceLocks, projectSlug } = {}) {
+  updateRoleSessionModel(roleId, sessionId, { runtime, provider, model, thinking, updatedBy = "owner" } = {}) {
+    return this.updateRoleTopicSessionWithModel(roleId, sessionId, {
+      modelPatch: { runtime, provider, model, thinking },
+      updatedBy,
+    });
+  }
+
+  updateRoleTopicSessionWithModel(
+    roleId,
+    sessionId,
+    { title, status, cwd, resourceLocks, projectSlug, modelPatch = null, updatedBy = "owner" } = {}
+  ) {
     const role = this.registry.get(roleId);
     if (!role) throw Object.assign(new Error(`Role not found: ${roleId}`), { status: 404 });
-    const existing = this.db.getRoleSession(sessionId);
-    if (!existing || existing.role_id !== roleId) {
+    const defId = defaultRoleSessionId(roleId);
+    const isDefaultCandidate = sessionId === defId;
+    const stored = this.db.getRoleSession(sessionId);
+    if (stored && stored.role_id !== roleId) {
       throw Object.assign(new Error(`会话不存在或不属于岗位 ${roleId}: ${sessionId}`), { status: 404 });
     }
+    if (!stored && !isDefaultCandidate) {
+      throw Object.assign(new Error(`会话不存在或不属于岗位 ${roleId}: ${sessionId}`), { status: 404 });
+    }
+    const existing = stored || {
+      id: defId,
+      role_id: roleId,
+      title: "默认会话",
+      kind: "default",
+      status: "active",
+      ...this._defaultSessionModelFields(role),
+      model_runtime: this._defaultSessionModelFields(role).modelRuntime,
+      model_provider: this._defaultSessionModelFields(role).modelProvider,
+      model_id: this._defaultSessionModelFields(role).modelId,
+      model_thinking: this._defaultSessionModelFields(role).modelThinking,
+      provider_session_id: null,
+    };
+
+    // --- Phase 1: pre-validate everything with ZERO writes and ZERO broadcasts ---
+    let nextStatus = existing.status;
     if (status !== undefined) {
       if (!["active", "archived"].includes(status)) {
         throw Object.assign(new Error(`非法会话状态: ${status}（仅支持 active | archived）`), { status: 400 });
       }
-      if (status === "archived") {
-        if (existing.kind === "default") throw Object.assign(new Error("默认兜底会话不可归档"), { status: 400 });
-        this.db.archiveRoleSession(sessionId);
-      } else if (status === "active" && existing.status === "archived") {
+      if (status === "archived" && existing.kind === "default") {
+        throw Object.assign(new Error("默认兜底会话不可归档"), { status: 400 });
+      }
+      if (status === "active" && existing.status === "archived" && existing.kind === "topic") {
         const maxActive = this._maxActiveSessionsForRole(role);
-        if (existing.kind === "topic" && this.db.countActiveTopicSessions(roleId) >= maxActive) {
+        if (this.db.countActiveTopicSessions(roleId) >= maxActive) {
           throw Object.assign(
             new Error(`岗位 ${roleId} 活跃未归档话题已达上限 (${maxActive})，请先归档其他空闲话题再重新激活`),
             { status: 409 }
           );
         }
-        this.db.unarchiveRoleSession(sessionId);
       }
+      nextStatus = status;
     }
-    const patch = {};
+
+    const metadataPatch = {};
     if (title !== undefined) {
       const clean = String(title).trim();
       if (!clean) throw Object.assign(new Error("话题标题不能为空"), { status: 400 });
-      patch.title = clean;
+      metadataPatch.title = clean;
     }
-    if (cwd !== undefined) patch.cwd = String(cwd || "").trim();
-    if (resourceLocks !== undefined) patch.resourceLocks = resourceLocks;
+    if (cwd !== undefined) metadataPatch.cwd = String(cwd || "").trim();
+    if (resourceLocks !== undefined) metadataPatch.resourceLocks = resourceLocks;
     if (projectSlug !== undefined) {
       const nextSlug = normalizeProjectSlug(projectSlug);
-      patch.projectSlug = nextSlug;
+      metadataPatch.projectSlug = nextSlug;
       if (cwd === undefined && nextSlug) {
         const reboundCwd = this._resolveReboundProjectCwd(existing.cwd, nextSlug);
-        if (reboundCwd !== undefined && reboundCwd !== existing.cwd) patch.cwd = reboundCwd;
+        if (reboundCwd !== undefined && reboundCwd !== existing.cwd) metadataPatch.cwd = reboundCwd;
       }
     }
-    const updated = Object.keys(patch).length ? this.db.updateRoleSession(sessionId, patch) : this.db.getRoleSession(sessionId);
+
+    let effectiveModel = null;
+    let aliasedFrom = null;
+    let runtimeChanged = false;
+    let willResetProviderSession = false;
+    if (modelPatch) {
+      if (nextStatus === "archived") {
+        throw Object.assign(new Error("已归档话题为只读，请先重新激活后再切换模型"), { status: 400 });
+      }
+      const currentEffective = resolveEffectiveRoleForSession(role, existing);
+      const prevRuntime = String(existing.model_runtime || existing.runtime || role.runtime || "").trim();
+      const resolved = this._resolveSessionModelSpec(currentEffective, modelPatch);
+      effectiveModel = resolved.effectiveModel;
+      aliasedFrom = resolved.aliasedFrom;
+      runtimeChanged = prevRuntime !== effectiveModel.runtime;
+      const legacySess = existing.kind === "default" ? this.db.getActiveSession(roleId) : null;
+      const existingProviderId = existing.provider_session_id || legacySess?.active_session_id || null;
+      const existingProviderRuntime = existing.provider_session_id
+        ? existing.runtime
+        : legacySess?.runtime || null;
+      willResetProviderSession = Boolean(
+        existingProviderId &&
+          (runtimeChanged || (existingProviderRuntime && existingProviderRuntime !== effectiveModel.runtime))
+      );
+    }
+
+    // --- Phase 2: commit atomically in a single SQLite transaction ---
+    const updated = this.db.transaction(() => {
+      if (!stored && isDefaultCandidate) {
+        this.db.ensureDefaultRoleSession(roleId, this._defaultSessionModelFields(role));
+      }
+      if (status === "archived" && existing.status !== "archived") {
+        this.db.archiveRoleSession(sessionId);
+      } else if (status === "active" && existing.status === "archived") {
+        this.db.unarchiveRoleSession(sessionId);
+      }
+      if (modelPatch) {
+        if (willResetProviderSession) {
+          this.db.resetRoleSessionProvider({
+            sessionId,
+            roleId,
+            resetBy: updatedBy,
+            reason: `跨引擎切换模型 (${existing.model_runtime || existing.runtime || ""} -> ${effectiveModel.runtime})`,
+          });
+        }
+        metadataPatch.modelRuntime = effectiveModel.runtime;
+        metadataPatch.modelProvider = effectiveModel.provider;
+        metadataPatch.modelId = effectiveModel.model;
+        metadataPatch.modelThinking = effectiveModel.thinking;
+        if (runtimeChanged || willResetProviderSession) {
+          metadataPatch.runtime = effectiveModel.runtime;
+        }
+      }
+      return Object.keys(metadataPatch).length
+        ? this.db.updateRoleSession(sessionId, metadataPatch)
+        : this.db.getRoleSession(sessionId);
+    });
+
+    // --- Phase 3: isolate epoch strictly for this session and broadcast SSE ---
+    if (runtimeChanged || willResetProviderSession) {
+      this._bumpSessionEpoch(sessionId);
+    }
     this.broadcast("sessions_updated", { roleId, sessions: this.getRoleSessions(roleId) });
-    return updated;
+    return {
+      session: this._formatSessionView(role, updated),
+      ...(modelPatch ? { effectiveModel, willResetProviderSession, aliasedFrom } : {}),
+    };
+  }
+
+  updateRoleTopicSession(roleId, sessionId, { title, status, cwd, resourceLocks, projectSlug } = {}) {
+    return this.updateRoleTopicSessionWithModel(roleId, sessionId, {
+      title,
+      status,
+      cwd,
+      resourceLocks,
+      projectSlug,
+      modelPatch: null,
+    }).session;
   }
 
   resolveLiveTaskId(taskId, sessionId = null) {
@@ -497,7 +782,7 @@ export class CompanyOrchestrator extends EventEmitter {
     const role = this.registry.get(roleId);
     const defId = defaultRoleSessionId(roleId);
     if (!sessionId || sessionId === defId) {
-      return this.db.ensureDefaultRoleSession(roleId, { runtime: role?.runtime || null });
+      return this.db.ensureDefaultRoleSession(roleId, this._defaultSessionModelFields(role));
     }
     const existing = this.db.getRoleSession(sessionId);
     if (!existing || existing.role_id !== roleId) {
@@ -1683,6 +1968,10 @@ export class CompanyOrchestrator extends EventEmitter {
           status: s.status,
           projectSlug: s.project_slug || "",
           project_slug: s.project_slug || "",
+          modelRuntime: s.modelRuntime,
+          modelProvider: s.modelProvider,
+          modelId: s.modelId,
+          modelThinking: s.modelThinking,
           runtimeStatus: s.runtimeStatus,
           activeRunId: s.activeRunId,
           activeActivity: s.activeActivity,
@@ -2346,6 +2635,7 @@ export class CompanyOrchestrator extends EventEmitter {
     const runOpts = effectivePrompt === opts.prompt ? opts : { ...opts, prompt: effectivePrompt };
     const targetRole = this.registry.get(runOpts.roleId);
     const resolvedSession = targetRole ? this._resolvePlatformSession(runOpts.roleId, runOpts.sessionId || null) : null;
+    const effectiveTargetRole = targetRole ? resolveEffectiveRoleForSession(targetRole, resolvedSession) : null;
     const platformSessionId = resolvedSession?.id || runOpts.sessionId || defaultRoleSessionId(runOpts.roleId);
     const enrichedOpts = {
       ...runOpts,
@@ -2369,8 +2659,19 @@ export class CompanyOrchestrator extends EventEmitter {
     const live =
       this.activeSessionChannels.get(platformSessionId) ||
       (!runOpts.sessionId ? this.activeLiveChannels.get(runOpts.roleId) : null);
+    const matchesChannelModel = (() => {
+      if (!live) return false;
+      const liveTuple = [live.runtime, live.provider, live.model, live.thinking];
+      const targetTuple = [
+        effectiveTargetRole?.runtime,
+        effectiveTargetRole?.provider,
+        effectiveTargetRole?.model,
+        effectiveTargetRole?.thinking,
+      ];
+      return liveTuple.every((v, i) => typeof v === "string" && v.trim().length > 0 && v === targetTuple[i]);
+    })();
     const canInject =
-      live &&
+      matchesChannelModel &&
       (!live.roleSessionId || live.roleSessionId === platformSessionId) &&
       (triggerType === "owner_chat" ||
         triggerType === "peer_ask" ||
@@ -2378,7 +2679,7 @@ export class CompanyOrchestrator extends EventEmitter {
           live?.supportsSoftInject &&
           ["async_delegate_callback", "barrier_each_done"].includes(triggerType)));
     if (canInject && !runOpts.newSession && !runOpts.stateless) {
-      const role = targetRole;
+      const role = effectiveTargetRole;
       let injectCwd = null;
       if (live?.cwd && role && typeof live.inject === "function") {
         try {
@@ -2726,11 +3027,11 @@ export class CompanyOrchestrator extends EventEmitter {
     if (taskId && this.db.getTask(taskId)?.status === TASK_STATUS.FAILED) {
       return { runId: null, sessionId: null, text: "", urgentActions: [], skippedCancelled: true };
     }
-    const role = this.registry.get(roleId);
-    if (!role) throw new Error(`Role not found: ${roleId}`);
+    const baseRole = this.registry.get(roleId);
+    if (!baseRole) throw new Error(`Role not found: ${roleId}`);
 
     const st = this.employeeStates.get(roleId);
-    this.circuitBreaker.assertCanRun({ role, state: st, depth });
+    this.circuitBreaker.assertCanRun({ role: baseRole, state: st, depth });
 
     const effectiveSoftSec =
       softTimeoutSec !== undefined && softTimeoutSec !== null
@@ -2749,6 +3050,7 @@ export class CompanyOrchestrator extends EventEmitter {
 
     const platformSession = this._resolvePlatformSession(roleId, rawPlatformSessionId);
     const platformSessionId = platformSession.id;
+    const role = resolveEffectiveRoleForSession(baseRole, platformSession);
     const isDefaultSession = platformSession.kind === "default";
     const legacySess = isDefaultSession ? this.db.getActiveSession(roleId) : null;
     const activeProviderId = platformSession.provider_session_id || legacySess?.active_session_id || null;
@@ -3098,6 +3400,10 @@ export class CompanyOrchestrator extends EventEmitter {
               ...ch,
               roleId,
               roleSessionId: platformSessionId,
+              runtime: String(role.runtime || ""),
+              provider: String(role.provider || ""),
+              model: String(role.model || ""),
+              thinking: String(role.thinking || ""),
               cwd: liveCwd,
               runId,
               sessionId: sessionIdToUse,

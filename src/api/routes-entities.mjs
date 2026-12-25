@@ -483,6 +483,91 @@ export async function handleEntityRoutes({
     return true;
   }
 
+  const hasSessionModelFields = (body) =>
+    ["runtime", "provider", "model", "thinking", "modelRuntime", "modelProvider", "modelId", "modelThinking"]
+      .some((k) => body && body[k] !== undefined);
+
+  const extractSessionModelInput = (body) => ({
+    runtime: body?.runtime ?? body?.modelRuntime,
+    provider: body?.provider ?? body?.modelProvider,
+    model: body?.model ?? body?.modelId,
+    thinking: body?.thinking ?? body?.modelThinking,
+  });
+
+  const checkSessionPermission = (callerId, role, res, verb = "修改") => {
+    const callerRole = callerId === "owner" ? null : registry.get(callerId);
+    if (callerId !== role.id && !checkRoleControlPermission(callerId, callerRole, role)) {
+      sendJson(res, 403, { error: `权限不足：${callerId} 无权${verb}岗位 ${role.id} 的会话` });
+      return false;
+    }
+    return true;
+  };
+
+  const handleSessionModelPatch = async (role, sessionId) => {
+    const body = await readJsonBody(req);
+    const callerId = getCallerRoleId(req, url, body);
+    if (!checkSessionPermission(callerId, role, res, "切换")) return true;
+    const result = orchestrator.updateRoleSessionModel(role.id, sessionId, {
+      ...extractSessionModelInput(body),
+      updatedBy: callerId,
+    });
+    sendJson(res, 200, { ok: true, ...result });
+    return true;
+  };
+
+  const handleSessionCompositePatch = async (role, sessionId) => {
+    const body = await readJsonBody(req);
+    const callerId = getCallerRoleId(req, url, body);
+    if (!checkSessionPermission(callerId, role, res, "修改")) return true;
+    const result = orchestrator.updateRoleTopicSessionWithModel(role.id, sessionId, {
+      title: body.title,
+      status: body.status,
+      cwd: body.cwd,
+      resourceLocks: body.resourceLocks,
+      projectSlug: body.projectSlug ?? body.project_slug,
+      modelPatch: hasSessionModelFields(body) ? extractSessionModelInput(body) : null,
+      updatedBy: callerId,
+    });
+    sendJson(res, 200, { ok: true, ...result });
+    return true;
+  };
+
+  const resolveRoleForDirectSession = (sessionId) => {
+    const existing = db.getRoleSession(sessionId);
+    if (existing) {
+      const role = registry.get(existing.role_id);
+      return role ? { role, exists: true } : { errorStatus: 404, error: "Role not found" };
+    }
+    if (sessionId.startsWith("sess-default-")) {
+      const guessedRoleId = sessionId.slice("sess-default-".length);
+      const guessedRole = registry.get(guessedRoleId);
+      if (guessedRole) return { role: guessedRole, exists: false };
+    }
+    return { errorStatus: 404, error: `Session not found: ${sessionId}` };
+  };
+
+  const roleSessionModelMatch = pathname.match(/^\/api\/roles\/([a-z0-9-]+)\/sessions\/([a-z0-9-]+)\/model$/i);
+  if (roleSessionModelMatch && req.method === "PATCH") {
+    const [, id, sessionId] = roleSessionModelMatch;
+    const role = registry.get(id);
+    if (!role) {
+      sendJson(res, 404, { error: "Role not found" });
+      return true;
+    }
+    return handleSessionModelPatch(role, sessionId);
+  }
+
+  const directSessionModelMatch = pathname.match(/^\/api\/sessions\/([a-z0-9-]+)\/model$/i);
+  if (directSessionModelMatch && req.method === "PATCH") {
+    const sessionId = directSessionModelMatch[1];
+    const resolved = resolveRoleForDirectSession(sessionId);
+    if (!resolved.role) {
+      sendJson(res, resolved.errorStatus, { error: resolved.error });
+      return true;
+    }
+    return handleSessionModelPatch(resolved.role, sessionId);
+  }
+
   const roleSessionsMatch = pathname.match(/^\/api\/roles\/([a-z0-9-]+)\/sessions(?:\/([a-z0-9-]+))?$/i);
   if (roleSessionsMatch) {
     const [, id, sessionId] = roleSessionsMatch;
@@ -501,70 +586,40 @@ export async function handleEntityRoutes({
       if (rejectIfDraining()) return true;
       const body = await readJsonBody(req);
       const callerId = getCallerRoleId(req, url, body);
-      const callerRole = callerId === "owner" ? null : registry.get(callerId);
-      if (callerId !== id && !checkRoleControlPermission(callerId, callerRole, role)) {
-        sendJson(res, 403, { error: `权限不足：${callerId} 无权为岗位 ${id} 新建话题会话` });
-        return true;
-      }
+      if (!checkSessionPermission(callerId, role, res, "创建")) return true;
+      const modelInput = hasSessionModelFields(body) ? extractSessionModelInput(body) : null;
       const session = orchestrator.createRoleTopicSession(id, {
         title: body.title,
         cwd: body.cwd || "",
         resourceLocks: body.resourceLocks || body.locks || [],
         createdBy: callerId,
         projectSlug: body.projectSlug || body.project_slug || "",
+        ...(modelInput
+          ? {
+              modelRuntime: modelInput.runtime,
+              modelProvider: modelInput.provider,
+              modelId: modelInput.model,
+              modelThinking: modelInput.thinking,
+            }
+          : {}),
       });
       sendJson(res, 200, { ok: true, session });
       return true;
     }
     if (req.method === "PATCH" && sessionId) {
-      const body = await readJsonBody(req);
-      const callerId = getCallerRoleId(req, url, body);
-      const callerRole = callerId === "owner" ? null : registry.get(callerId);
-      if (callerId !== id && !checkRoleControlPermission(callerId, callerRole, role)) {
-        sendJson(res, 403, { error: `权限不足：${callerId} 无权修改岗位 ${id} 的会话` });
-        return true;
-      }
-      const session = orchestrator.updateRoleTopicSession(id, sessionId, {
-        title: body.title,
-        status: body.status,
-        cwd: body.cwd,
-        resourceLocks: body.resourceLocks,
-        projectSlug: body.projectSlug ?? body.project_slug,
-      });
-      sendJson(res, 200, { ok: true, session });
-      return true;
+      return handleSessionCompositePatch(role, sessionId);
     }
   }
 
   const directSessionPatch = pathname.match(/^\/api\/sessions\/([a-z0-9-]+)$/i);
   if (directSessionPatch && req.method === "PATCH") {
     const sessionId = directSessionPatch[1];
-    const existing = db.getRoleSession(sessionId);
-    if (!existing) {
-      sendJson(res, 404, { error: `Session not found: ${sessionId}` });
+    const resolved = resolveRoleForDirectSession(sessionId);
+    if (!resolved.role || !resolved.exists) {
+      sendJson(res, resolved.errorStatus || 404, { error: resolved.error || `Session not found: ${sessionId}` });
       return true;
     }
-    const role = registry.get(existing.role_id);
-    if (!role) {
-      sendJson(res, 404, { error: "Role not found" });
-      return true;
-    }
-    const body = await readJsonBody(req);
-    const callerId = getCallerRoleId(req, url, body);
-    const callerRole = callerId === "owner" ? null : registry.get(callerId);
-    if (callerId !== role.id && !checkRoleControlPermission(callerId, callerRole, role)) {
-      sendJson(res, 403, { error: `权限不足：${callerId} 无权修改岗位 ${role.id} 的会话` });
-      return true;
-    }
-    const session = orchestrator.updateRoleTopicSession(role.id, sessionId, {
-      title: body.title,
-      status: body.status,
-      cwd: body.cwd,
-      resourceLocks: body.resourceLocks,
-      projectSlug: body.projectSlug ?? body.project_slug,
-    });
-    sendJson(res, 200, { ok: true, session });
-    return true;
+    return handleSessionCompositePatch(resolved.role, sessionId);
   }
 
   const roleActionMatch = pathname.match(

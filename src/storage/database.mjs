@@ -191,6 +191,10 @@ export class CompanyDatabase {
         status TEXT NOT NULL DEFAULT 'active',
         runtime TEXT,
         provider_session_id TEXT,
+        model_runtime TEXT,
+        model_provider TEXT,
+        model_id TEXT,
+        model_thinking TEXT,
         context_hash TEXT,
         turn_count INTEGER NOT NULL DEFAULT 0,
         cwd TEXT DEFAULT '',
@@ -306,8 +310,14 @@ export class CompanyDatabase {
       if (!msgCols.has(col)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${col} ${type}`);
     }
     const roleSessCols = new Set(this.db.prepare("PRAGMA table_info(role_sessions)").all().map((c) => c.name));
-    if (!roleSessCols.has("summary_normalized")) {
-      this.db.exec("ALTER TABLE role_sessions ADD COLUMN summary_normalized INTEGER NOT NULL DEFAULT 0");
+    for (const [col, type] of [
+      ["summary_normalized", "INTEGER NOT NULL DEFAULT 0"],
+      ["model_runtime", "TEXT"],
+      ["model_provider", "TEXT"],
+      ["model_id", "TEXT"],
+      ["model_thinking", "TEXT"],
+    ]) {
+      if (!roleSessCols.has(col)) this.db.exec(`ALTER TABLE role_sessions ADD COLUMN ${col} ${type}`);
     }
     if (!roleSessCols.has("project_slug")) {
       this.db.exec("ALTER TABLE role_sessions ADD COLUMN project_slug TEXT DEFAULT ''");
@@ -1153,10 +1163,71 @@ export class CompanyDatabase {
       const parsed = JSON.parse(row.resource_locks_json || "[]");
       if (Array.isArray(parsed)) resourceLocks = parsed.filter(Boolean).map(String);
     } catch {}
-    return { ...row, resourceLocks };
+    return {
+      ...row,
+      resourceLocks,
+      modelRuntime: row.model_runtime || null,
+      modelProvider: row.model_provider || null,
+      modelId: row.model_id || null,
+      modelThinking: row.model_thinking || null,
+    };
   }
 
-  ensureDefaultRoleSession(roleId, { runtime = null, cwd = "" } = {}) {
+  backfillRoleSessionModels(roles = [], resolveModel = null) {
+    const roleMap = new Map(roles.filter((r) => r?.id).map((r) => [r.id, r]));
+    const rows = this.db
+      .prepare(
+        `SELECT id, role_id, runtime, model_runtime, model_provider, model_id, model_thinking
+         FROM role_sessions
+         WHERE model_runtime IS NULL OR model_runtime = ''
+            OR model_provider IS NULL OR model_provider = ''
+            OR model_id IS NULL OR model_id = ''
+            OR model_thinking IS NULL OR model_thinking = ''`
+      )
+      .all();
+    if (!rows.length) return 0;
+    const stmt = this.db.prepare(
+      `UPDATE role_sessions
+       SET model_runtime = ?, model_provider = ?, model_id = ?, model_thinking = ?
+       WHERE id = ?`
+    );
+    let updated = 0;
+    this.transaction(() => {
+      for (const row of rows) {
+        const role = roleMap.get(row.role_id);
+        const hasPinnedRuntime = Boolean(String(row.model_runtime || "").trim());
+        if (!hasPinnedRuntime && !role) continue;
+        const resolved = resolveModel
+          ? resolveModel(role || null, row)
+          : {
+              runtime: hasPinnedRuntime ? row.model_runtime : role?.runtime || null,
+              provider: row.model_provider || (!hasPinnedRuntime ? role?.provider || null : null),
+              model: row.model_id || (!hasPinnedRuntime ? role?.model || null : null),
+              thinking: row.model_thinking || (!hasPinnedRuntime ? role?.thinking || null : null),
+            };
+        const nextRuntime = hasPinnedRuntime ? row.model_runtime : resolved?.runtime || null;
+        const nextProvider = row.model_provider || resolved?.provider || null;
+        const nextModel = row.model_id || resolved?.model || null;
+        const nextThinking = row.model_thinking || resolved?.thinking || null;
+        if (
+          nextRuntime === row.model_runtime &&
+          nextProvider === row.model_provider &&
+          nextModel === row.model_id &&
+          nextThinking === row.model_thinking
+        ) {
+          continue;
+        }
+        const info = stmt.run(nextRuntime, nextProvider, nextModel, nextThinking, row.id);
+        updated += Number(info.changes || 0);
+      }
+    });
+    return updated;
+  }
+
+  ensureDefaultRoleSession(
+    roleId,
+    { runtime = null, cwd = "", modelRuntime = null, modelProvider = null, modelId = null, modelThinking = null } = {}
+  ) {
     const id = defaultRoleSessionId(roleId);
     const existing = this.getRoleSession(id);
     if (existing) return existing;
@@ -1165,14 +1236,18 @@ export class CompanyDatabase {
     this.db
       .prepare(
         `INSERT OR IGNORE INTO role_sessions
-         (id, role_id, title, kind, status, runtime, provider_session_id, context_hash, turn_count, cwd, resource_locks_json, last_summary, created_by, created_at, updated_at)
-         VALUES (?, ?, '默认会话', 'default', 'active', ?, ?, ?, ?, ?, '[]', '', 'system', ?, ?)`
+         (id, role_id, title, kind, status, runtime, provider_session_id, model_runtime, model_provider, model_id, model_thinking, context_hash, turn_count, cwd, resource_locks_json, last_summary, created_by, created_at, updated_at)
+         VALUES (?, ?, '默认会话', 'default', 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '', 'system', ?, ?)`
       )
       .run(
         id,
         roleId,
         legacy?.runtime || runtime || null,
         legacy?.active_session_id || null,
+        modelRuntime || null,
+        modelProvider || null,
+        modelId || null,
+        modelThinking || null,
         legacy?.context_hash || null,
         Number(legacy?.turn_count || 0),
         String(cwd || ""),
@@ -1201,17 +1276,47 @@ export class CompanyDatabase {
     );
   }
 
-  createRoleSession({ id, roleId, title, kind = "topic", runtime = null, cwd = "", resourceLocks = [], createdBy = "owner", projectSlug = "" }) {
+  createRoleSession({
+    id,
+    roleId,
+    title,
+    kind = "topic",
+    runtime = null,
+    cwd = "",
+    resourceLocks = [],
+    createdBy = "owner",
+    projectSlug = "",
+    modelRuntime = null,
+    modelProvider = null,
+    modelId = null,
+    modelThinking = null,
+  }) {
     const ts = this.now();
     const locks = [...new Set((Array.isArray(resourceLocks) ? resourceLocks : []).map((s) => String(s || "").trim()).filter(Boolean))];
     const cleanProjectSlug = String(projectSlug || "").trim();
     this.db
       .prepare(
         `INSERT INTO role_sessions
-         (id, role_id, title, kind, status, runtime, provider_session_id, context_hash, turn_count, cwd, resource_locks_json, last_summary, created_by, created_at, updated_at, project_slug)
-         VALUES (?, ?, ?, ?, 'active', ?, NULL, NULL, 0, ?, ?, '', ?, ?, ?, ?)`
+         (id, role_id, title, kind, status, runtime, provider_session_id, model_runtime, model_provider, model_id, model_thinking, context_hash, turn_count, cwd, resource_locks_json, last_summary, created_by, created_at, updated_at, project_slug)
+         VALUES (?, ?, ?, ?, 'active', ?, NULL, ?, ?, ?, ?, NULL, 0, ?, ?, '', ?, ?, ?, ?)`
       )
-      .run(id, roleId, String(title || "新话题").trim(), kind, runtime || null, String(cwd || ""), JSON.stringify(locks), createdBy || "owner", ts, ts, cleanProjectSlug);
+      .run(
+        id,
+        roleId,
+        String(title || "新话题").trim(),
+        kind,
+        runtime || null,
+        modelRuntime || null,
+        modelProvider || null,
+        modelId || null,
+        modelThinking || null,
+        String(cwd || ""),
+        JSON.stringify(locks),
+        createdBy || "owner",
+        ts,
+        ts,
+        cleanProjectSlug
+      );
     return this.getRoleSession(id);
   }
 
@@ -1240,11 +1345,21 @@ export class CompanyDatabase {
         : patch.project_slug !== undefined
         ? String(patch.project_slug || "").trim()
         : String(existing.project_slug || "");
+    const nextModelRuntime =
+      patch.modelRuntime !== undefined ? patch.modelRuntime : patch.model_runtime !== undefined ? patch.model_runtime : existing.model_runtime;
+    const nextModelProvider =
+      patch.modelProvider !== undefined ? patch.modelProvider : patch.model_provider !== undefined ? patch.model_provider : existing.model_provider;
+    const nextModelId =
+      patch.modelId !== undefined ? patch.modelId : patch.model_id !== undefined ? patch.model_id : existing.model_id;
+    const nextModelThinking =
+      patch.modelThinking !== undefined ? patch.modelThinking : patch.model_thinking !== undefined ? patch.model_thinking : existing.model_thinking;
     this.db
       .prepare(
         `UPDATE role_sessions
-         SET title = ?, status = ?, runtime = ?, provider_session_id = ?, context_hash = ?,
-             turn_count = ?, cwd = ?, resource_locks_json = ?, last_summary = ?, summary_normalized = ?, archived_at = ?, updated_at = ?, project_slug = ?
+         SET title = ?, status = ?, runtime = ?, provider_session_id = ?,
+             model_runtime = ?, model_provider = ?, model_id = ?, model_thinking = ?,
+             context_hash = ?, turn_count = ?, cwd = ?, resource_locks_json = ?,
+             last_summary = ?, summary_normalized = ?, archived_at = ?, updated_at = ?, project_slug = ?
          WHERE id = ?`
       )
       .run(
@@ -1252,6 +1367,10 @@ export class CompanyDatabase {
         nextStatus,
         patch.runtime !== undefined ? patch.runtime : existing.runtime,
         patch.providerSessionId !== undefined ? patch.providerSessionId : existing.provider_session_id,
+        nextModelRuntime ?? null,
+        nextModelProvider ?? null,
+        nextModelId ?? null,
+        nextModelThinking ?? null,
         patch.contextHash !== undefined ? patch.contextHash : existing.context_hash,
         patch.turnCount !== undefined ? Number(patch.turnCount) : existing.turn_count,
         patch.cwd !== undefined ? String(patch.cwd || "") : existing.cwd,
@@ -1303,7 +1422,10 @@ export class CompanyDatabase {
   resetRoleSessionProvider({ sessionId = null, roleId, resetBy = "owner", reason = "" }) {
     const targetId = sessionId || defaultRoleSessionId(roleId);
     const existing = this.getRoleSession(targetId);
-    const legacy = !sessionId ? this.db.prepare("SELECT * FROM employee_sessions WHERE role_id = ?").get(roleId) : null;
+    const legacy =
+      !sessionId || existing?.kind === "default"
+        ? this.db.prepare("SELECT * FROM employee_sessions WHERE role_id = ?").get(roleId)
+        : null;
     const oldProviderId = existing?.provider_session_id || legacy?.active_session_id || null;
     const oldRuntime = existing?.runtime || legacy?.runtime || "";
     if (oldProviderId) {

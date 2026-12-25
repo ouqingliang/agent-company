@@ -446,6 +446,74 @@ body.resizing { user-select: none; cursor: col-resize; }
 .role-scope-radios label { display: flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 400; }
 .invite-member-list { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto; }
 .invite-member-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; }
+.picker-combo { display: flex; flex-direction: column; gap: 4px; width: 100%; }
+.picker-custom-wrap { display: flex; align-items: center; gap: 4px; width: 100%; }
+.picker-custom-wrap input { flex: 1; min-width: 0; }
+.picker-back-btn { flex: none; white-space: nowrap; }
+.picker-alias-hint { display: block; color: var(--amber); font-size: 11px; margin-top: 2px; }
+.model-thinking-fixed {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px dashed var(--border);
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.role-model-hint {
+  margin: 0 0 10px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: rgba(129, 140, 248, 0.08);
+  border: 1px solid rgba(129, 140, 248, 0.28);
+  color: #c7d2fe;
+  font-size: 12px;
+  line-height: 1.5;
+}
+#ceoSessionModelBarBox { flex-shrink: 0; margin-bottom: 6px; min-width: 0; }
+.session-model-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+}
+.session-model-bar.readonly { opacity: 0.85; }
+.session-model-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: #e0e7ff;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.session-model-controls {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.session-model-field { display: inline-flex; align-items: center; gap: 4px; }
+.session-model-field .picker-combo { width: auto; flex-direction: row; }
+.session-model-select, .session-model-input {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+  border-radius: 6px;
+  max-width: 190px;
+}
+.session-model-bar .model-thinking-fixed { min-height: 24px; font-size: 11px; padding: 0 6px; }
+.session-model-notice { color: var(--amber); font-size: 11px; }
+.session-model-note { color: var(--muted); font-size: 11px; }
 .topic-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
 .topic-dot.working { background: var(--green); box-shadow: 0 0 6px var(--green); animation: pulse 1.2s infinite; }
 .topic-dot.unread { background: var(--amber); }

@@ -1,9 +1,11 @@
 import { piCatalogModels, piDefaults } from "./pi-providers.mjs";
-import { ASTRA, defaultGptModel, selectedModel } from "../shared/model-id.mjs";
+import { ASTRA, defaultGptModel, getAgyFixedThinking, selectedModel, supportsExplicitThinking } from "../shared/model-id.mjs";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+
+export { getAgyFixedThinking, supportsExplicitThinking };
 
 export const ALL_THINKING_LEVELS = Object.freeze(["off", "low", "medium", "high", "xhigh", "max", "ultra"]);
 
@@ -37,13 +39,6 @@ const FALLBACK_CODEX_MODELS = [
   { id: "gpt-6-luna", label: "GPT-6-Luna", defaultThinking: "low", supportedThinking: ["low", "medium", "high", "xhigh", "max"] },
 ];
 
-const getAgyFixedThinking = (modelId) => {
-  const m = String(modelId || "").trim();
-  return /^gemini-pro-orchestrator/i.test(m)
-    ? null
-    : m.match(/-(low|medium|high|xhigh|max)$/i)?.[1]?.toLowerCase() || null;
-};
-
 const inferAgyDefaultThinking = (modelId) =>
   /orchestrator/i.test(String(modelId || "")) ? "off" : getAgyFixedThinking(modelId) || "high";
 
@@ -53,28 +48,31 @@ const inferAgySupportedThinking = (modelId) => {
   return fixed ? ["off", fixed] : AGY_THINKING;
 };
 
-const FALLBACK_AGY_MODELS = [
-  ["gemini-pro-orchestrator-neon", "Orchestrator (Neon)"],
-  ["gemini-pro-orchestrator", "Orchestrator (Carbon)"],
-  ["gemini-pro-orchestrator-argon", "Orchestrator (Argon)"],
-  ["gemini-helium-xhigh", "Gemini Helium (XHigh)"],
+// Aligned with real `agy models` output (2026-12-25, 23 models).
+export const FALLBACK_AGY_MODELS = [
+  ["gemini-4-neon-high", "Gemini Neon (High)"],
+  ["gemini-4-neon-xhigh", "Gemini Neon (XHigh)"],
+  ["gemini-4-neon-medium", "Gemini Neon (Medium)"],
+  ["gemini-4-neon-low", "Gemini Neon (Low)"],
+  ["gemini-4-carbon-medium", "Gemini Carbon (Medium)"],
+  ["gemini-4-carbon-high", "Gemini Carbon (High)"],
+  ["gemini-4-carbon-low", "Gemini Carbon (Low)"],
   ["gemini-helium-high", "Gemini Helium (High)"],
+  ["gemini-helium-xhigh", "Gemini Helium (XHigh)"],
   ["gemini-helium-medium", "Gemini Helium (Medium)"],
   ["gemini-helium-low", "Gemini Helium (Low)"],
-  ["gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"],
-  ["gemini-4-neon-high", "Gemini 4 Neon (High)"],
-  ["gemini-4-neon-medium", "Gemini 4 Neon (Medium)"],
-  ["gemini-4-neon-low", "Gemini 4 Neon (Low)"],
-  ["gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"],
-  ["gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"],
-  ["gemini-4-carbon-high", "Gemini 4 Carbon (High)"],
-  ["gemini-4-argon-high", "Gemini 4 Argon (High)"],
-  ["gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"],
-  ["gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"],
-  ["gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)"],
+  ["gemini-4-hydrogen-high", "Gemini Hydrogen (High)"],
+  ["gemini-4-hydrogen-xhigh", "Gemini Hydrogen (XHigh)"],
+  ["gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"],
+  ["gemini-4-hydrogen-low", "Gemini Hydrogen (Low)"],
+  ["gemini-pro-orchestrator-neon", "Orchestrator (Neon)"],
+  ["gemini-pro-orchestrator", "Orchestrator (Carbon)"],
+  ["claude-opus-5-5-low", "Claude Opus 5.5 (Low)"],
+  ["claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"],
   ["claude-opus-5-5-high", "Claude Opus 5.5 (High)"],
+  ["claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"],
+  ["claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"],
   ["claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"],
-  ["gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"],
 ].map(([id, label]) => ({
   id,
   label,

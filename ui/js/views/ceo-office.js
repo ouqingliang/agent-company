@@ -3,11 +3,36 @@ import { esc, renderMarkdown } from "../markdown.js";
 import { api } from "../api.js";
 import { isChatPinnedToBottom, showToast, showConfirm } from "../desktop-ux.js";
 import { hydrateCachedMermaid } from "../mermaid-render.js";
+import {
+  FALLBACK_RUNTIME_CATALOG,
+  applyModelChange,
+  applyProviderChange,
+  applyRuntimeChange,
+  getModelOptions,
+  getRuntimeOptions,
+  getRuntimeSpec,
+  getThinkingOptions,
+} from "../role-form-model.js";
+import {
+  CUSTOM_PICKER_VALUE,
+  formatAliasNotice,
+  formatSessionModelBadge,
+  readPickerValue,
+  renderPickerFieldHtml,
+  syncCustomProviderState,
+  syncSelectWithCustom,
+  syncThinkingVisibility,
+} from "../model-picker.js";
 
 const decisionButtons = ".dec-opt, .dec-submit";
 const submittingDecisions = new Set();
 export const DEFAULT_CEO_SESSION_ID = "sess-default-ceo";
 let lastTopicHandlers = {};
+
+const sessionModelNotices = new Map();
+const sessionModelLastCommitted = new Map();
+const sessionModelReqSeq = new Map();
+const sessionModelInFlight = new Map();
 
 export function defaultSessionIdForRole(roleId = "ceo") {
   return `sess-default-${roleId || "ceo"}`;
@@ -39,6 +64,22 @@ function getShowArchivedForRole(roleId = "ceo") {
 function getUnreadMapForRole(roleId = "ceo") {
   if (roleId === "ceo") return store.ceoUnreadSessions || {};
   return store.roleUnreadSessions?.[roleId] || {};
+}
+
+export function resetCeoSessionModelUiState() {
+  sessionModelNotices.clear();
+  sessionModelLastCommitted.clear();
+  sessionModelReqSeq.clear();
+  sessionModelInFlight.clear();
+}
+
+function extractSessionModel(session, ceoEmp = null) {
+  return {
+    runtime: session?.modelRuntime || session?.model_runtime || ceoEmp?.runtime || "codex",
+    provider: session?.modelProvider || session?.model_provider || ceoEmp?.provider || "openai-codex",
+    model: session?.modelId || session?.model_id || ceoEmp?.model || "",
+    thinking: session?.modelThinking || session?.model_thinking || ceoEmp?.thinking || "off",
+  };
 }
 
 export function findSessionForRole(roleId, sessionId) {
@@ -320,6 +361,391 @@ export function renderCeoTopicBar(handlers = lastTopicHandlers, roleId = "ceo") 
     inline: "nearest",
     block: "nearest",
   });
+  if (isCeo) renderCeoSessionModelBar();
+  return box.innerHTML;
+}
+
+export function renderCeoSessionModelBar({ force = false, fromCatalogLoad = false } = {}) {
+  const box = document.getElementById("ceoSessionModelBarBox");
+  if (!box) return "";
+  const session = getSelectedCeoSession();
+  if (!session) {
+    box.innerHTML = "";
+    if (box.dataset) box.dataset.sessionId = "";
+    return "";
+  }
+  const ceoEmp = (store.employees || []).find((e) => e.id === "ceo") || null;
+  const badgeText = formatSessionModelBadge(session, ceoEmp);
+  const archivedLocked = session.status === "archived";
+
+  // F-P1-3: archived readonly state ALWAYS takes precedence over focus preservation.
+  if (archivedLocked) {
+    sessionModelReqSeq.set(session.id, (sessionModelReqSeq.get(session.id) || 0) + 1);
+    sessionModelInFlight.delete(session.id);
+    if (box.dataset) box.dataset.sessionId = session.id;
+    box.innerHTML = `<div class="session-model-bar readonly" id="ceoSessionModelBar">
+      <span class="session-model-badge" id="sessModelBadge">${esc(badgeText || "未指定模型")}</span>
+      <span class="session-model-note">已归档话题为只读，不可切换模型</span>
+    </div>`;
+    return box.innerHTML;
+  }
+
+  // E2E-1: lazily load real runtime catalog when opening CEO chat directly.
+  if (!store.runtimeCatalog) {
+    lastTopicHandlers?.onEnsureCatalog?.();
+  }
+
+  const inFlight = Boolean(sessionModelInFlight.get(session.id));
+  if (fromCatalogLoad && inFlight) return box.innerHTML;
+  if (!force && box.dataset?.sessionId === session.id && typeof document !== "undefined") {
+    const active = document.activeElement;
+    if (inFlight || (active && box.contains?.(active))) {
+      const badgeEl = document.getElementById("sessModelBadge");
+      if (badgeEl) badgeEl.textContent = badgeText;
+      const noticeEl = document.getElementById("sessModelNotice");
+      const savedNotice = sessionModelNotices.get(session.id) || "";
+      if (noticeEl && savedNotice) {
+        noticeEl.textContent = savedNotice;
+        if (noticeEl.style) noticeEl.style.display = "";
+      }
+      return box.innerHTML;
+    }
+  }
+  if (box.dataset) box.dataset.sessionId = session.id;
+
+  const catalog = store.runtimeCatalog || FALLBACK_RUNTIME_CATALOG;
+  const committedFromSession = extractSessionModel(session, ceoEmp);
+  if (!inFlight) {
+    sessionModelLastCommitted.set(session.id, committedFromSession);
+  }
+  let draft = { ...(sessionModelLastCommitted.get(session.id) || committedFromSession) };
+  const runtimeList = getRuntimeOptions(catalog, draft.runtime);
+  const activeRuntime = session.provider_session_id ? session.runtime : null;
+
+  box.innerHTML = `<div class="session-model-bar" id="ceoSessionModelBar" data-session-id="${esc(session.id)}">
+    <span class="session-model-badge" id="sessModelBadge" title="当前话题独立生效的模型配置">${esc(badgeText || "未指定模型")}</span>
+    <div class="session-model-controls">
+      <select id="sessModelRuntime" class="session-model-select" aria-label="当前话题引擎" title="切换当前话题执行引擎">
+        ${runtimeList.map((rt) => `<option value="${esc(rt.id)}" ${draft.runtime === rt.id ? "selected" : ""}>${esc(rt.id)}</option>`).join("")}
+      </select>
+      <span id="sessModelProviderWrap" class="session-model-field">
+        ${renderPickerFieldHtml({ id: "sessModelProvider", placeholder: "自定义 Provider", selectClass: "session-model-select", inputClass: "session-model-input", ariaLabel: "当前话题 Provider" })}
+      </span>
+      <span class="session-model-field">
+        ${renderPickerFieldHtml({ id: "sessModelId", placeholder: "输入模型 ID", selectClass: "session-model-select", inputClass: "session-model-input", ariaLabel: "当前话题模型" })}
+      </span>
+      <span id="sessModelThinkingWrap" class="session-model-field">
+        <select id="sessModelThinking" class="session-model-select" aria-label="当前话题思考档位" title="切换当前话题思考档位"></select>
+        <span id="sessModelThinkingHint" class="model-thinking-fixed" style="display:none;"></span>
+      </span>
+      <button type="button" class="sm primary" id="sessModelApplyCustom" style="display:none;">应用</button>
+    </div>
+    <span id="sessModelNotice" class="session-model-notice" style="display:none;"></span>
+  </div>`;
+
+  const elRuntime = document.getElementById("sessModelRuntime");
+  const elProviderWrap = document.getElementById("sessModelProviderWrap");
+  const elProvider = document.getElementById("sessModelProvider");
+  const elProviderCustom = document.getElementById("sessModelProviderCustom");
+  const elProviderCustomWrap = document.getElementById("sessModelProviderCustomWrap");
+  const elProviderResetList = document.getElementById("sessModelProviderResetList");
+  const elModel = document.getElementById("sessModelId");
+  const elModelCustom = document.getElementById("sessModelIdCustom");
+  const elModelCustomWrap = document.getElementById("sessModelIdCustomWrap");
+  const elModelResetList = document.getElementById("sessModelIdResetList");
+  const elThinkingWrap = document.getElementById("sessModelThinkingWrap");
+  const elThinking = document.getElementById("sessModelThinking");
+  const elThinkingHint = document.getElementById("sessModelThinkingHint");
+  const elApplyCustom = document.getElementById("sessModelApplyCustom");
+  const elNotice = document.getElementById("sessModelNotice");
+  const elBadge = document.getElementById("sessModelBadge");
+
+  let customProviderMode = false;
+  let customModelMode = false;
+
+  const setNotice = (text, { persist = false } = {}) => {
+    const clean = String(text || "");
+    if (persist) {
+      if (clean) sessionModelNotices.set(session.id, clean);
+      else sessionModelNotices.delete(session.id);
+    }
+    if (!elNotice) return;
+    elNotice.textContent = clean;
+    if (elNotice.style) elNotice.style.display = clean ? "" : "none";
+  };
+
+  const setControlsDisabled = (disabled) => {
+    for (const el of [
+      elRuntime,
+      elProvider,
+      elProviderCustom,
+      elProviderResetList,
+      elModel,
+      elModelCustom,
+      elModelResetList,
+      elThinking,
+      elApplyCustom,
+    ]) {
+      if (el) el.disabled = Boolean(disabled);
+    }
+  };
+
+  const syncThinkingControls = (rt = getRuntimeSpec(catalog, draft.runtime)) => {
+    if (!rt) return;
+    const tOpts = getThinkingOptions(catalog, rt.id, draft.model, draft.thinking, draft.provider);
+    if (elThinking) {
+      elThinking.innerHTML = tOpts.map((t) => `<option value="${esc(t.value)}">${esc(t.label)}</option>`).join("");
+      if (!tOpts.some((t) => t.value === draft.thinking)) draft.thinking = rt.defaultThinking || tOpts[0]?.value || "off";
+      elThinking.value = draft.thinking;
+    }
+    syncThinkingVisibility({ selectEl: elThinking, hintEl: elThinkingHint, wrapEl: elThinkingWrap, runtimeId: rt.id, modelId: draft.model });
+  };
+
+  const syncModelControls = (rt = getRuntimeSpec(catalog, draft.runtime)) => {
+    if (!rt) return;
+    const modelOpts = getModelOptions(catalog, rt.id, draft.model, draft.provider)
+      .map((m) => ({ value: m.id, label: m.label || m.id }));
+    syncSelectWithCustom({
+      selectEl: elModel,
+      customInputEl: elModelCustom,
+      customWrapEl: elModelCustomWrap,
+      options: modelOpts,
+      currentValue: draft.model,
+      customOptionLabel: "自定义模型 ID…",
+      forceCustom: customModelMode,
+    });
+    syncThinkingControls(rt);
+    if (elApplyCustom?.style) elApplyCustom.style.display = (customModelMode || customProviderMode) ? "" : "none";
+  };
+
+  const syncControls = () => {
+    const rt = getRuntimeSpec(catalog, draft.runtime);
+    if (!rt) return;
+    if (elRuntime) elRuntime.value = rt.id;
+    if (elProviderWrap?.style) elProviderWrap.style.display = rt.usesProvider ? "" : "none";
+    syncSelectWithCustom({
+      selectEl: elProvider,
+      customInputEl: elProviderCustom,
+      customWrapEl: elProviderCustomWrap,
+      options: (rt.providers || []).map((p) => ({ value: p, label: p })),
+      currentValue: rt.usesProvider ? draft.provider || rt.defaultProvider : rt.defaultProvider,
+      customOptionLabel: "自定义 Provider…",
+      forceCustom: rt.usesProvider && customProviderMode,
+    });
+    syncModelControls(rt);
+    if (activeRuntime && activeRuntime !== rt.id) {
+      setNotice("跨引擎切换仅重开本话题底层上下文，不影响其他话题");
+    } else {
+      setNotice(sessionModelNotices.get(session.id) || "");
+    }
+    setControlsDisabled(Boolean(sessionModelInFlight.get(session.id)));
+  };
+
+  const isDetached = () => elRuntime?.isConnected === false;
+
+  const commitModel = async () => {
+    // F-P1-3: never PATCH an archived session even if triggered via stale handlers.
+    const liveSession = findCeoSession(session.id);
+    if (!liveSession || liveSession.status === "archived") {
+      renderCeoSessionModelBar({ force: true });
+      return;
+    }
+    if (sessionModelInFlight.get(session.id)) return;
+    const nextProvider = readPickerValue(elProvider, elProviderCustom);
+    const nextModel = readPickerValue(elModel, elModelCustom);
+    if (!nextModel) {
+      showToast("模型 ID 不能为空", "warning");
+      return;
+    }
+    const seq = (sessionModelReqSeq.get(session.id) || 0) + 1;
+    sessionModelReqSeq.set(session.id, seq);
+    sessionModelInFlight.set(session.id, true);
+    setControlsDisabled(true);
+    try {
+      const res = await api(`/api/sessions/${encodeURIComponent(session.id)}/model`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          runtime: draft.runtime,
+          provider: nextProvider,
+          model: nextModel,
+          thinking: draft.thinking,
+        }),
+      });
+      if (sessionModelReqSeq.get(session.id) !== seq) return;
+      if (findCeoSession(session.id)?.status === "archived") return;
+      const confirmed = res?.session
+        ? extractSessionModel(res.session, ceoEmp)
+        : {
+            runtime: res?.effectiveModel?.runtime || draft.runtime,
+            provider: res?.effectiveModel?.provider || nextProvider,
+            model: res?.effectiveModel?.model || nextModel,
+            thinking: res?.effectiveModel?.thinking || draft.thinking,
+          };
+      sessionModelLastCommitted.set(session.id, confirmed);
+      if (res?.session) {
+        store.ceoSessions = (store.ceoSessions || []).map((s) => (s.id === session.id ? { ...s, ...res.session } : s));
+      }
+      const notices = [];
+      if (res?.aliasedFrom) notices.push(`已将历史别名 ${res.aliasedFrom} 映射为 ${res.effectiveModel?.model}`);
+      if (res?.willResetProviderSession) notices.push("跨引擎切换仅重开本话题底层上下文，不影响其他话题");
+      const noticeText = notices.join("；");
+      if (noticeText) {
+        sessionModelNotices.set(session.id, noticeText);
+        showToast(noticeText, "info", 4500);
+      } else {
+        sessionModelNotices.delete(session.id);
+        showToast(`当前话题已切换为 ${formatSessionModelBadge(res?.session || { modelRuntime: confirmed.runtime, modelId: confirmed.model, modelThinking: confirmed.thinking }, ceoEmp)}`, "success");
+      }
+      if (getSelectedCeoSession()?.id !== session.id) return;
+      draft = { ...confirmed };
+      customProviderMode = false;
+      customModelMode = false;
+      if (isDetached()) {
+        sessionModelInFlight.delete(session.id);
+        renderCeoSessionModelBar({ force: true });
+        return;
+      }
+      if (elBadge) elBadge.textContent = formatSessionModelBadge(res?.session || { modelRuntime: confirmed.runtime, modelId: confirmed.model, modelThinking: confirmed.thinking }, ceoEmp);
+      syncControls();
+      setNotice(noticeText);
+    } catch (err) {
+      if (sessionModelReqSeq.get(session.id) !== seq) return;
+      if (findCeoSession(session.id)?.status === "archived") return;
+      const errMsg = err?.message || "切换模型失败";
+      const prevNotice = sessionModelNotices.get(session.id) || "";
+      showToast(errMsg, "error");
+      const rollback = sessionModelLastCommitted.get(session.id) || extractSessionModel(findCeoSession(session.id) || session, ceoEmp);
+      if (getSelectedCeoSession()?.id !== session.id) return;
+      draft = { ...rollback };
+      customProviderMode = false;
+      customModelMode = false;
+      if (isDetached()) {
+        sessionModelInFlight.delete(session.id);
+        renderCeoSessionModelBar({ force: true });
+        return;
+      }
+      if (elBadge) {
+        elBadge.textContent = formatSessionModelBadge(
+          { modelRuntime: rollback.runtime, modelId: rollback.model, modelThinking: rollback.thinking },
+          ceoEmp
+        );
+      }
+      syncControls();
+      setNotice(prevNotice ? `${errMsg}（已恢复：${prevNotice}）` : errMsg);
+    } finally {
+      if (sessionModelReqSeq.get(session.id) === seq) {
+        sessionModelInFlight.delete(session.id);
+        if (getSelectedCeoSession()?.id === session.id) {
+          if (isDetached()) {
+            renderCeoSessionModelBar({ force: true });
+          } else {
+            setControlsDisabled(false);
+          }
+        }
+      }
+    }
+  };
+
+  if (elRuntime) {
+    elRuntime.onchange = () => {
+      customProviderMode = false;
+      customModelMode = false;
+      draft = applyRuntimeChange(draft, elRuntime.value, catalog);
+      syncControls();
+      return commitModel();
+    };
+  }
+  if (elProvider) {
+    elProvider.onchange = () => {
+      if (elProvider.value === CUSTOM_PICKER_VALUE) {
+        if (customProviderMode) return;
+        customProviderMode = true;
+        if (elProviderCustomWrap?.style) elProviderCustomWrap.style.display = "";
+        if (elProvider.style) elProvider.style.display = "none";
+        if (elApplyCustom?.style) elApplyCustom.style.display = "";
+        if (elProviderCustom) {
+          elProviderCustom.value = draft.provider || "";
+          elProviderCustom.focus?.();
+        }
+        return;
+      }
+      customProviderMode = false;
+      customModelMode = false;
+      draft = applyProviderChange(draft, elProvider.value, catalog);
+      syncControls();
+      return commitModel();
+    };
+  }
+  if (elProviderCustom) {
+    elProviderCustom.oninput = () => {
+      const synced = syncCustomProviderState(draft, elProviderCustom.value, catalog, customModelMode);
+      if (!synced.changed) return;
+      draft = synced.state;
+      customModelMode = synced.customModelMode;
+      syncModelControls();
+    };
+    elProviderCustom.onkeydown = (e) => {
+      if (e.key === "Enter") { e.preventDefault(); return commitModel(); }
+    };
+  }
+  if (elProviderResetList) {
+    elProviderResetList.onclick = () => {
+      customProviderMode = false;
+      const rt = getRuntimeSpec(catalog, draft.runtime);
+      if (rt && !rt.providers?.includes(draft.provider)) {
+        draft = applyProviderChange(draft, rt.defaultProvider, catalog);
+      }
+      syncControls();
+    };
+  }
+  if (elModel) {
+    elModel.onchange = () => {
+      if (elModel.value === CUSTOM_PICKER_VALUE) {
+        if (customModelMode) return;
+        customModelMode = true;
+        if (elModelCustomWrap?.style) elModelCustomWrap.style.display = "";
+        if (elModel.style) elModel.style.display = "none";
+        if (elApplyCustom?.style) elApplyCustom.style.display = "";
+        if (elModelCustom) {
+          elModelCustom.value = draft.model || "";
+          elModelCustom.focus?.();
+        }
+        return;
+      }
+      customModelMode = false;
+      draft = applyModelChange(draft, elModel.value, catalog);
+      syncControls();
+      return commitModel();
+    };
+  }
+  if (elModelResetList) {
+    elModelResetList.onclick = () => {
+      customModelMode = false;
+      syncControls();
+    };
+  }
+  if (elThinking) {
+    elThinking.onchange = () => {
+      draft.thinking = elThinking.value;
+      return commitModel();
+    };
+  }
+  if (elApplyCustom) elApplyCustom.onclick = () => commitModel();
+  if (elModelCustom) {
+    // F-P1-4: keep draft.model, thinking options, and visibility synced as user types custom model ID.
+    elModelCustom.oninput = () => {
+      const raw = elModelCustom.value.trim();
+      const aliasMsg = formatAliasNotice(raw);
+      if (aliasMsg) setNotice(aliasMsg);
+      draft = applyModelChange(draft, raw, catalog);
+      syncThinkingControls();
+    };
+    elModelCustom.onkeydown = (e) => {
+      if (e.key === "Enter") { e.preventDefault(); return commitModel(); }
+    };
+  }
+
+  syncControls();
   return box.innerHTML;
 }
 
@@ -891,7 +1317,7 @@ export function renderCeoChat(container, { roleId = "ceo", onRefresh, preserveSc
 
   container.innerHTML = `
     <div class="chat-wrap">
-      ${ceo ? `<div id="ceoTopicBarBox"></div><div id="ceoTrippedBannerBox"></div>${archivedBannerHtml}${renderPendingDecisionsHtml()}` :
+      ${ceo ? `<div id="ceoTopicBarBox"></div><div id="ceoSessionModelBarBox"></div><div id="ceoTrippedBannerBox"></div>${archivedBannerHtml}${renderPendingDecisionsHtml()}` :
         `<div id="ceoTopicBarBox"></div><div class="banner">直连 ${esc(name)} · 不经 CEO 转述</div>${archivedBannerHtml}`}
       <div class="chat-list" id="chatList" data-role="${esc(roleId)}" data-session="${esc(renderedSessionId)}">
         ${olderBtnHtml}

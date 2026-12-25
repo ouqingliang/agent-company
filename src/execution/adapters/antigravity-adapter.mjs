@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { supportsExplicitThinking } from "../../shared/model-id.mjs";
 import { providerFailure, assertValidWorkingDir, createAbortError, killProcessTree, spawnWorkerProcess, waitForChildClose, workerExitFailure, workerOutputText } from "./process-utils.mjs";
 
 const thinkingFields = new Set(["type", "state", "step_index", "text", "content", "usage"]);
@@ -60,7 +61,7 @@ const ANTIGRAVITY_READ_ONLY_SETTINGS = JSON.stringify({
 export function buildAntigravityArgs({ role, sessionId = null, extraDirs = [] }) {
   const args = ["--input-format", "stream-json", "--output-format", "stream-json"];
   const modelId = String(role?.model || "").trim();
-  const omitsEffort = /^gemini-pro-orchestrator/i.test(modelId) || /-(low|medium|high|xhigh|max)$/i.test(modelId);
+  const omitsEffort = !supportsExplicitThinking("antigravity-cli", modelId);
   if (modelId) args.push("--model", modelId);
   if (role?.thinking && role.thinking !== "off" && !omitsEffort) {
     args.push("--effort", role.thinking);

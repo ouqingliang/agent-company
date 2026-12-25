@@ -11,6 +11,7 @@ import {
   chatRoomKey,
   getPinnedChatList,
   renderCeoChat,
+  renderCeoSessionModelBar,
   renderCeoTopicBar,
   renderCeoTrippedBanner,
   renderLiveStrip,
@@ -263,8 +264,14 @@ export async function ensureRuntimeCatalogLoaded() {
   if (runtimeCatalogPromise) return runtimeCatalogPromise;
   runtimeCatalogPromise = api("/api/runtime-catalog")
     .then((cat) => {
+      const hadCatalog = Boolean(store.runtimeCatalog);
       store.runtimeCatalog = cat;
-      if (store.activeTab === "config" && safeGetEl("mainBody")) renderMain();
+      if (!hadCatalog) {
+        if (store.activeTab === "config" && safeGetEl("mainBody")) renderMain();
+        else if (store.selectedRoleId === "ceo" && store.activeTab === "chat" && safeGetEl("ceoSessionModelBarBox")) {
+          renderCeoSessionModelBar({ force: true, fromCatalogLoad: true });
+        }
+      }
       return cat;
     })
     .finally(() => {
@@ -627,6 +634,7 @@ const ceoTopicHandlers = {
     roleId === "ceo" ? archiveCeoTopic(sessionId) : archiveRoleTopic(roleId, sessionId),
   onUnarchiveTopic: (sessionId, roleId = "ceo") =>
     roleId === "ceo" ? unarchiveCeoTopic(sessionId) : unarchiveRoleTopic(roleId, sessionId),
+  onEnsureCatalog: () => ensureRuntimeCatalogLoaded().catch(() => {}),
   onToggleArchived: async (roleId = "ceo") => {
     if (roleId === "ceo") {
       store.ceoShowArchived = !store.ceoShowArchived;

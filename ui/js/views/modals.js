@@ -15,6 +15,15 @@ import {
   getRuntimeSpec,
   getThinkingOptions,
 } from "../role-form-model.js";
+import {
+  CUSTOM_PICKER_VALUE,
+  formatAliasNotice,
+  readPickerValue,
+  renderPickerFieldHtml,
+  syncCustomProviderState,
+  syncSelectWithCustom,
+  syncThinkingVisibility,
+} from "../model-picker.js";
 
 const $ = (id) => document.getElementById(id);
 const bindClick = (id, fn) => {
@@ -88,16 +97,19 @@ export function openNewRoleModal({ onCreated, defaultScopeProject = "" }) {
       </div>
       <div class="field" id="nrProviderWrap">
         <label id="nrProviderLabel">Provider</label>
-        <input id="nrProvider" list="nrProviderList" value="${esc(draft.provider)}" />
-        <datalist id="nrProviderList"></datalist>
+        ${renderPickerFieldHtml({ id: "nrProvider", placeholder: "输入自定义 Provider", ariaLabel: "Provider" })}
       </div>
       <div class="field"><label>执行权限</label><select id="nrPermissionMode"></select></div>
       <div class="field">
-        <label>模型 (选择预设或直接输入)</label>
-        <input id="nrModel" list="nrModelList" value="${esc(draft.model)}" placeholder="选择或输入模型 ID" />
-        <datalist id="nrModelList"></datalist>
+        <label>模型</label>
+        ${renderPickerFieldHtml({ id: "nrModel", placeholder: "输入自定义模型 ID", ariaLabel: "模型" })}
+        <small id="nrModelAliasHint" class="picker-alias-hint" style="display:none;"></small>
       </div>
-      <div class="field"><label>思考档位 (Thinking)</label><select id="nrThinking"></select></div>
+      <div class="field" id="nrThinkingWrap">
+        <label>思考档位 (Thinking)</label>
+        <select id="nrThinking"></select>
+        <span id="nrThinkingHint" class="model-thinking-fixed" style="display:none;"></span>
+      </div>
       <div class="field full"><label for="nrAgentsMd">岗位 AGENTS.md</label><textarea id="nrAgentsMd" rows="5" placeholder="岗位职责和工作规范。自动保存到 workspaces/&lt;id&gt;/AGENTS.md"></textarea></div>
     </div>
     <div style="display:flex;justify-content:flex-end;gap:8px;">
@@ -106,21 +118,70 @@ export function openNewRoleModal({ onCreated, defaultScopeProject = "" }) {
     </div>
   `);
 
-  const [nrRuntime, nrProviderWrap, nrProvider, nrProviderList, nrModel, nrModelList, nrThinking, nrPermissionMode] =
-    ["nrRuntime", "nrProviderWrap", "nrProvider", "nrProviderList", "nrModel", "nrModelList", "nrThinking", "nrPermissionMode"].map($);
+  const [
+    nrRuntime,
+    nrProviderWrap,
+    nrProvider,
+    nrProviderCustom,
+    nrProviderCustomWrap,
+    nrProviderResetList,
+    nrModel,
+    nrModelCustom,
+    nrModelCustomWrap,
+    nrModelResetList,
+    nrModelAliasHint,
+    nrThinkingWrap,
+    nrThinking,
+    nrThinkingHint,
+    nrPermissionMode,
+  ] = [
+    "nrRuntime",
+    "nrProviderWrap",
+    "nrProvider",
+    "nrProviderCustom",
+    "nrProviderCustomWrap",
+    "nrProviderResetList",
+    "nrModel",
+    "nrModelCustom",
+    "nrModelCustomWrap",
+    "nrModelResetList",
+    "nrModelAliasHint",
+    "nrThinkingWrap",
+    "nrThinking",
+    "nrThinkingHint",
+    "nrPermissionMode",
+  ].map($);
+  let customProviderMode = false;
+  let customModelMode = false;
+
+  const updateAliasHint = (rawValue) => {
+    if (!nrModelAliasHint) return;
+    const notice = formatAliasNotice(rawValue);
+    nrModelAliasHint.textContent = notice;
+    if (nrModelAliasHint.style) nrModelAliasHint.style.display = notice ? "" : "none";
+  };
 
   const syncThinkingOptions = (rt) => {
     const tOpts = getThinkingOptions(catalog, rt.id, draft.model, draft.thinking, draft.provider);
     nrThinking.innerHTML = optHtml(tOpts, (t) => t.value, (t) => t.label);
     if (!tOpts.some((t) => t.value === draft.thinking)) draft.thinking = rt.defaultThinking || tOpts[0]?.value || "low";
     nrThinking.value = draft.thinking;
+    syncThinkingVisibility({ selectEl: nrThinking, hintEl: nrThinkingHint, wrapEl: nrThinkingWrap, runtimeId: rt.id, modelId: draft.model });
   };
 
   function syncModels(rt) {
-    nrModelList.innerHTML = getModelOptions(catalog, rt.id, draft.model, draft.provider)
-      .map((m) => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`)
-      .join("");
-    nrModel.value = draft.model;
+    const modelOpts = getModelOptions(catalog, rt.id, draft.model, draft.provider)
+      .map((m) => ({ value: m.id, label: m.label || m.id }));
+    syncSelectWithCustom({
+      selectEl: nrModel,
+      customInputEl: nrModelCustom,
+      customWrapEl: nrModelCustomWrap,
+      options: modelOpts,
+      currentValue: draft.model,
+      customOptionLabel: "自定义模型 ID…",
+      forceCustom: customModelMode,
+    });
+    updateAliasHint(draft.model);
     syncThinkingOptions(rt);
   }
 
@@ -129,8 +190,16 @@ export function openNewRoleModal({ onCreated, defaultScopeProject = "" }) {
     if (!rt) return;
     nrRuntime.value = draft.runtime;
     nrProviderWrap.style.display = rt.usesProvider ? "" : "none";
-    nrProviderList.innerHTML = (rt.providers || []).map((p) => `<option value="${esc(p)}"></option>`).join("");
-    nrProvider.value = rt.usesProvider ? draft.provider : rt.defaultProvider;
+    const providerOpts = (rt.providers || []).map((p) => ({ value: p, label: p }));
+    syncSelectWithCustom({
+      selectEl: nrProvider,
+      customInputEl: nrProviderCustom,
+      customWrapEl: nrProviderCustomWrap,
+      options: providerOpts,
+      currentValue: rt.usesProvider ? draft.provider : rt.defaultProvider,
+      customOptionLabel: "自定义 Provider…",
+      forceCustom: rt.usesProvider && customProviderMode,
+    });
     syncModels(rt);
     const pOpts = getPermissionModeOptions(catalog, rt.id, draft.permissionMode);
     nrPermissionMode.innerHTML = optHtml(pOpts, (m) => m.id, (m) => m.label);
@@ -141,29 +210,100 @@ export function openNewRoleModal({ onCreated, defaultScopeProject = "" }) {
   const nrTier = $("nrTier");
   nrTier.onchange = () => {
     if (userEditedEngine) return;
+    customProviderMode = false;
+    customModelMode = false;
     Object.assign(draft, Number(nrTier.value) === 2 ? managerEngine : specialistEngine);
     syncModalControls();
   };
   nrRuntime.onchange = () => {
     userEditedEngine = true;
+    customProviderMode = false;
+    customModelMode = false;
     draft = applyRuntimeChange(draft, nrRuntime.value, catalog);
     syncModalControls();
   };
-  nrProvider.oninput = () => {
-    const provider = nrProvider.value.trim();
+  const onProviderEdited = () => {
+    if (nrProvider.value === CUSTOM_PICKER_VALUE) {
+      if (customProviderMode) return;
+      userEditedEngine = true;
+      customProviderMode = true;
+      if (nrProviderCustomWrap?.style) nrProviderCustomWrap.style.display = "";
+      if (nrProvider.style) nrProvider.style.display = "none";
+      if (nrProviderCustom) {
+        nrProviderCustom.value = draft.provider || "";
+        nrProviderCustom.focus?.();
+      }
+      return;
+    }
+    customProviderMode = false;
+    const provider = readPickerValue(nrProvider, nrProviderCustom);
     if (provider === draft.provider) return;
     userEditedEngine = true;
+    customModelMode = false;
     draft = applyProviderChange(draft, provider, catalog);
     const rt = getRuntimeSpec(catalog, draft.runtime);
     if (rt) syncModels(rt);
   };
+  nrProvider.onchange = nrProvider.oninput = onProviderEdited;
+  if (nrProviderCustom) {
+    nrProviderCustom.oninput = () => {
+      userEditedEngine = true;
+      const synced = syncCustomProviderState(draft, nrProviderCustom.value, catalog, customModelMode);
+      if (!synced.changed) return;
+      draft = synced.state;
+      customModelMode = synced.customModelMode;
+      const rt = getRuntimeSpec(catalog, draft.runtime);
+      if (rt) syncModels(rt);
+    };
+  }
+  if (nrProviderResetList) {
+    nrProviderResetList.onclick = () => {
+      customProviderMode = false;
+      const rt = getRuntimeSpec(catalog, draft.runtime);
+      if (rt && !rt.providers?.includes(draft.provider)) {
+        draft = applyProviderChange(draft, rt.defaultProvider, catalog);
+      }
+      syncModalControls();
+    };
+  }
   const onModelEdited = () => {
+    if (nrModel.value === CUSTOM_PICKER_VALUE) {
+      userEditedEngine = true;
+      customModelMode = true;
+      if (nrModelCustomWrap?.style) nrModelCustomWrap.style.display = "";
+      if (nrModel.style) nrModel.style.display = "none";
+      if (nrModelCustom) {
+        nrModelCustom.value = draft.model || "";
+        nrModelCustom.focus?.();
+      }
+      return;
+    }
     userEditedEngine = true;
-    draft = applyModelChange(draft, nrModel.value, catalog);
+    customModelMode = false;
+    const raw = readPickerValue(nrModel, nrModelCustom);
+    updateAliasHint(raw);
+    draft = applyModelChange(draft, raw, catalog);
     const rt = getRuntimeSpec(catalog, draft.runtime);
     if (rt) syncThinkingOptions(rt);
   };
   nrModel.oninput = nrModel.onchange = onModelEdited;
+  if (nrModelCustom) {
+    nrModelCustom.oninput = nrModelCustom.onchange = () => {
+      userEditedEngine = true;
+      const raw = nrModelCustom.value.trim();
+      updateAliasHint(raw);
+      draft = applyModelChange(draft, raw, catalog);
+      const rt = getRuntimeSpec(catalog, draft.runtime);
+      if (rt) syncThinkingOptions(rt);
+    };
+  }
+  if (nrModelResetList) {
+    nrModelResetList.onclick = () => {
+      customModelMode = false;
+      const rt = getRuntimeSpec(catalog, draft.runtime);
+      if (rt) syncModels(rt);
+    };
+  }
   nrThinking.onchange = () => {
     userEditedEngine = true;
     draft.thinking = nrThinking.value;
@@ -196,8 +336,8 @@ export function openNewRoleModal({ onCreated, defaultScopeProject = "" }) {
       reportsTo: $("nrReportsTo").value,
       ...(scopeProject ? { scopeProject, temporary: true } : {}),
       runtime: nrRuntime.value,
-      provider: rt?.usesProvider ? nrProvider.value.trim() || rt.defaultProvider : rt?.defaultProvider || "openai-codex",
-      model: selectedModel(nrModel.value.trim() || rt?.defaultModel || draft.model),
+      provider: rt?.usesProvider ? readPickerValue(nrProvider, nrProviderCustom) || rt.defaultProvider : rt?.defaultProvider || "openai-codex",
+      model: selectedModel(readPickerValue(nrModel, nrModelCustom) || rt?.defaultModel || draft.model),
       thinking: nrThinking.value,
       guardrails: { permissionMode: nrPermissionMode.value || "full" },
       agentsMd: $("nrAgentsMd").value,

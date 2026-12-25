@@ -15,6 +15,15 @@ import {
   getThinkingOptions,
   serializeRoleFormState,
 } from "../role-form-model.js";
+import {
+  CUSTOM_PICKER_VALUE,
+  formatAliasNotice,
+  readPickerValue,
+  renderPickerFieldHtml,
+  syncCustomProviderState,
+  syncSelectWithCustom,
+  syncThinkingVisibility,
+} from "../model-picker.js";
 
 export function renderRoleEditor(container, emp, { onSaved }) {
   const detail = store.roleDetails[emp.id];
@@ -44,6 +53,7 @@ export function renderRoleEditor(container, emp, { onSaved }) {
   container.innerHTML = `
     <div class="card role-basics">
       <div class="card-title"><h3>基本信息与模型</h3></div>
+      ${emp.id === "ceo" ? `<div class="role-model-hint" id="edCeoDefaultHint">此处修改为<strong>新建话题</strong>的默认模型，不影响已存在的老话题。切换已有话题请到 CEO 对话顶部。</div>` : ""}
       <div class="form-grid">
         <div class="field"><label>岗位名称</label><input id="edName" value="${esc(formState.name)}" /></div>
         <div class="field"><label>职称</label><input id="edTitle" value="${esc(formState.title)}" /></div>
@@ -60,17 +70,17 @@ export function renderRoleEditor(container, emp, { onSaved }) {
         </div>
         <div class="field" id="edProviderWrap">
           <label>Provider</label>
-          <input id="edProvider" list="edProviderList" value="${esc(formState.provider)}" />
-          <datalist id="edProviderList"></datalist>
+          ${renderPickerFieldHtml({ id: "edProvider", placeholder: "输入自定义 Provider", ariaLabel: "Provider" })}
         </div>
         <div class="field">
-          <label>模型 (选择预设或直接输入)</label>
-          <input id="edModel" list="edModelList" value="${esc(formState.model)}" placeholder="选择或输入模型 ID" />
-          <datalist id="edModelList"></datalist>
+          <label>模型</label>
+          ${renderPickerFieldHtml({ id: "edModel", placeholder: "输入自定义模型 ID", ariaLabel: "模型" })}
+          <small id="edModelAliasHint" class="picker-alias-hint" style="display:none;"></small>
         </div>
-        <div class="field">
+        <div class="field" id="edThinkingWrap">
           <label>思考档位 (Thinking)</label>
           <select id="edThinking"></select>
+          <span id="edThinkingHint" class="model-thinking-fixed" style="display:none;"></span>
         </div>
         <div class="field">
           <label>执行权限</label>
@@ -127,12 +137,29 @@ export function renderRoleEditor(container, emp, { onSaved }) {
   const edRuntime = document.getElementById("edRuntime");
   const edProviderWrap = document.getElementById("edProviderWrap");
   const edProvider = document.getElementById("edProvider");
-  const edProviderList = document.getElementById("edProviderList");
+  const edProviderCustom = document.getElementById("edProviderCustom");
+  const edProviderCustomWrap = document.getElementById("edProviderCustomWrap");
+  const edProviderResetList = document.getElementById("edProviderResetList");
   const edModel = document.getElementById("edModel");
-  const edModelList = document.getElementById("edModelList");
+  const edModelCustom = document.getElementById("edModelCustom");
+  const edModelCustomWrap = document.getElementById("edModelCustomWrap");
+  const edModelResetList = document.getElementById("edModelResetList");
+  const edModelAliasHint = document.getElementById("edModelAliasHint");
+  const edThinkingWrap = document.getElementById("edThinkingWrap");
   const edThinking = document.getElementById("edThinking");
+  const edThinkingHint = document.getElementById("edThinkingHint");
   const edPermissionMode = document.getElementById("edPermissionMode");
   const triggerListEl = document.getElementById("triggerList");
+
+  let customProviderMode = false;
+  let customModelMode = false;
+
+  function updateAliasHint(rawValue) {
+    if (!edModelAliasHint) return;
+    const notice = formatAliasNotice(rawValue);
+    edModelAliasHint.textContent = notice;
+    if (edModelAliasHint.style) edModelAliasHint.style.display = notice ? "" : "none";
+  }
 
   function syncThinkingOptions(rt) {
     const thinkingOpts = getThinkingOptions(catalog, rt.id, formState.model, formState.thinking, formState.provider);
@@ -141,13 +168,22 @@ export function renderRoleEditor(container, emp, { onSaved }) {
       formState.thinking = rt.defaultThinking || thinkingOpts[0]?.value || "low";
     }
     edThinking.value = formState.thinking;
+    syncThinkingVisibility({ selectEl: edThinking, hintEl: edThinkingHint, wrapEl: edThinkingWrap, runtimeId: rt.id, modelId: formState.model });
   }
 
   function syncModels(rt) {
-    const modelOpts = getModelOptions(catalog, rt.id, formState.model, formState.provider);
-    edModelList.innerHTML = modelOpts.map((m) => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`).join("");
-    edModel.value = formState.model;
-
+    const modelOpts = getModelOptions(catalog, rt.id, formState.model, formState.provider)
+      .map((m) => ({ value: m.id, label: m.label || m.id }));
+    syncSelectWithCustom({
+      selectEl: edModel,
+      customInputEl: edModelCustom,
+      customWrapEl: edModelCustomWrap,
+      options: modelOpts,
+      currentValue: formState.model,
+      customOptionLabel: "自定义模型 ID…",
+      forceCustom: customModelMode,
+    });
+    updateAliasHint(formState.model);
     syncThinkingOptions(rt);
   }
 
@@ -157,8 +193,16 @@ export function renderRoleEditor(container, emp, { onSaved }) {
 
     edRuntime.value = rt.id;
     edProviderWrap.style.display = rt.usesProvider ? "" : "none";
-    edProviderList.innerHTML = (rt.providers || []).map((p) => `<option value="${esc(p)}"></option>`).join("");
-    edProvider.value = rt.usesProvider ? formState.provider || rt.defaultProvider || "" : rt.defaultProvider || "";
+    const providerOpts = (rt.providers || []).map((p) => ({ value: p, label: p }));
+    syncSelectWithCustom({
+      selectEl: edProvider,
+      customInputEl: edProviderCustom,
+      customWrapEl: edProviderCustomWrap,
+      options: providerOpts,
+      currentValue: rt.usesProvider ? formState.provider || rt.defaultProvider || "" : rt.defaultProvider || "",
+      customOptionLabel: "自定义 Provider…",
+      forceCustom: rt.usesProvider && customProviderMode,
+    });
 
     syncModels(rt);
 
@@ -232,7 +276,7 @@ export function renderRoleEditor(container, emp, { onSaved }) {
   }
 
   // The plugins dialog can open over an unsaved role. Refresh just its model controls.
-  edProvider.addEventListener("pi-catalog", () => {
+  edProvider.addEventListener?.("pi-catalog", () => {
     catalog = store.runtimeCatalog;
     if (formState.runtime === "pi") {
       formState = applyModelChange(formState, formState.model, catalog);
@@ -240,23 +284,92 @@ export function renderRoleEditor(container, emp, { onSaved }) {
     }
   });
   edRuntime.onchange = () => {
+    customProviderMode = false;
+    customModelMode = false;
     formState = applyRuntimeChange(formState, edRuntime.value, catalog);
     syncCapabilityControls();
   };
-  edProvider.oninput = () => {
-    const provider = edProvider.value.trim();
+  const onProviderEdited = () => {
+    if (edProvider.value === CUSTOM_PICKER_VALUE) {
+      if (customProviderMode) return;
+      customProviderMode = true;
+      if (edProviderCustomWrap?.style) edProviderCustomWrap.style.display = "";
+      if (edProvider.style) edProvider.style.display = "none";
+      if (edProviderCustom) {
+        edProviderCustom.value = formState.provider || "";
+        edProviderCustom.focus?.();
+      }
+      return;
+    }
+    customProviderMode = false;
+    const provider = readPickerValue(edProvider, edProviderCustom);
     if (provider === formState.provider) return;
+    customModelMode = false;
     formState = applyProviderChange(formState, provider, catalog);
     const rt = getRuntimeSpec(catalog, formState.runtime);
     if (rt) syncModels(rt);
   };
+  edProvider.onchange = onProviderEdited;
+  edProvider.oninput = onProviderEdited;
+  if (edProviderCustom) {
+    const onCustomProvider = () => {
+      const synced = syncCustomProviderState(formState, edProviderCustom.value, catalog, customModelMode);
+      if (!synced.changed) return;
+      formState = synced.state;
+      customModelMode = synced.customModelMode;
+      const rt = getRuntimeSpec(catalog, formState.runtime);
+      if (rt) syncModels(rt);
+    };
+    edProviderCustom.oninput = onCustomProvider;
+  }
+  if (edProviderResetList) {
+    edProviderResetList.onclick = () => {
+      customProviderMode = false;
+      const rt = getRuntimeSpec(catalog, formState.runtime);
+      if (rt && !rt.providers?.includes(formState.provider)) {
+        formState = applyProviderChange(formState, rt.defaultProvider, catalog);
+      }
+      syncCapabilityControls();
+    };
+  }
   const onModelEdited = () => {
-    formState = applyModelChange(formState, edModel.value, catalog);
+    if (edModel.value === CUSTOM_PICKER_VALUE) {
+      customModelMode = true;
+      if (edModelCustomWrap?.style) edModelCustomWrap.style.display = "";
+      if (edModel.style) edModel.style.display = "none";
+      if (edModelCustom) {
+        edModelCustom.value = formState.model || "";
+        edModelCustom.focus?.();
+      }
+      return;
+    }
+    customModelMode = false;
+    const raw = readPickerValue(edModel, edModelCustom);
+    updateAliasHint(raw);
+    formState = applyModelChange(formState, raw, catalog);
     const rt = getRuntimeSpec(catalog, formState.runtime);
     if (rt) syncThinkingOptions(rt);
   };
   edModel.oninput = onModelEdited;
   edModel.onchange = onModelEdited;
+  if (edModelCustom) {
+    const onCustomModelInput = () => {
+      const raw = edModelCustom.value.trim();
+      updateAliasHint(raw);
+      formState = applyModelChange(formState, raw, catalog);
+      const rt = getRuntimeSpec(catalog, formState.runtime);
+      if (rt) syncThinkingOptions(rt);
+    };
+    edModelCustom.oninput = onCustomModelInput;
+    edModelCustom.onchange = onCustomModelInput;
+  }
+  if (edModelResetList) {
+    edModelResetList.onclick = () => {
+      customModelMode = false;
+      const rt = getRuntimeSpec(catalog, formState.runtime);
+      if (rt) syncModels(rt);
+    };
+  }
   edThinking.onchange = () => {
     formState.thinking = edThinking.value;
   };
@@ -268,6 +381,8 @@ export function renderRoleEditor(container, emp, { onSaved }) {
     btn.onclick = () => {
       const p = presets[Number(btn.dataset.preset)];
       if (!p) return;
+      customProviderMode = false;
+      customModelMode = false;
       Object.assign(formState, { runtime: p.runtime, provider: p.provider, model: p.model, thinking: p.thinking });
       syncCapabilityControls();
     };
@@ -297,8 +412,8 @@ export function renderRoleEditor(container, emp, { onSaved }) {
     formState.reportsTo = document.getElementById("edReportsTo").value;
     formState.tier = Number(document.getElementById("edTier").value);
     formState.runtime = edRuntime.value;
-    formState.provider = edProvider.value.trim();
-    formState.model = edModel.value.trim();
+    formState.provider = readPickerValue(edProvider, edProviderCustom);
+    formState.model = readPickerValue(edModel, edModelCustom);
     formState.thinking = edThinking.value;
     formState.permissionMode = edPermissionMode.value;
     if (edAgentsMd.value !== originalEditorText) formState.agentsMd = edAgentsMd.value;

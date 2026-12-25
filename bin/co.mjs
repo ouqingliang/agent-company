@@ -111,7 +111,9 @@ const VAL_FLAGS = new Set([
   "--mode",
   "--tier",
   "--runtime",
+  "--provider",
   "--model",
+  "--thinking",
   "--json",
   "--at",
   "--in",
@@ -1003,7 +1005,8 @@ try {
         for (const s of out.sessions) {
           const locks = s.activeLocks?.length ? ` | 锁:${s.activeLocks.join(",")}` : "";
           const summary = s.last_summary ? ` | ${s.last_summary}` : "";
-          console.log(`${s.id} [${s.kind}/${s.status}/${s.runtimeStatus || "idle"}] ${s.title}${s.cwd ? ` | cwd:${s.cwd}` : ""}${locks}${summary}`);
+          const model = s.modelRuntime ? ` | ${s.modelRuntime}/${s.modelId || ""}` : "";
+          console.log(`${s.id} [${s.kind}/${s.status}/${s.runtimeStatus || "idle"}] ${s.title}${model}${s.cwd ? ` | cwd:${s.cwd}` : ""}${locks}${summary}`);
         }
       }
       process.exit(0);
@@ -1017,6 +1020,10 @@ try {
           cwd: delegationCwd(flags.dir) || "",
           resourceLocks: flags.lock || [],
           createdBy: CALLER,
+          ...(flags.runtime !== undefined ? { runtime: flags.runtime } : {}),
+          ...(flags.provider !== undefined ? { provider: flags.provider } : {}),
+          ...(flags.model !== undefined ? { model: flags.model } : {}),
+          ...(flags.thinking !== undefined ? { thinking: flags.thinking } : {}),
         });
         console.log(JSON.stringify(out));
         process.exit(0);
