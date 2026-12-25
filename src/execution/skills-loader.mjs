@@ -165,15 +165,13 @@ export function loadProgressiveSkillsIndex(
   const entryCap = positiveLimit(maxEntryChars);
   const skillCap = positiveLimit(maxSkills);
   const boundedChars = Number.isFinite(charCap);
-  const boundedEntry = Number.isFinite(entryCap);
-  const limit = Number.isFinite(skillCap) ? skillCap : catalog.length;
   let text = "## 可用技能索引（按需挂载，不注正文）";
   if (compact) text += `\n目录 \`${path.resolve(companyDir, "skills")}\`，按下列目录名读取对应 SKILL.md。`;
   const omitted = (count) => (count ? `\n… 已省略 ${count} 项技能` : "");
   let shown = 0;
 
   for (const skill of catalog) {
-    if (shown >= limit) break;
+    if (shown >= skillCap) break;
     const dir = path.basename(path.dirname(skill.file));
     const label = compact
       ? `\n- \`${skill.name}\`${dir === skill.name ? "" : ` (\`${dir}\`)`}: `
@@ -185,16 +183,15 @@ export function loadProgressiveSkillsIndex(
     let summary = skill.description;
     if (skill.triggers.length > 0) {
       const trigTag = ` [触发: ${skill.triggers.join("/")}]`;
-      if (!boundedEntry) {
-        summary = summary ? `${summary}${trigTag}` : trigTag.trim();
+      const fullSummary = summary ? `${summary}${trigTag}` : trigTag.trim();
+      if (fullSummary.length <= entryBudget) {
+        summary = fullSummary;
       } else {
         const descBudget = entryBudget - trigTag.length;
-        if (descBudget >= 8) {
-          summary = `${clipText(skill.description, descBudget)}${trigTag}`;
-        }
+        if (descBudget >= 8) summary = `${clipText(skill.description, descBudget)}${trigTag}`;
       }
     }
-    text += label + (boundedEntry || boundedChars ? clipText(summary, entryBudget) : summary);
+    text += label + clipText(summary, entryBudget);
     shown++;
   }
   const footer = omitted(catalog.length - shown);
@@ -294,9 +291,7 @@ export function loadOnDemandSkillContext(
       .replace(/\n{3,}/g, "\n\n")
       .trim();
     const cardHeader = `### \`${skill.name}\` (\`${skill.file}\`) | 命中: ${skill.matchedTriggers.join("、")}`;
-    const remainingTotal = Number.isFinite(totalCap)
-      ? totalCap - usedChars - 2 - cardHeader.length - 1
-      : Infinity;
+    const remainingTotal = totalCap - usedChars - 2 - cardHeader.length - 1;
     if (remainingTotal < 1) break;
 
     const bodyLimit = Math.min(perSkillCap, remainingTotal);

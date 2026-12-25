@@ -487,6 +487,15 @@ test("T13-7. Full 13-skill index, untruncated dual-card mount, owner_chat skill 
   write(`skills/fourth-sop/SKILL.md`, `---\nname: fourth-sop\ndescription: 第四张命中卡\ntriggers: [正式方案]\n---\n第四张正文`);
   const boundedWithRoom = loadProgressiveSkillsIndex(dir, { maxEntryChars: 1000 });
   assert.match(boundedWithRoom, /\[触发: t1\/t2\/t3\/t4\/t5\/正式方案\]/);
+  const exactFitDir = setupCompany(t).dir;
+  fs.mkdirSync(path.join(exactFitDir, "skills/huge-sop"), { recursive: true });
+  fs.writeFileSync(path.join(exactFitDir, "skills/huge-sop/SKILL.md"), "---\nname: huge-sop\ndescription: 超长规范\ntriggers: [t1, t2, t3, t4, t5, 正式方案]\n---\nbody");
+  assert.match(loadProgressiveSkillsIndex(exactFitDir, { maxEntryChars: 30 }), /超长规范 \[触发: t1\/t2\/t3\/t4\/t5\/正式方案\]/);
+  const totalOnlyDir = setupCompany(t).dir;
+  fs.mkdirSync(path.join(totalOnlyDir, "skills/long-desc"), { recursive: true });
+  fs.writeFileSync(path.join(totalOnlyDir, "skills/long-desc/SKILL.md"), `---\nname: long-desc\ndescription: ${"甲".repeat(200)}\ntriggers: [正式方案]\n---\nbody`);
+  const totalOnlyIdx = loadProgressiveSkillsIndex(totalOnlyDir, { maxChars: 140, compact: true });
+  assert.match(totalOnlyIdx, /\[触发: 正式方案\]/);
   const mounted = loadOnDemandSkillContext(dir, { text: "起草飞书文档正式方案" });
   assert.equal(mounted.matched.length, 4);
   assert.match(mounted.promptSection, /尾部硬红线检查/);
