@@ -432,7 +432,7 @@ export async function openFilePanel(filePath, { baseDir = "", history = [] } = {
     document.body?.classList?.add("file-panel-open");
   });
 
-  const renderShell = (headerExtra, bodyHtml, { resolvedPath = targetPath, showCopyContent = false } = {}) => {
+  const renderShell = (headerExtra, bodyHtml, { resolvedPath = targetPath, showCopyContent = false, scrollClass = "" } = {}) => {
     if (contentEl) {
       contentEl.innerHTML = `
         <div class="md-reader-header">
@@ -442,6 +442,11 @@ export async function openFilePanel(filePath, { baseDir = "", history = [] } = {
           </div>
           <div class="md-reader-actions">
             ${history.length > 0 ? `<button class="sm" id="btnMdReaderBack">← 返回</button>` : ""}
+            <span class="md-reader-zoom" id="mdReaderZoom" style="display:none;" aria-label="HTML 缩放">
+              <button class="sm" id="btnHtmlZoomOut" title="缩小">−</button>
+              <button class="sm md-reader-zoom-val" id="btnHtmlZoomReset" title="重置为 100%">100%</button>
+              <button class="sm" id="btnHtmlZoomIn" title="放大">+</button>
+            </span>
             <button class="sm" id="btnMdReaderRefresh" title="重新读取最新文件内容">↻ 刷新</button>
             <button class="success sm" id="btnMdCopyContent" style="${showCopyContent ? "" : "display:none;"}">📋 复制全文</button>
             <button class="sm" id="btnMdCopyPath">📋 复制路径</button>
@@ -449,7 +454,7 @@ export async function openFilePanel(filePath, { baseDir = "", history = [] } = {
             <button class="primary sm" id="btnMdReaderClose" title="收起右侧文件栏">✕ 关闭</button>
           </div>
         </div>
-        <div class="file-panel-scroll">${bodyHtml}</div>
+        <div class="file-panel-scroll${scrollClass ? ` ${scrollClass}` : ""}" id="filePanelScroll">${bodyHtml}</div>
       `;
     }
     bindClick("btnMdReaderClose", closeFilePanel);
@@ -478,10 +483,11 @@ export async function openFilePanel(filePath, { baseDir = "", history = [] } = {
     const sizeLabel = `${formatByteSize(data.size)}${data.truncated ? " · 已截断至 512 KB" : ""}`;
     const isBinary = Boolean(data.binary || data.format === "binary");
     const isMarkdown = !isBinary && (data.format === "markdown" || (!data.format && /\.(?:md|markdown)$/i.test(resolvedPath)));
+    const isHtml = !isBinary && !isMarkdown && (data.format === "html" || (!data.format && /\.(?:html|htm)$/i.test(resolvedPath)));
     const truncBanner = data.truncated
       ? `<div class="md-reader-banner">⚠️ 文件超过 512 KB 上限，已截断展示前 512 KB 内容（完整文件共 ${esc(
           formatByteSize(data.size)
-        )}）。</div>`
+        )}${isHtml ? "；HTML 截断可能影响排版" : ""}）。</div>`
       : "";
 
     if (isBinary) {
@@ -505,13 +511,21 @@ export async function openFilePanel(filePath, { baseDir = "", history = [] } = {
           resolvedDir
         )}">${renderMarkdown(contentText, { baseDir: resolvedDir })}</div>
         <pre class="md-reader-raw" id="mdReaderRaw" style="display:none;">${esc(contentText)}</pre>`
-      : `${truncBanner}
-        <pre class="md-reader-raw" id="mdReaderRaw">${esc(contentText)}</pre>`;
+      : isHtml
+        ? `${truncBanner}
+          <div class="md-reader-html-wrap" id="mdReaderHtmlWrap">
+            <iframe class="md-reader-html-frame" id="mdReaderHtmlFrame" sandbox="" referrerpolicy="no-referrer" title="${esc(
+              data.name || shortName
+            )}" srcdoc="${esc(contentText)}"></iframe>
+          </div>
+          <pre class="md-reader-raw" id="mdReaderRaw" style="display:none;">${esc(contentText)}</pre>`
+        : `${truncBanner}
+          <pre class="md-reader-raw" id="mdReaderRaw">${esc(contentText)}</pre>`;
 
     renderShell(
       data.ext ? `${data.ext} · ${sizeLabel}` : sizeLabel,
       bodyHtml,
-      { resolvedPath, showCopyContent: true }
+      { resolvedPath, showCopyContent: true, scrollClass: isHtml ? "is-html-preview" : "" }
     );
 
     bindClick("btnMdCopyContent", async () => {
@@ -539,6 +553,52 @@ export async function openFilePanel(filePath, { baseDir = "", history = [] } = {
           bodyEl.style.display = showingRaw ? "none" : "";
           rawEl.style.display = showingRaw ? "" : "none";
           toggleBtn.textContent = showingRaw ? "📖 排版" : "📝 源码";
+        };
+      }
+    } else if (isHtml) {
+      const wrapEl = $("mdReaderHtmlWrap");
+      const frameEl = $("mdReaderHtmlFrame");
+      const rawEl = $("mdReaderRaw");
+      const toggleBtn = $("btnMdToggleRaw");
+      const scrollEl = $("filePanelScroll");
+      const zoomWrap = $("mdReaderZoom");
+      const zoomOutBtn = $("btnHtmlZoomOut");
+      const zoomResetBtn = $("btnHtmlZoomReset");
+      const zoomInBtn = $("btnHtmlZoomIn");
+      const zoomSteps = [0.5, 0.65, 0.8, 1, 1.25, 1.5];
+      let zoomIdx = 3;
+      const applyZoom = (nextIdx) => {
+        zoomIdx = Math.max(0, Math.min(zoomSteps.length - 1, nextIdx));
+        const z = zoomSteps[zoomIdx];
+        if (frameEl?.style) {
+          if (z === 1) {
+            frameEl.style.width = "";
+            frameEl.style.height = "";
+            frameEl.style.transform = "";
+          } else {
+            const pct = `${(100 / z).toFixed(2)}%`;
+            frameEl.style.width = pct;
+            frameEl.style.height = pct;
+            frameEl.style.transform = `scale(${z})`;
+          }
+        }
+        if (zoomResetBtn) zoomResetBtn.textContent = `${Math.round(z * 100)}%`;
+      };
+      if (zoomWrap) zoomWrap.style.display = "";
+      if (zoomOutBtn) zoomOutBtn.onclick = () => applyZoom(zoomIdx - 1);
+      if (zoomResetBtn) zoomResetBtn.onclick = () => applyZoom(3);
+      if (zoomInBtn) zoomInBtn.onclick = () => applyZoom(zoomIdx + 1);
+      if (toggleBtn && frameEl && rawEl) {
+        toggleBtn.style.display = "";
+        let showingRaw = false;
+        toggleBtn.onclick = () => {
+          showingRaw = !showingRaw;
+          if (wrapEl) wrapEl.style.display = showingRaw ? "none" : "";
+          else frameEl.style.display = showingRaw ? "none" : "";
+          rawEl.style.display = showingRaw ? "" : "none";
+          if (zoomWrap) zoomWrap.style.display = showingRaw ? "none" : "";
+          scrollEl?.classList?.toggle("is-html-preview", !showingRaw);
+          toggleBtn.textContent = showingRaw ? "🌐 预览" : "📝 源码";
         };
       }
     }

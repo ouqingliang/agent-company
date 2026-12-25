@@ -176,7 +176,11 @@ export function resolveReadableMarkdownFile(rawPath, { paths, companyConfig } = 
   } catch {
     return binaryResp();
   }
-  const format = /^\.(?:md|markdown)$/i.test(ext) ? "markdown" : "text";
+  const format = /^\.(?:md|markdown)$/i.test(ext)
+    ? "markdown"
+    : /^\.(?:html|htm)$/i.test(ext)
+      ? "html"
+      : "text";
 
   return {
     ok: true,

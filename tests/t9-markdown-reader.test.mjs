@@ -6,6 +6,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 
 import { createCompanyApp } from "../src/server.mjs";
+import { resolveReadableMarkdownFile } from "../src/api/routes-ops.mjs";
 import { renderMarkdown, normalizeMarkdownDocPath, isMarkdownDocHref, isInlineDocCode, isImageDocHref } from "../ui/js/markdown.js";
 import {
   closeFilePanel,
@@ -968,6 +969,192 @@ test("T9-8. Offline Mermaid rendering contract, strict security mode, SVG saniti
     const body = await res.text();
     assert.ok(body.length > 500_000, "vendored mermaid.min.js must be complete");
   } finally {
+    app.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("T9-html. HTML/HTM preview: backend format='html', strict empty sandbox iframe, XSS escaping, source toggle, zoom & real report", async () => {
+  const { base, runsDir, app } = makeTempCompany();
+  const htmlFile = path.join(runsDir, "report.html");
+  const htmFile = path.join(runsDir, "mini.htm");
+  const binHtmlFile = path.join(runsDir, "corrupt.html");
+  const hugeHtmlFile = path.join(runsDir, "huge.html");
+  const xssPayload = '<!DOCTYPE html><html><body><h1>报告</h1><script>alert("xss")</script><img src="x" onerror="fetch(\'/api/state\')"><svg viewBox="0 0 100 40"><rect width="100" height="40"/></svg></body></html>';
+  fs.writeFileSync(htmlFile, "\uFEFF" + xssPayload, "utf8");
+  fs.writeFileSync(htmFile, "<html><body><p>HTM OK</p></body></html>", "utf8");
+  fs.writeFileSync(binHtmlFile, Buffer.from([0x3c, 0x68, 0x74, 0x00, 0x6d, 0x6c, 0x3e]));
+  fs.writeFileSync(hugeHtmlFile, "<html><body>" + "X".repeat(600 * 1024) + "</body></html>", "utf8");
+
+  await new Promise((r) => app.server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+
+  try {
+    // 1) Backend returns format: "html" for .html/.htm, keeps binary detection & 512KB truncation
+    for (const [reqPath, expectedExt, expectedSubstr] of [
+      [htmlFile, ".html", "<svg viewBox="],
+      [`file://${htmlFile}#L1-L2`, ".html", "<h1>报告</h1>"],
+      [htmFile, ".htm", "HTM OK"],
+      ["runs/smg-dept/report.html", ".html", "<h1>报告</h1>"],
+    ]) {
+      const r = await fetch(`${baseUrl}/api/files/read?path=${encodeURIComponent(reqPath)}`);
+      assert.equal(r.status, 200);
+      const j = await r.json();
+      assert.equal(j.ok, true);
+      assert.equal(j.binary, false);
+      assert.equal(j.format, "html");
+      assert.equal(j.ext, expectedExt);
+      assert.equal(j.truncated, false);
+      assert.ok(!j.content.startsWith("\uFEFF"), "BOM must be stripped");
+      assert.ok(j.content.includes(expectedSubstr));
+    }
+
+    const rBin = await fetch(`${baseUrl}/api/files/read?path=${encodeURIComponent(binHtmlFile)}`);
+    const jBin = await rBin.json();
+    assert.equal(jBin.binary, true);
+    assert.equal(jBin.format, "binary");
+
+    const rHuge = await fetch(`${baseUrl}/api/files/read?path=${encodeURIComponent(hugeHtmlFile)}`);
+    const jHuge = await rHuge.json();
+    assert.equal(jHuge.format, "html");
+    assert.equal(jHuge.truncated, true);
+
+    // 2) Real report fixture check (if present on this host) via backend resolver against real companyDir
+    const realReport = "/mnt/qjh000/oql/agent-hq/workspaces/feishu-lead/task-my08nlkk-a9746a/taili-501-report-20261223.html";
+    if (fs.existsSync(realReport)) {
+      const rReal = resolveReadableMarkdownFile(realReport, {
+        paths: { companyDir: "/mnt/qjh000/oql/agent-hq" },
+        companyConfig: { defaultCwd: "/mnt/qjh000/oql/agent-hq" },
+      });
+      assert.equal(rReal.ok, true);
+      assert.equal(rReal.status, 200);
+      assert.equal(rReal.data.binary, false);
+      assert.equal(rReal.data.format, "html");
+      assert.equal(rReal.data.truncated, false);
+      assert.match(rReal.data.content, /<svg viewBox="0 0 1660 895"/);
+      assert.doesNotMatch(rReal.data.content, /<script\b/i);
+    }
+
+    // 3) Frontend contract: strict empty sandbox="", no allow-same-origin/allow-scripts, escaped srcdoc, toggle & zoom
+    const bodyClasses = new Set();
+    const scrollClasses = new Set();
+    const makeEl = (extra = {}) => ({
+      innerHTML: "",
+      textContent: "",
+      style: {},
+      onclick: null,
+      classList: makeMockClassList(),
+      ...extra,
+    });
+    let elMap = {};
+    const filePanel = makeEl({ hidden: true });
+    const filePanelResizer = makeEl({ hidden: true });
+    const filePanelContent = makeEl({ querySelector: () => null });
+    const bindDynamicEls = () => {
+      elMap = {
+        filePanel,
+        filePanelResizer,
+        filePanelContent,
+        filePanelScroll: makeEl({ classList: makeMockClassList(scrollClasses) }),
+        mdReaderHtmlWrap: makeEl(),
+        mdReaderHtmlFrame: makeEl(),
+        mdReaderRaw: makeEl({ style: { display: "none" } }),
+        btnMdToggleRaw: makeEl({ style: { display: "none" }, textContent: "📝 源码" }),
+        mdReaderZoom: makeEl({ style: { display: "none" } }),
+        btnHtmlZoomOut: makeEl(),
+        btnHtmlZoomReset: makeEl({ textContent: "100%" }),
+        btnHtmlZoomIn: makeEl(),
+        btnMdCopyContent: makeEl(),
+        btnMdCopyPath: makeEl(),
+        btnMdReaderRefresh: makeEl(),
+        btnMdReaderClose: makeEl(),
+      };
+    };
+    globalThis.document = {
+      body: { classList: makeMockClassList(bodyClasses) },
+      getElementById: (id) => {
+        if (id === "filePanelContent") return filePanelContent;
+        return elMap[id] || null;
+      },
+    };
+    bindDynamicEls();
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        binary: false,
+        format: "html",
+        ext: ".html",
+        path: htmlFile,
+        name: "report.html",
+        size: Buffer.byteLength(xssPayload),
+        truncated: false,
+        content: xssPayload,
+      }),
+    });
+
+    await openFilePanel(htmlFile);
+    const rendered = filePanelContent.innerHTML;
+    assert.match(rendered, /class="file-panel-scroll is-html-preview"/);
+    assert.match(rendered, /<iframe class="md-reader-html-frame" id="mdReaderHtmlFrame" sandbox="" referrerpolicy="no-referrer"/);
+    assert.doesNotMatch(rendered, /allow-same-origin|allow-scripts|allow-top-navigation|allow-forms|allow-popups/i);
+    assert.ok(!rendered.includes('<script>alert("xss")</script>'), "raw <script> must be escaped inside srcdoc");
+    assert.ok(rendered.includes('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'), "XSS payload must be entity-escaped inside srcdoc");
+    assert.match(rendered, /id="btnMdCopyContent" style="">📋 复制全文/);
+    assert.equal(elMap.btnMdToggleRaw.style.display, "");
+    assert.equal(elMap.mdReaderZoom.style.display, "");
+
+    // Zoom out (1 -> 0.8), reset (1), zoom in (1 -> 1.25)
+    elMap.btnHtmlZoomOut.onclick();
+    assert.equal(elMap.btnHtmlZoomReset.textContent, "80%");
+    assert.equal(elMap.mdReaderHtmlFrame.style.transform, "scale(0.8)");
+    assert.equal(elMap.mdReaderHtmlFrame.style.width, "125.00%");
+    elMap.btnHtmlZoomReset.onclick();
+    assert.equal(elMap.btnHtmlZoomReset.textContent, "100%");
+    assert.equal(elMap.mdReaderHtmlFrame.style.transform, "");
+    elMap.btnHtmlZoomIn.onclick();
+    assert.equal(elMap.btnHtmlZoomReset.textContent, "125%");
+    assert.equal(elMap.mdReaderHtmlFrame.style.width, "80.00%");
+
+    // Toggle preview -> raw -> preview
+    elMap.btnMdToggleRaw.onclick();
+    assert.equal(elMap.mdReaderHtmlWrap.style.display, "none");
+    assert.equal(elMap.mdReaderRaw.style.display, "");
+    assert.equal(elMap.mdReaderZoom.style.display, "none");
+    assert.equal(elMap.btnMdToggleRaw.textContent, "🌐 预览");
+    assert.equal(scrollClasses.has("is-html-preview"), false);
+
+    elMap.btnMdToggleRaw.onclick();
+    assert.equal(elMap.mdReaderHtmlWrap.style.display, "");
+    assert.equal(elMap.mdReaderRaw.style.display, "none");
+    assert.equal(elMap.mdReaderZoom.style.display, "");
+    assert.equal(elMap.btnMdToggleRaw.textContent, "📝 源码");
+    assert.equal(scrollClasses.has("is-html-preview"), true);
+
+    // 4) Truncated HTML shows clear warning banner
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        binary: false,
+        format: "html",
+        ext: ".html",
+        path: hugeHtmlFile,
+        name: "huge.html",
+        size: 600 * 1024,
+        truncated: true,
+        content: "<html><body>truncated",
+      }),
+    });
+    await openFilePanel(hugeHtmlFile);
+    assert.match(filePanelContent.innerHTML, /已截断展示前 512 KB 内容.*HTML 截断可能影响排版/);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
     app.close();
     fs.rmSync(base, { recursive: true, force: true });
   }
