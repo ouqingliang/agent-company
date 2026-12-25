@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createCompanyApp } from "../src/server.mjs";
+import { clipBarrierText, wakeBarrierCaller } from "../src/core/barrier.mjs";
 import { buildResumeRoleAnchor, buildRoleSystemPrompt } from "../src/execution/prompt-builder.mjs";
 import { buildRoleFormState, serializeRoleFormState, FALLBACK_RUNTIME_CATALOG as catalog } from "../ui/js/role-form-model.js";
 
@@ -283,4 +284,59 @@ test("T14-8. A trigger timeout survives role editing and stops its scheduled run
   const { error } = await event.promise;
   assert.match(error, /硬超时 \(1s\)/);
   assert.equal(app.orchestrator.getEmployeeState("dev").activeCount, 0);
+});
+
+test("T14-B3. Barrier callback keeps 8000 chars and head/tail clips longer outputs with task pointer", async (t) => {
+  const exact = "a".repeat(8000);
+  assert.equal(clipBarrierText(exact, 8000, { headChars: 5500, tailChars: 2000, taskId: "task-123" }), exact);
+
+  const longOut = "H".repeat(5500) + "M".repeat(2500) + "T".repeat(2000);
+  const clipped = clipBarrierText(longOut, 8000, { headChars: 5500, tailChars: 2000, taskId: "task-xyz" });
+  assert.ok(clipped.startsWith("H".repeat(5500)));
+  assert.ok(clipped.endsWith("T".repeat(2000)));
+  assert.match(clipped, /已省略 2500 字，完整输出见任务 task-xyz/);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "company-t14-b3-"));
+  const app = createCompanyApp({ companyDir: dir, startBackground: false });
+  t.after(() => {
+    app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  app.registry.saveRole({ id: "lead", name: "Lead", tier: 2, reportsTo: "ceo", runtime: "mock" });
+  const barrier = app.db.createBarrier({
+    id: "bar-b3-test",
+    title: "长输出批次",
+    callerRole: "lead",
+    triggerMode: "all_settled",
+    expectedCount: 1,
+    sealed: true,
+    notifyOwner: false,
+  });
+  const captured = [];
+  t.mock.method(app.orchestrator, "executeRoleRun", async (opts) => {
+    captured.push(opts.prompt);
+    return { text: "ok", runId: "run-b3" };
+  });
+  await wakeBarrierCaller(app.orchestrator, {
+    barrier,
+    triggerReason: "all_done",
+    structuredResults: [
+      {
+        taskId: "task-b3-long",
+        roleId: "worker",
+        roleName: "Worker",
+        title: "长结果任务",
+        status: "done",
+        ok: true,
+        durationMs: 100,
+        summary: "开头".repeat(3000) + "中间".repeat(2000) + "尾部终结",
+        error: "",
+        urgent: false,
+        urgentTitle: "",
+      },
+    ],
+  });
+  assert.equal(captured.length, 1);
+  assert.match(captured[0], /已省略 \d+ 字，完整输出见任务 task-b3-long/);
+  assert.match(captured[0], /尾部终结/);
 });

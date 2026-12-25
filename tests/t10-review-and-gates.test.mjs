@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { createCompanyApp } from "../src/server.mjs";
 import { loadRefFileAnchors } from "../src/core/delegation.mjs";
+import { DEFAULT_REPORT_MAX_CHARS, DEFAULT_REPORT_MAX_LINES, resolveReportLimits } from "../src/core/report-gate.mjs";
 import { sanitizeCeoReportContent, validateCeoReportContent } from "../src/core/orchestrator.mjs";
 import { store } from "../ui/js/store.js";
 import { openNewRoleModal } from "../ui/js/views/modals.js";
@@ -180,14 +181,30 @@ test("T10-2. Reference snapshots reach sync, async and batched workers; invalid 
   assert.equal(received.split("\n\n")[0], custom);
   assert.match(received, /原分支约束甲/);
 
-  const big = ["A", "B", "C", "D"];
-  for (const name of big) fs.writeFileSync(path.join(dir, name), name.repeat(16 * 1024));
+  // Small set (4 x 16KB = 64KB) fits completely under the widened 64KB/file, 192KB total budget.
+  const smallFour = ["A", "B", "C", "D"];
+  for (const name of smallFour) fs.writeFileSync(path.join(dir, name), name.repeat(16 * 1024));
+  const fullFour = loadRefFileAnchors(smallFour, { cwd: dir });
+  assert.deepEqual(fullFour.match(/^[ABCD]+$/gm).map((s) => s.length), [16384, 16384, 16384, 16384]);
+  assert.doesNotMatch(fullFour, /截断告警/);
+
+  // Oversized set (4 x 68KB = 272KB) caps each at 64KB and total at 192KB.
+  const big = ["E", "F", "G", "H"];
+  for (const name of big) fs.writeFileSync(path.join(dir, name), name.repeat(68 * 1024));
   const clipped = loadRefFileAnchors(big, { cwd: dir });
-  assert.deepEqual(clipped.match(/^[ABCD]+$/gm).map((s) => s.length), [12288, 12288, 8192]);
-  assert.match(clipped, /0\/16384 字节/);
+  assert.deepEqual(clipped.match(/^[EFGH]+$/gm).map((s) => s.length), [65536, 65536, 65536]);
+  assert.match(clipped, /0\/69632 字节/);
   assert.match(clipped, /^> 截断告警：4 个文件未完整内联/m);
   assert.throws(() => loadRefFileAnchors([...big, "absent"], { cwd: dir }), { status: 400 });
-  assert.throws(() => loadRefFileAnchors([...big, "base.md", "second.md"], { cwd: dir }), { status: 400 });
+
+  // maxFiles widened to 10 (10 succeed, 11th rejected).
+  const tenFiles = Array.from({ length: 10 }, (_, i) => {
+    const f = `ref-${i}.txt`;
+    fs.writeFileSync(path.join(dir, f), `content-${i}`);
+    return f;
+  });
+  assert.match(loadRefFileAnchors(tenFiles, { cwd: dir }), /content-9/);
+  assert.throws(() => loadRefFileAnchors([...tenFiles, "base.md"], { cwd: dir }), { status: 400 });
   const beforeTasks = app.db.listTasks().length;
   const beforeBarriers = app.db.listBarriers().length;
   for (const invalid of ["absent.md", ["nested"], [42], {}, "base.md,"]) {
@@ -431,6 +448,17 @@ test("T10-4. Report gate collects all violations before persistence/SSE and acce
   assert.equal(saved.objective_id, null);
   assert.deepEqual(events, ["ceo_message", "stats_updated"]);
   assert.equal((await report({ content: lines(90) })).status, 200);
+  assert.equal(DEFAULT_REPORT_MAX_CHARS, 4000);
+  assert.equal(DEFAULT_REPORT_MAX_LINES, 90);
+  assert.deepEqual(resolveReportLimits({ reportGate: { maxChars: 2500, maxLines: 60 } }), { effectiveMaxChars: 2500, effectiveMaxLines: 60 });
+  const customCeoPrompt = buildRoleSystemPrompt({
+    role: app.registry.get("ceo"),
+    companyConfig: { ...app.companyConfig, reportGate: { maxChars: 2500, maxLines: 60 } },
+    paths: app.paths,
+    directReports: [{ id: "dev", name: "研发", tier: 3 }],
+  });
+  assert.match(customCeoPrompt, /2500 字\/60 行/);
+
   for (const roleId of ["ceo", "lead"]) {
     const prompt = buildRoleSystemPrompt({ role: app.registry.get(roleId), companyConfig: app.companyConfig,
       paths: app.paths, directReports: [{ id: "dev", name: "研发", tier: 3 }] });
@@ -617,14 +645,30 @@ test("T10-8b. Report fallback preserves accessible images and code samples withi
   fs.writeFileSync(png, pngBytes);
   const good = `![通过](<${png}>)`;
   const sample = "`![示例](absent.png)`";
-  const options = { title: "task-abcdef12-3456 验收", paths: app.paths, maxChars: 250, maxLines: 7 };
+  const options = { title: "task-abcdef12-3456 验收", paths: app.paths, maxChars: 250, maxLines: 8 };
   const original = [good, "![站点](https://example.org/a.png)", sample, "![漏图](missing(v1).png)", "", "", "内部 co review --force stderr", "结".repeat(5000)].join("\n");
   const out = sanitizeCeoReportContent(original, options);
   assert.ok(out.ok);
   assert.ok(out.content.includes(good) && out.content.includes("https://example.org/a.png") && out.content.includes(sample));
   assert.match(out.content, /省略不可访问/);
+  assert.match(out.content, /已省略 \d+ 字.*完整内容见原件/);
+  assert.match(out.content, /结+$/);
   assert.doesNotMatch(out.content, /task-abcdef12-3456|missing\(v1\)|stderr|co review|--force/);
   assert.ok(validateCeoReportContent(out.content, { ...options, title: "" }).ok);
+
+  // Closing risk/todo tail is preserved intact alongside opening conclusion.
+  const structuredLong = [
+    "开头核心结论：本轮验证已通过。",
+    ...Array.from({ length: 40 }, (_, i) => `中间明细第 ${i + 1} 行：说明正文填充内容。`),
+    "末尾关键风险：灰度切换需保留回滚窗口。",
+    "末尾待办：明早核对监控曲线。",
+  ].join("\n");
+  const preserved = sanitizeCeoReportContent(structuredLong, { maxChars: 300, maxLines: 10 });
+  assert.ok(preserved.ok);
+  assert.match(preserved.content, /开头核心结论：本轮验证已通过/);
+  assert.match(preserved.content, /已省略 \d+ 字.*完整内容见原件/);
+  assert.match(preserved.content, /末尾关键风险：灰度切换需保留回滚窗口/);
+  assert.match(preserved.content, /末尾待办：明早核对监控曲线/);
   const flags = sanitizeCeoReportContent('已完成 co mem search --scope=topics --limit="5" --json。验收通过。');
   assert.ok(flags.ok && flags.content.endsWith("。验收通过。"));
   assert.doesNotMatch(flags.content, /--|=|topics|"5"/);

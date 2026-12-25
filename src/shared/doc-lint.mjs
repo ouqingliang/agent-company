@@ -3,6 +3,11 @@ import path from "node:path";
 import { isIPv4 } from "node:net";
 
 export const DEFAULT_DOC_MAX_CHARS = 4500;
+const DOC_LINT_PROFILES = new Set(["proposal", "repo-doc"]);
+const DIAGRAM_RE = /<whiteboard\b|<img\b|<svg\b|```mermaid\b|~~~mermaid\b|!\[[^\]]*\](?:\(|\[)|data:image\//i;
+const PROPOSAL_EVIDENCE_RE = /实测|估算|推测|未验证|验证边界|证据边界|边界|版本|commit|适用范围/i;
+const REPO_DOC_COMMAND_RE = /\bco\s+(?:org|task|ask|mem|session|sync|decide|delegate|batch|barrier|steer|abort|inbox|schedule|self-upgrade|review|report|role|goal|doc-lint)\b/g;
+const REPO_DOC_PRIVATE_DIR_RE = /\bdaily-notes\/|\bagent-hq\b/g;
 
 const URL_RE = /https?:\/\/[^\s)\]>'"，。；！？]+/g;
 
@@ -96,7 +101,7 @@ function compileCustomRule(spec, strict = false) {
 }
 
 export function loadCompanyDocLintConfig(companyDir) {
-  const defaults = { rules: [], maxChars: null, externalHint: null };
+  const defaults = { rules: [], maxChars: null, enforceMaxChars: false, externalHint: null };
   if (!companyDir) return defaults;
   const file = path.join(companyDir, "doc-lint.rules.json");
   try {
@@ -111,10 +116,26 @@ export function loadCompanyDocLintConfig(companyDir) {
       return rule;
     });
     const maxChars = Number.isInteger(raw?.maxChars) && raw.maxChars > 0 ? raw.maxChars : null;
+    const enforceMaxChars = raw?.enforceMaxChars === true;
     const externalHint = typeof raw?.externalHint === "string" && raw.externalHint.trim() ? raw.externalHint.trim() : null;
-    return { rules, maxChars, externalHint };
+    return { rules, maxChars, enforceMaxChars, externalHint };
   } catch (error) {
     return { ...defaults, error: `公司文档规则加载失败：${error.message}` };
+  }
+}
+
+function loadCompanyRoleIdPattern(companyDir) {
+  if (!companyDir) return null;
+  const rolesDir = path.join(companyDir, "roles");
+  try {
+    const stat = fs.lstatSync(rolesDir, { throwIfNoEntry: false });
+    if (!stat?.isDirectory()) return null;
+    const ids = fs.readdirSync(rolesDir, { withFileTypes: true })
+      .filter((ent) => ent.isDirectory() && /^[a-z0-9]+-[a-z0-9-]+$/.test(ent.name))
+      .map((ent) => ent.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    return ids.length ? new RegExp(`(?<![A-Za-z0-9_-])(?:${ids.join("|")})(?![A-Za-z0-9_-])`, "g") : null;
+  } catch {
+    return null;
   }
 }
 
@@ -150,14 +171,22 @@ function maskUrls(text) {
 
 export function lintDoc(
   content,
-  { maxChars = null, allowLong = false, external = false, companyDir = null, extraRules = [] } = {}
+  { maxChars = null, allowLong = false, external = false, companyDir = null, extraRules = [], profile = null } = {}
 ) {
+  const normalizedProfile = profile === null || profile === undefined || profile === ""
+    ? null
+    : String(profile).trim();
+  if (normalizedProfile !== null && !DOC_LINT_PROFILES.has(normalizedProfile)) {
+    throw new Error(`无效的 --profile 值: ${profile}（仅支持 proposal | repo-doc）`);
+  }
   const rawText = typeof content === "string" ? content : String(content ?? "");
   const companyCfg = loadCompanyDocLintConfig(companyDir);
+  const explicitMaxChars = maxChars !== null && maxChars !== undefined;
   const rawMax = maxChars ?? companyCfg.maxChars ?? DEFAULT_DOC_MAX_CHARS;
   const effectiveMax = Number.isFinite(Number(rawMax)) && Number(rawMax) > 0
     ? Math.floor(Number(rawMax))
     : DEFAULT_DOC_MAX_CHARS;
+  const shouldEnforceMax = !allowLong && (explicitMaxChars || companyCfg.enforceMaxChars);
   const nonWsChars = [...rawText.replace(/\s+/g, "")].length;
 
   const errors = [];
@@ -177,18 +206,55 @@ export function lintDoc(
   } else if (nonWsChars > effectiveMax) {
     const issue = {
       rule: "doc_length_bloat",
-      severity: allowLong ? "warning" : "error",
+      severity: shouldEnforceMax ? "error" : "warning",
       line: 1,
       matches: [`${nonWsChars}/${effectiveMax}`],
-      message: allowLong
-        ? `正文 ${nonWsChars} 非空字符超过阈值 ${effectiveMax}（已传 --allow-long 降级为告警）`
-        : `正文超长膨胀：共 ${nonWsChars} 非空字符，超过阈值 ${effectiveMax}（面向人读应精简；如确需长文请显式传 --allow-long）`,
+      message: shouldEnforceMax
+        ? `正文超长膨胀：共 ${nonWsChars} 非空字符，超过阈值 ${effectiveMax}（面向人读应精简；如确需长文请显式传 --allow-long）`
+        : allowLong
+          ? `正文 ${nonWsChars} 非空字符超过阈值 ${effectiveMax}（已传 --allow-long 降级为告警）`
+          : `正文 ${nonWsChars} 非空字符超过参考长度 ${effectiveMax}（默认仅作软提醒，不阻断；请确认主干清晰且细节已沉底或拆原件）`,
     };
-    if (allowLong) warnings.push(issue);
-    else errors.push(issue);
+    if (shouldEnforceMax) errors.push(issue);
+    else warnings.push(issue);
   }
 
-  const allRules = mergeRules(BUILTIN_RULES, [...companyCfg.rules, ...(Array.isArray(extraRules) ? extraRules : [])]);
+  const profileRules = [];
+  if (normalizedProfile === "repo-doc") {
+    const privateDirPatterns = [REPO_DOC_PRIVATE_DIR_RE];
+    const companyBase = companyDir ? path.basename(path.resolve(companyDir)) : "";
+    if (companyBase && companyBase !== "agent-hq" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{2,}$/.test(companyBase)) {
+      privateDirPatterns.push(new RegExp(`(?<![A-Za-z0-9_-])${companyBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_-])`, "g"));
+    }
+    profileRules.push(
+      {
+        rule: "repo_doc_private_dir",
+        severity: "warning",
+        patterns: privateDirPatterns,
+        buildMessage: (matches) =>
+          `共享代码仓文档疑似混入私有目录或记忆仓引用（${matches.join("、")}），请移除私有上下文并保持自包含`,
+      },
+      {
+        rule: "repo_doc_internal_command",
+        severity: "warning",
+        patterns: [REPO_DOC_COMMAND_RE],
+        buildMessage: (matches) =>
+          `共享代码仓文档疑似混入内部协作命令（${matches.join("、")}），请移除或替换为公开命令`,
+      },
+    );
+    const roleIdRe = loadCompanyRoleIdPattern(companyDir);
+    if (roleIdRe) {
+      profileRules.push({
+        rule: "repo_doc_internal_role_id",
+        severity: "warning",
+        patterns: [roleIdRe],
+        buildMessage: (matches) =>
+          `共享代码仓文档疑似混入内部岗位 ID（${matches.join("、")}），请改用公开角色说明或移除`,
+      });
+    }
+  }
+
+  const allRules = mergeRules(BUILTIN_RULES, [...companyCfg.rules, ...profileRules, ...(Array.isArray(extraRules) ? extraRules : [])]);
   const rules = allRules.filter((rule) => external || !rule.external);
   const lines = rawText.split(/\r\n|[\r\n]/);
   for (let i = 0; i < lines.length; i++) {
@@ -220,9 +286,12 @@ export function lintDoc(
     }
   }
 
-  if (!/<whiteboard\b|<img\b|<svg\b|```mermaid\b|~~~mermaid\b|!\[[^\]]*\](?:\(|\[)|data:image\//i.test(rawText)) {
+  const hasDiagram = DIAGRAM_RE.test(rawText);
+  let emittedArchDiagramWarning = false;
+  if (!hasDiagram) {
     const archIdx = lines.findIndex((line) => /^#{1,3}\s+.*(?:总体架构|系统架构|架构设计)/.test(line));
     if (archIdx !== -1) {
+      emittedArchDiagramWarning = true;
       warnings.push({
         rule: "arch_missing_diagram",
         severity: "warning",
@@ -233,12 +302,34 @@ export function lintDoc(
     }
   }
 
+  if (normalizedProfile === "proposal") {
+    if (!hasDiagram && !emittedArchDiagramWarning) {
+      warnings.push({
+        rule: "proposal_missing_diagram",
+        severity: "warning",
+        line: 1,
+        matches: [],
+        message: "方案稿未见主线流程图（<whiteboard>、Mermaid 或图片），建议先配一张整体流程图标清关键路径与改动位",
+      });
+    }
+    if (nonWsChars > 0 && !PROPOSAL_EVIDENCE_RE.test(rawText)) {
+      warnings.push({
+        rule: "proposal_missing_evidence_boundary",
+        severity: "warning",
+        line: 1,
+        matches: [],
+        message: "方案稿未见验证或证据边界关键词（如实测/估算/推测/未验证/边界/版本/commit/适用范围），请标注结论依据与适用边界",
+      });
+    }
+  }
+
   return {
     ok: errors.length === 0,
     nonWsChars,
     maxChars: effectiveMax,
     allowLong: Boolean(allowLong),
     external: Boolean(external),
+    profile: normalizedProfile,
     externalHint: companyCfg.externalHint,
     errors,
     warnings,

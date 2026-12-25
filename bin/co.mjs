@@ -140,6 +140,7 @@ const VAL_FLAGS = new Set([
   "--scope",
   "--limit",
   "--max-chars",
+  "--profile",
   "--text",
 ]);
 
@@ -290,7 +291,7 @@ const invokedPath = process.argv[1] && fs.existsSync(process.argv[1]) ? fs.realp
 const isCliEntry =
   invokedPath === __filename || invokedPath === path.join(path.dirname(__filename), "co");
 
-const docLintUsage = 'co doc-lint [<文件>|-] [--file <文件>] [--text "<正文>"] [--external] [--allow-long] [--max-chars 4500] [--json]';
+const docLintUsage = 'co doc-lint [<文件>|-] [--file <文件>] [--text "<正文>"] [--external] [--allow-long] [--max-chars <N>] [--profile proposal|repo-doc] [--json]';
 const decideListUsage = "co decide list [--pending|--status pending|confirmed|dismissed] [--limit N] [--json]";
 const reportUsage = 'co report ("<正文>" | --file <path>) [--title "<标题>"] [--progress]';
 const delegateUsage = 'co delegate <roleId> ("<task>" | --file <path>) [--ref-file <原件，可重复>] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--barrier <id>] [--new] [--async|--sync] [--wake|--no-wake] [--soft-timeout <d>] [--verify "<cmd>"]';
@@ -1196,10 +1197,14 @@ try {
     } else {
       throw new Error(`用法: ${docLintUsage}`);
     }
+    if (flags.profile !== undefined && !String(flags.profile).trim()) {
+      throw new Error("--profile 仅支持 proposal | repo-doc");
+    }
     const result = lintDoc(content, {
       maxChars: maxChars ?? undefined,
       allowLong: flags.allowLong,
       external: flags.external,
+      profile: flags.profile,
       companyDir: paths.companyDir,
     });
     if (flags.json) console.log(JSON.stringify(result, null, 2));

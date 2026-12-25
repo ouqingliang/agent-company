@@ -258,6 +258,8 @@ export class MemoryStore {
       ["archive", path.join(this.companyDir, "archive"), "**/*.md"], ["skills", path.join(this.companyDir, "skills"), "*/SKILL.md"],
       ["experiments", path.join(this.companyDir, "projects"), "*/experiments.jsonl"],
       ["projects", path.join(this.companyDir, "projects"), "*/README.md"],
+      ["projects", path.join(this.companyDir, "projects"), "*/doc/**/*.md"],
+      ["projects", path.join(this.companyDir, "projects"), "*/daily-notes/*.md"],
       ["workspaces", path.join(this.companyDir, "workspaces"), "*/SUMMARY.md"],
       ["workspaces", path.join(this.companyDir, "workspaces"), "*/*/SUMMARY.md"],
       ["workspaces", path.join(this.companyDir, "workspaces"), "*/*/*/SUMMARY.md"],
@@ -296,7 +298,7 @@ export class MemoryStore {
       for (const [scope, dir, pattern] of sources) {
         for (const file of companyFiles(dir, pattern)) {
           const rel = path.relative(this.companyDir, file).split(path.sep).join("/");
-          if (scope === "workspaces") {
+          if (scope === "workspaces" || scope === "projects") {
             const parts = rel.split("/");
             if (parts.some((p) => p === "evidence" || p === "logs") || hasSensitiveCredentialSegment(rel)) {
               continue;
@@ -305,7 +307,7 @@ export class MemoryStore {
           const prev = known.get(rel);
           try {
             const stat = fs.statSync(file);
-            if (scope === "workspaces" && stat.size > MAX_WORKSPACE_DOC_BYTES) continue;
+            if ((scope === "workspaces" || scope === "projects") && stat.size > MAX_WORKSPACE_DOC_BYTES) continue;
             if (!prev || prev.mtime_ms !== stat.mtimeMs || prev.size !== stat.size) {
               const raw = fs.readFileSync(file, "utf8");
               const meta = parseMemoryFrontmatter(raw);

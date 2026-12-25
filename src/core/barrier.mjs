@@ -445,6 +445,22 @@ ${siblingLines}
   }
 }
 
+const BARRIER_DETAIL_MAX_CHARS = 8000;
+const BARRIER_DETAIL_HEAD_CHARS = 5500;
+const BARRIER_DETAIL_TAIL_CHARS = 2000;
+const BARRIER_COMPACT_ERROR_MAX_CHARS = 1200;
+const BARRIER_COMPACT_SUMMARY_MAX_CHARS = 1500;
+
+export function clipBarrierText(text, maxChars, { headChars, tailChars, taskId } = {}) {
+  const s = String(text ?? "");
+  if (s.length <= maxChars) return s;
+  const h = headChars ?? Math.floor(maxChars * 0.7);
+  const t = tailChars ?? Math.max(0, maxChars - h - 60);
+  const omitted = Math.max(0, s.length - h - t);
+  const ptr = taskId ? `，完整输出见任务 ${taskId}` : "";
+  return `${s.slice(0, h)}\n…（已省略 ${omitted} 字${ptr}）…\n${t > 0 ? s.slice(-t) : ""}`;
+}
+
 export async function wakeBarrierCaller(orch, { barrier, triggerReason, structuredResults }) {
   const callerRoleId = barrier.caller_role;
   const barrierExecId = orch._registerActiveExecution({
@@ -487,8 +503,12 @@ export async function wakeBarrierCaller(orch, { barrier, triggerReason, structur
       durationMs: r.durationMs,
       urgent: r.urgent,
       urgentTitle: r.urgentTitle || undefined,
-      error: r.error ? r.error.slice(0, 400) : undefined,
-      summary: r.summary ? r.summary.slice(0, 600) : "",
+      error: r.error
+        ? clipBarrierText(r.error, BARRIER_COMPACT_ERROR_MAX_CHARS, { headChars: 400, tailChars: 700, taskId: r.taskId })
+        : undefined,
+      summary: r.summary
+        ? clipBarrierText(r.summary, BARRIER_COMPACT_SUMMARY_MAX_CHARS, { headChars: 1000, tailChars: 400, taskId: r.taskId })
+        : "",
     }));
 
     const detailLines = structuredResults
@@ -500,7 +520,11 @@ export async function wakeBarrierCaller(orch, { barrier, triggerReason, structur
             : r.status === TASK_STATUS.DONE
             ? `${r.urgent ? `[紧急升级: ${r.urgentTitle}] ` : ""}${r.summary || "(无文本输出)"}`
             : "仍在执行中（因同批次其他任务失败已提前触发聚合）";
-        return `- [${badge}] \`${r.roleId}\` (${r.taskId}) · ${r.title}\n  ${body.slice(0, 1200)}`;
+        return `- [${badge}] \`${r.roleId}\` (${r.taskId}) · ${r.title}\n  ${clipBarrierText(body, BARRIER_DETAIL_MAX_CHARS, {
+          headChars: BARRIER_DETAIL_HEAD_CHARS,
+          tailChars: BARRIER_DETAIL_TAIL_CHARS,
+          taskId: r.taskId,
+        })}`;
       })
       .join("\n\n");
 

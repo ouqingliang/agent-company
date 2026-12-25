@@ -25,13 +25,100 @@ function resolveReportTerms(companyConfig = null) {
   return compiled.length ? [...DEFAULT_REPORT_INTERNAL_TERMS, ...compiled] : DEFAULT_REPORT_INTERNAL_TERMS;
 }
 
-function resolveReportLimits(companyConfig, maxChars, maxLines) {
+export const DEFAULT_REPORT_MAX_CHARS = 4000;
+export const DEFAULT_REPORT_MAX_LINES = 90;
+
+export function resolveReportLimits(companyConfig, maxChars, maxLines) {
   const cfgChars = Number(companyConfig?.reportGate?.maxChars);
   const cfgLines = Number(companyConfig?.reportGate?.maxLines);
   return {
-    effectiveMaxChars: maxChars ?? (Number.isInteger(cfgChars) && cfgChars > 0 ? cfgChars : 4000),
-    effectiveMaxLines: maxLines ?? (Number.isInteger(cfgLines) && cfgLines > 0 ? cfgLines : 90),
+    effectiveMaxChars: maxChars ?? (Number.isInteger(cfgChars) && cfgChars > 0 ? cfgChars : DEFAULT_REPORT_MAX_CHARS),
+    effectiveMaxLines: maxLines ?? (Number.isInteger(cfgLines) && cfgLines > 0 ? cfgLines : DEFAULT_REPORT_MAX_LINES),
   };
+}
+
+function formatOmissionMarker(omittedChars, omittedLines) {
+  return omittedLines > 0
+    ? `…（已省略 ${omittedChars} 字/${omittedLines} 行，完整内容见原件）…`
+    : `…（已省略 ${omittedChars} 字，完整内容见原件）…`;
+}
+
+function clipReportBodyHeadTail(body, maxChars, maxLines) {
+  const text = String(body ?? "");
+  const codePoints = [...text];
+  const lines = text.split("\n");
+  if (codePoints.length <= maxChars && lines.length <= maxLines) return text;
+  if (maxChars <= 0 || maxLines <= 0) return "";
+
+  const totalChars = codePoints.length;
+  const totalLines = lines.length;
+  let headText = "";
+  let tailText = "";
+  let separateMarker = maxLines >= 3;
+
+  if (lines.length > maxLines && maxLines >= 3) {
+    const lineBudget = maxLines - 1;
+    const headLineCount = Math.max(1, Math.ceil(lineBudget * 0.7));
+    const tailLineCount = Math.max(1, lineBudget - headLineCount);
+    headText = lines.slice(0, headLineCount).join("\n");
+    tailText = lines.slice(-tailLineCount).join("\n");
+  } else {
+    separateMarker = maxLines > lines.length;
+    headText = text;
+    tailText = "";
+  }
+
+  const sep = separateMarker ? "\n" : "";
+  const minMarkerLen = [...formatOmissionMarker(totalChars, totalLines)].length;
+  const overhead = minMarkerLen + (separateMarker ? 2 : 0);
+
+  if (maxChars <= overhead + 1) {
+    // Budget too tiny for an omission notice + body; fall back to hard code-point cap.
+    return codePoints.slice(0, maxChars).join("").trim();
+  }
+
+  const availChars = maxChars - overhead;
+  const headChars = [...headText];
+  const tailChars = [...tailText];
+  const combined = separateMarker ? headChars.length + tailChars.length : totalChars;
+
+  if (combined > availChars || !tailChars.length) {
+    const sourceHead = tailChars.length ? headChars : codePoints;
+    const sourceTail = tailChars.length ? tailChars : codePoints;
+    const headShare = Math.max(1, Math.floor(availChars * 0.7));
+    const tailShare = Math.max(1, availChars - headShare);
+    let keptHead;
+    let keptTail;
+    if (tailChars.length) {
+      // Preserve intact short head or intact short tail (e.g. closing risks/todos) whenever it fits.
+      if (sourceHead.length <= headShare) {
+        keptHead = sourceHead.length;
+        keptTail = Math.min(sourceTail.length, availChars - keptHead);
+      } else if (sourceTail.length <= tailShare) {
+        keptTail = sourceTail.length;
+        keptHead = Math.min(sourceHead.length, availChars - keptTail);
+      } else {
+        keptHead = headShare;
+        keptTail = tailShare;
+      }
+    } else {
+      keptHead = headShare;
+      keptTail = tailShare;
+    }
+    headText = sourceHead.slice(0, keptHead).join("").trimEnd();
+    tailText = sourceTail.slice(sourceTail.length - keptTail).join("").trimStart();
+  }
+
+  const keptHeadLines = headText ? headText.split("\n").length : 0;
+  const keptTailLines = tailText ? tailText.split("\n").length : 0;
+  const omittedChars = Math.max(0, totalChars - [...headText].length - [...tailText].length);
+  const omittedLines = Math.max(0, totalLines - keptHeadLines - keptTailLines);
+  const marker = formatOmissionMarker(omittedChars, omittedLines);
+
+  if (separateMarker && keptHeadLines + 1 + keptTailLines <= maxLines) {
+    return `${headText}${sep}${marker}${sep}${tailText}`.trim();
+  }
+  return `${headText}${marker}${tailText}`.trim();
 }
 
 function* reportImages(text, options) {
@@ -165,8 +252,11 @@ export function sanitizeCeoReportContent(content, { title = "", maxChars = null,
   const brief = "原始汇报已收到，具体结论待补充。";
   const heading = clean(title).replace(/\s+/g, " ");
   const prefix = heading && effectiveMaxLines >= 3 && [...heading].length + 6 < effectiveMaxChars ? `**${heading}**\n\n` : "";
-  const lines = (clean(content) || brief).split("\n").slice(0, effectiveMaxLines - (prefix ? 2 : 0));
-  const clipped = [...(prefix + lines.join("\n"))].slice(0, effectiveMaxChars).join("").trim();
+  const bodyMaxLines = effectiveMaxLines - (prefix ? 2 : 0);
+  const bodyMaxChars = effectiveMaxChars - [...prefix].length;
+  const body = clean(content) || brief;
+  const clippedBody = clipReportBodyHeadTail(body, bodyMaxChars, bodyMaxLines);
+  const clipped = `${prefix}${clippedBody}`.trim();
   const limits = { ...options, maxChars: effectiveMaxChars, maxLines: effectiveMaxLines };
   const checked = validateCeoReportContent(clean(clipped), limits);
   return checked.ok ? checked : validateCeoReportContent(brief.slice(0, effectiveMaxChars), limits);

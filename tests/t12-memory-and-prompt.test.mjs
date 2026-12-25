@@ -794,3 +794,45 @@ test("T12-7. Workspaces search indexes depth 2-4 SUMMARY.md (<=200KB), ignores p
   assert.match(resumed, /实时组织视图/);
   assert.ok(resumed.length < cold.length / 2);
 });
+
+test("MemoryStore indexes projects/*/doc/**/*.md and projects/*/daily-notes/*.md with safety exclusions", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t12-projects-idx-"));
+  const write = (rel, content) => {
+    const file = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content, "utf8");
+    return file;
+  };
+  const store = new MemoryStore(path.join(dir, "memory"), { companyDir: dir });
+  t.after(() => {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  write("projects/alpha/doc/overview.md", "projDocTopUnique 顶层项目专题文档\n");
+  write("projects/alpha/doc/sop/deploy.md", "projDocNestedUnique 嵌套部署手册\n");
+  write("projects/alpha/daily-notes/2026-12-25.md", "projDailyNoteUnique 当日实验流水记录\n");
+  write("projects/alpha/doc/evidence/raw.md", "projExcludedEvidenceUnique\n");
+  write("projects/alpha/doc/logs/trace.md", "projExcludedLogsUnique\n");
+  write("projects/alpha/doc/credentials/token.md", "projExcludedCredUnique\n");
+  write("projects/alpha/doc/huge.md", "projExcludedHugeUnique\n" + "x".repeat(205 * 1024));
+
+  for (const [token, expectedPath] of [
+    ["projDocTopUnique", "projects/alpha/doc/overview.md"],
+    ["projDocNestedUnique", "projects/alpha/doc/sop/deploy.md"],
+    ["projDailyNoteUnique", "projects/alpha/daily-notes/2026-12-25.md"],
+  ]) {
+    const hits = store.search(token, { scope: "projects" });
+    assert.equal(hits.length, 1, token);
+    assert.equal(hits[0].path, expectedPath);
+    assert.equal(hits[0].scope, "projects");
+  }
+  for (const excluded of [
+    "projExcludedEvidenceUnique",
+    "projExcludedLogsUnique",
+    "projExcludedCredUnique",
+    "projExcludedHugeUnique",
+  ]) {
+    assert.deepEqual(store.search(excluded, { scope: "projects" }), [], `${excluded} must be excluded`);
+  }
+});

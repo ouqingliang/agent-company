@@ -326,14 +326,55 @@ test("T13-3. Generic doc linter blocks bloat, internal IDs, local paths, and tel
 
   assert.equal(lintDoc("字".repeat(DEFAULT_DOC_MAX_CHARS)).ok, true);
   const bloated = "字".repeat(DEFAULT_DOC_MAX_CHARS + 1);
-  const bloatBlocked = lintDoc(bloated);
+  // Default (no explicit --max-chars and no enforceMaxChars: true) is soft warning only.
+  const bloatWarn = lintDoc(bloated);
+  assert.equal(bloatWarn.ok, true);
+  assert.deepEqual(bloatWarn.errors, []);
+  assert.equal(bloatWarn.warnings[0].rule, "doc_length_bloat");
+
+  // Explicit maxChars enforces error blocking unless allowLong is set.
+  const bloatBlocked = lintDoc(bloated, { maxChars: DEFAULT_DOC_MAX_CHARS });
   assert.equal(bloatBlocked.ok, false);
   assert.equal(bloatBlocked.errors[0].rule, "doc_length_bloat");
 
-  const bloatAllowed = lintDoc(bloated, { allowLong: true });
+  const bloatAllowed = lintDoc(bloated, { maxChars: DEFAULT_DOC_MAX_CHARS, allowLong: true });
   assert.equal(bloatAllowed.ok, true);
   assert.equal(bloatAllowed.warnings.length, 1);
   assert.equal(bloatAllowed.warnings[0].rule, "doc_length_bloat");
+
+  // Company enforceMaxChars: true restores hard blocking.
+  write("doc-lint.rules.json", JSON.stringify({ maxChars: 20, enforceMaxChars: true, rules: [] }));
+  const cfgBlocked = lintDoc("字".repeat(21), { companyDir: dir });
+  assert.equal(cfgBlocked.ok, false);
+  assert.equal(cfgBlocked.errors[0].rule, "doc_length_bloat");
+  assert.equal(lintDoc("字".repeat(21), { companyDir: dir, allowLong: true }).ok, true);
+  fs.rmSync(path.join(dir, "doc-lint.rules.json"), { force: true });
+
+  // Profiles: proposal & repo-doc emit soft warnings only; invalid profile throws.
+  assert.throws(() => lintDoc("正文", { profile: "unknown" }), /无效的 --profile/);
+  const bareProposal = lintDoc("# 改造方案\n\n纯文字方案说明。", { profile: "proposal" });
+  assert.equal(bareProposal.ok, true);
+  assert.deepEqual(bareProposal.warnings.map((w) => w.rule), ["proposal_missing_diagram", "proposal_missing_evidence_boundary"]);
+  const archProposal = lintDoc("# 方案\n\n## 总体架构\n\n纯文字说明。", { profile: "proposal" });
+  assert.equal(archProposal.ok, true);
+  assert.deepEqual(archProposal.warnings.map((w) => w.rule), ["arch_missing_diagram", "proposal_missing_evidence_boundary"]);
+  const completeProposal = lintDoc("# 方案\n\n```mermaid\nflowchart LR\nA-->B\n```\n\n基于 commit abc123 实测结论，未验证项已单列。", { profile: "proposal" });
+  assert.equal(completeProposal.ok, true);
+  assert.deepEqual(completeProposal.warnings, []);
+
+  fs.mkdirSync(path.join(dir, "roles", "sample-dev-lead"), { recursive: true });
+  const leakyRepoDoc = lintDoc(
+    "# Guide\n\n见 agent-hq 与 daily-notes/2026-12-25.md，由 sample-dev-lead 跑 co delegate。\n\n公开链接 https://example.com/daily-notes/ok。\n",
+    { profile: "repo-doc", companyDir: dir }
+  );
+  assert.equal(leakyRepoDoc.ok, true);
+  const repoWarnRules = new Set(leakyRepoDoc.warnings.map((w) => w.rule));
+  for (const r of ["repo_doc_private_dir", "repo_doc_internal_command", "repo_doc_internal_role_id"]) {
+    assert.ok(repoWarnRules.has(r), `expected warning ${r}`);
+  }
+  const cleanRepoDoc = lintDoc("# Guide\n\nRun `npm test` before submitting a PR.\n", { profile: "repo-doc", companyDir: dir });
+  assert.equal(cleanRepoDoc.ok, true);
+  assert.deepEqual(cleanRepoDoc.warnings, []);
 
   const internalLeakDoc = [
     "任务 task-mx4d372v-538aac、协作 collab-mx123456-abc123 与批次 bar-mx4d372r-fb0af0 归属 goal-demo-1（关联 run-mx2h2lez-34710a）。",
@@ -427,14 +468,36 @@ test("T13-4. CLI `co doc-lint` supports company overlay, files, stdin, --externa
     return true;
   });
 
-  await assert.rejects(execFileAsync(process.execPath, [coBin, "doc-lint", longFile], { env: cliEnv }), (err) => err.code === 2);
+  // Default over-length doc warns with exit 0; explicit --max-chars enforces exit 2 unless --allow-long.
+  const longWarnRes = await execFileAsync(process.execPath, [coBin, "doc-lint", longFile, "--json"], { env: cliEnv });
+  const longWarnJson = JSON.parse(longWarnRes.stdout);
+  assert.equal(longWarnJson.ok, true);
+  assert.equal(longWarnJson.warnings[0].rule, "doc_length_bloat");
 
-  const allowLongRes = await execFileAsync(process.execPath, [coBin, "doc-lint", longFile, "--allow-long", "--json"], { env: cliEnv });
+  await assert.rejects(execFileAsync(process.execPath, [coBin, "doc-lint", longFile, "--max-chars", "4500"], { env: cliEnv }), (err) => err.code === 2);
+
+  const allowLongRes = await execFileAsync(process.execPath, [coBin, "doc-lint", longFile, "--max-chars", "4500", "--allow-long", "--json"], { env: cliEnv });
   const allowLongJson = JSON.parse(allowLongRes.stdout);
   assert.equal(allowLongJson.ok, true);
   assert.equal(allowLongJson.warnings[0].rule, "doc_length_bloat");
 
   await assert.rejects(execFileAsync(process.execPath, [coBin, "doc-lint", cleanFile, "--max-chars", "10"], { env: cliEnv }), (err) => err.code === 2);
+
+  const profileRes = await execFileAsync(process.execPath, [coBin, "doc-lint", cleanFile, "--profile", "proposal", "--json"], { env: cliEnv });
+  const profileJson = JSON.parse(profileRes.stdout);
+  assert.equal(profileJson.ok, true);
+  assert.equal(profileJson.profile, "proposal");
+  assert.ok(profileJson.warnings.some((w) => w.rule === "proposal_missing_diagram"));
+
+  await assert.rejects(execFileAsync(process.execPath, [coBin, "doc-lint", cleanFile, "--profile", "bad-profile"], { env: cliEnv }), (err) => {
+    assert.equal(err.code, 1);
+    assert.match(err.stderr, /无效的 --profile/);
+    return true;
+  });
+
+  const helpRes = await execFileAsync(process.execPath, [coBin, "--help"], { env: cliEnv });
+  assert.doesNotMatch(helpRes.stdout, /--max-chars 4500/);
+  assert.match(helpRes.stdout, /--profile proposal\|repo-doc/);
 
   const stdinRes = await new Promise((resolve, reject) => {
     const child = execFile(process.execPath, [coBin, "doc-lint", "-", "--json"], { env: cliEnv }, (err, stdout, stderr) => {

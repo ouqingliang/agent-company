@@ -651,6 +651,35 @@ test("T7-6. Explicit --verify acceptance gate auto-retries once in same session,
     assert.equal(failArtifacts.verifyPassed, false);
     assert.equal(failArtifacts.verifyRetries, 1);
     assert.equal(failArtifacts.exitCode, 2);
+
+    // 3) Verify failure keeps the trailing 4000 chars (stack trace at tail), not the leading 800 chars
+    const tailScript = path.join(workDir, "fail-long-tail.mjs");
+    fs.writeFileSync(tailScript, 'console.log("HEAD_NOISE_" + "x".repeat(6000) + "\\nTAIL_STACK_TRACE_MARKER"); process.exit(3);\n');
+    const longBatch = await app.orchestrator.delegateBatch({
+      fromRole: "ceo",
+      title: "Verify Long Tail Batch",
+      triggerMode: BARRIER_TRIGGER_MODE.ALL_SETTLED,
+      tasks: [
+        {
+          toRole: "doc-auditor",
+          title: "Long Tail Verify",
+          description: "Will fail verify with long output",
+          cwd: workDir,
+          verifyCmd: `node ${tailScript}`,
+          softTimeoutSec: 0,
+        },
+      ],
+    });
+    await waitFor(
+      () =>
+        app.db.getBarrier(longBatch.barrierId)?.status === "completed" &&
+        app.orchestrator.getActiveWork().count === 0,
+      { label: "verify-long-tail barrier settled" }
+    );
+    const longFailedTask = app.db.getTask(longBatch.tasks[0].taskId);
+    const verifyEvents = app.db.listRoleEvents("doc-auditor", 40).filter((e) => e.event_type === "verify_failed");
+    assert.ok(verifyEvents.some((e) => /TAIL_STACK_TRACE_MARKER/.test(e.summary) && /已省略前 \d+ 字/.test(e.summary)));
+    assert.ok(longFailedTask.result_summary.length <= 1200);
   } finally {
     app.close();
     fs.rmSync(base, { recursive: true, force: true });

@@ -132,3 +132,83 @@ test("Wave 2 owner API returns the actual two prompt variants and accepts one ed
   assert.equal(fs.readFileSync(agents(dir, "new-worker"), "utf8"), sop);
   assert.equal((await response.json()).role.agentsSource, "workspace");
 });
+
+test("RoleRegistry warns and falls back when workspace AGENTS.md is empty or whitespace-only", t => {
+  const dir = company(t);
+  execFileSync("git", ["init", "-q", dir]);
+  const roleDir = path.join(roles(dir), "hub-lead");
+  fs.mkdirSync(roleDir, { recursive: true });
+  fs.mkdirSync(path.join(dir, "workspaces", "hub-lead"), { recursive: true });
+  fs.writeFileSync(path.join(roleDir, "role.json"), JSON.stringify({
+    id: "hub-lead", name: "Hub Lead", tier: 2, reportsTo: "ceo", runtime: "codex", provider: "openai-codex",
+  }));
+  const fallbackDoc = "来自 roles 目录的有效规范\n";
+  fs.writeFileSync(path.join(roleDir, "AGENTS.md"), fallbackDoc);
+  fs.writeFileSync(agents(dir, "hub-lead"), "");
+
+  // Legacy role with empty workspace AGENTS.md
+  const legDir = path.join(roles(dir), "leg-eng");
+  fs.mkdirSync(legDir, { recursive: true });
+  fs.mkdirSync(path.join(dir, "workspaces", "leg-eng"), { recursive: true });
+  fs.writeFileSync(path.join(legDir, "role.json"), JSON.stringify({
+    id: "leg-eng", name: "Leg Eng", tier: 3, reportsTo: "hub-lead", runtime: "codex",
+  }));
+  fs.writeFileSync(path.join(legDir, "charter.md"), "旧版职责正文");
+  fs.writeFileSync(agents(dir, "leg-eng"), "   \n\t ");
+
+  // Symlink in roles/<id>/AGENTS.md must be ignored safely
+  if (process.platform !== "win32") {
+    const symDir = path.join(roles(dir), "sym-eng");
+    fs.mkdirSync(symDir, { recursive: true });
+    fs.mkdirSync(path.join(dir, "workspaces", "sym-eng"), { recursive: true });
+    const outside = path.join(path.dirname(dir), "secret.md");
+    fs.writeFileSync(outside, "不应跟随符号链接");
+    fs.symlinkSync(outside, path.join(symDir, "AGENTS.md"));
+    fs.writeFileSync(path.join(symDir, "role.json"), JSON.stringify({
+      id: "sym-eng", name: "Sym Eng", tier: 3, reportsTo: "hub-lead", runtime: "mock",
+    }));
+    fs.writeFileSync(agents(dir, "sym-eng"), "");
+  }
+
+  // Non-empty workspace AGENTS.md must NOT be overridden
+  const okDir = path.join(roles(dir), "ok-eng");
+  fs.mkdirSync(okDir, { recursive: true });
+  fs.mkdirSync(path.join(dir, "workspaces", "ok-eng"), { recursive: true });
+  fs.writeFileSync(path.join(okDir, "role.json"), JSON.stringify({
+    id: "ok-eng", name: "Ok Eng", tier: 3, reportsTo: "hub-lead", runtime: "codex",
+  }));
+  fs.writeFileSync(path.join(okDir, "AGENTS.md"), "不应覆盖");
+  fs.writeFileSync(agents(dir, "ok-eng"), "有效工作区规范");
+
+  const warnings = [];
+  t.mock.method(console, "warn", (...args) => warnings.push(args.join(" ")));
+  const registry = new RoleRegistry(roles(dir), dir);
+
+  const hub = registry.get("hub-lead");
+  assert.equal(hub.agentsMd, fallbackDoc);
+  assert.equal(hub.agentsSource, "role-dir");
+  assert.equal(isCwdCoveredByRoleAgents(hub, path.dirname(hub.agentsPath)), false);
+  assert.match(buildRoleSystemPrompt({ role: hub, cwd: path.dirname(hub.agentsPath) }), /来自 roles 目录的有效规范/);
+  assert.ok(warnings.some((w) => w.includes("hub-lead") && w.includes("AGENTS.md")));
+
+  const leg = registry.get("leg-eng");
+  assert.equal(leg.agentsMd, "旧版职责正文");
+  assert.equal(leg.agentsSource, "legacy");
+  assert.ok(warnings.some((w) => w.includes("leg-eng") && w.includes("legacy")));
+
+  if (process.platform !== "win32") {
+    const sym = registry.get("sym-eng");
+    assert.equal(sym.agentsMd, "");
+    assert.equal(sym.agentsSource, "workspace");
+  }
+
+  const ok = registry.get("ok-eng");
+  assert.equal(ok.agentsMd, "有效工作区规范");
+  assert.equal(ok.agentsSource, "workspace");
+  assert.ok(!warnings.some((w) => w.includes("ok-eng")));
+
+  // migrateRoleDocs writes fallback role-dir doc into empty workspace AGENTS.md
+  registry.migrateRoleDocs();
+  assert.equal(fs.readFileSync(agents(dir, "hub-lead"), "utf8"), fallbackDoc);
+  assert.equal(registry.get("hub-lead").agentsSource, "workspace");
+});

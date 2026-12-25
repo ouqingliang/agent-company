@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { mergeLegacyRoleDocs } from "../org/role-registry.mjs";
 import { sharedAgentsPath } from "../core/file-guard.mjs";
+import { resolveReportLimits } from "../core/report-gate.mjs";
 import { loadPromptSkillsIndex } from "./skills-loader.mjs";
 import { getAuthorityForRole } from "../domain/types.mjs";
 
@@ -15,7 +16,7 @@ const NATIVE_AGENTS_RUNTIMES = new Set(["codex", "antigravity-cli"]);
 const roleDocs = (role) => role?.agentsMd ?? mergeLegacyRoleDocs(role?.charter, role?.sop);
 
 export function isCwdCoveredByRoleAgents(role, cwd) {
-  if (!NATIVE_AGENTS_RUNTIMES.has(role?.runtime) || role.agentsSource === "legacy" || !role.agentsPath || !cwd) return false;
+  if (!NATIVE_AGENTS_RUNTIMES.has(role?.runtime) || (role.agentsSource && role.agentsSource !== "workspace") || !role.agentsPath || !cwd) return false;
   try {
     if (!fs.lstatSync(role.agentsPath).isFile()) return false;
     const workspace = fs.realpathSync(path.dirname(role.agentsPath));
@@ -223,6 +224,7 @@ export function buildRoleSystemPrompt({
   const { ceo, manager, brief, delegation } = management(role, directReports);
   const auth = getAuthorityForRole(role);
   const docs = roleDocs(role);
+  const { effectiveMaxChars: reportMaxChars, effectiveMaxLines: reportMaxLines } = resolveReportLimits(companyConfig);
   const commands = [
     "co org/task 查状态，co ask --async 协作，co mem search/log 查记忆，co doc-lint 验收人读稿。",
     !ceo && ASK_RULE,
@@ -230,7 +232,7 @@ export function buildRoleSystemPrompt({
 ${STEER_RULE}`,
     manager && "co schedule 自定时回检，co inbox 核销，co role reset 后用 co org 核验。",
     auth.canManageOrg && `co role hire/update/delete 管编制${ceo ? "" : `（tier: 3、reportsTo: "${role.id}"）`}。`,
-    ceo && `仅真正需要决策者拍板的重大改动才用 co decide（用人话讲清前因后果、选项差异与风险，禁堆哈希/路径）；co report 只给${policy.ownerTitle}说大白话主干结论与动作（底层细节留原件链接，硬上限 4000 字/90 行）。`,
+    ceo && `仅真正需要决策者拍板的重大改动才用 co decide（用人话讲清前因后果、选项差异与风险，禁堆哈希/路径）；co report 只给${policy.ownerTitle}说大白话主干结论与动作（底层细节留原件链接，硬上限 ${reportMaxChars} 字/${reportMaxLines} 行）。`,
     auth.canGitPush && "co sync 可做双仓同步，co self-upgrade 按权限门禁。",
     "参数查 co <命令> --help。",
   ].filter(Boolean).join("\n");

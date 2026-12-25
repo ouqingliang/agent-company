@@ -51,9 +51,10 @@ export function runVerifyCommand(cmd, cwd, timeoutMs = 60000) {
       { cwd: cwd || process.cwd(), env: cleanEnv, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout, stderr) => {
         const combined = [stdout || "", stderr || ""].filter(Boolean).join("\n").trim();
-        const clipped = combined.length > 1500 ? combined.slice(-1500) : combined;
+        const omittedChars = combined.length > 4000 ? combined.length - 4000 : 0;
+        const clipped = omittedChars > 0 ? combined.slice(-4000) : combined;
         if (!err) {
-          resolve({ ok: true, code: 0, output: clipped });
+          resolve({ ok: true, code: 0, output: clipped, ...(omittedChars ? { omittedChars } : {}) });
           return;
         }
         const code = typeof err.code === "number" ? err.code : 1;
@@ -61,6 +62,7 @@ export function runVerifyCommand(cmd, cwd, timeoutMs = 60000) {
           ok: false,
           code,
           output: clipped || err.message || `Command exited with code ${code}`,
+          ...(omittedChars ? { omittedChars } : {}),
         });
       }
     );
@@ -131,7 +133,12 @@ async function finalizeWithVerify(
   }
 
   if (!verifyRes.ok) {
-    const errMsg = `显式验收失败 (cmd=${cleanVerify}, exit=${verifyRes.code}): ${verifyRes.output.slice(0, 800)}`;
+    const rawOutput = String(verifyRes.output ?? "");
+    const omitted = Number(verifyRes.omittedChars || 0) || Math.max(0, rawOutput.length - 4000);
+    const outputTail = omitted > 0
+      ? `…（已省略前 ${omitted} 字）…\n${rawOutput.slice(-4000)}`
+      : rawOutput;
+    const errMsg = `显式验收失败 (cmd=${cleanVerify}, exit=${verifyRes.code}): ${outputTail}`;
     orch.db.addRunEvent(finalOut.runId, toRole, "verify_failed", errMsg);
     orch.db.updateTask(childTask.id, {
       status: TASK_STATUS.FAILED,
@@ -241,9 +248,9 @@ export function loadRefFileAnchors(refFiles = [], {
   paths = null,
   companyConfig = null,
   sectionTitle = "## 原始参考锚点（--ref-file，严禁偏离原分支不变量或臆测）",
-  maxFiles = 5,
-  perFileBytes = 12 * 1024,
-  totalBytes = 32 * 1024,
+  maxFiles = 10,
+  perFileBytes = 64 * 1024,
+  totalBytes = 192 * 1024,
 } = {}) {
   const sections = new Map();
   const truncatedFiles = [];

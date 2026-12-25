@@ -36,13 +36,11 @@ export function mergeLegacyRoleDocs(charter = "", sop = "") {
   return hasCharter && hasSop ? `## 岗位职责\n\n${charter}\n\n## 工作规范\n\n${sop}` : hasCharter || hasSop;
 }
 
-function readOptional(file) {
-  try {
-    return fs.readFileSync(file, "utf8");
-  } catch (error) {
-    if (error.code === "ENOENT") return undefined;
-    throw error;
-  }
+function readOptionalRegularFile(file) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  if (!stat.isFile()) return undefined;
+  return fs.readFileSync(file, "utf8");
 }
 
 function workspaceAgentsPath(companyDir, id) {
@@ -92,8 +90,30 @@ export class RoleRegistry extends EventEmitter {
     if (typeof raw.id !== "string" || !/^[a-z0-9-]+$/.test(raw.id)) throw new Error("非法岗位 ID");
     const { workspaceScope: _unusedScope, ...guard } = guardrails || {};
     const agentsPath = workspaceAgentsPath(this.companyDir, raw.id);
-    const workspaceDocs = readOptional(agentsPath);
-    const agentsMd = workspaceDocs ?? mergeLegacyRoleDocs(...legacyDocs.map(name => readOptional(path.join(roleDir, name))));
+    const workspaceDocs = readOptionalRegularFile(agentsPath);
+    const roleAgentsFile = path.join(roleDir, "AGENTS.md");
+    let agentsMd = workspaceDocs;
+    let agentsSource = "workspace";
+    if (workspaceDocs === undefined || !workspaceDocs.trim()) {
+      const roleAgentsDocs = readOptionalRegularFile(roleAgentsFile);
+      const legacyDocsMerged = mergeLegacyRoleDocs(...legacyDocs.map(name => readOptionalRegularFile(path.join(roleDir, name))));
+      if (roleAgentsDocs?.trim()) {
+        if (workspaceDocs !== undefined) {
+          console.warn(`[RoleRegistry] 岗位 ${raw.id} 的 ${agentsPath} 为空或仅含空白，已回退加载 ${roleAgentsFile}`);
+        }
+        agentsMd = roleAgentsDocs;
+        agentsSource = "role-dir";
+      } else if (legacyDocsMerged.trim()) {
+        if (workspaceDocs !== undefined) {
+          console.warn(`[RoleRegistry] 岗位 ${raw.id} 的 ${agentsPath} 为空或仅含空白，已回退加载 ${roleDir} 下的 legacy 规范`);
+        }
+        agentsMd = legacyDocsMerged;
+        agentsSource = "legacy";
+      } else if (workspaceDocs === undefined) {
+        agentsMd = "";
+        agentsSource = "legacy";
+      }
+    }
     const domainRefs = readDomainRefs(rawRefs);
     const role = {
       ...raw,
@@ -105,7 +125,7 @@ export class RoleRegistry extends EventEmitter {
       maxConcurrency: readConcurrency(raw.maxConcurrency),
       agentsMd,
       agentsPath,
-      agentsSource: workspaceDocs === undefined ? "legacy" : "workspace",
+      agentsSource,
       _dir: roleDir,
       _loadedAt: new Date().toISOString(),
     };
@@ -222,7 +242,7 @@ export class RoleRegistry extends EventEmitter {
     const file = workspaceAgentsPath(this.companyDir, spec.id);
     const docs = agentsMd !== undefined ? agentsMd
       : charter !== undefined || sop !== undefined ? mergeLegacyRoleDocs(charter, sop)
-      : readOptional(file) ?? this.get(spec.id)?.agentsMd ?? "";
+      : readOptionalRegularFile(file) ?? this.get(spec.id)?.agentsMd ?? "";
     if (typeof docs !== "string") throw new Error("AGENTS.md 正文必须为字符串");
     const tier = spec.id === "ceo" ? 1 : Number(meta.tier ?? 3);
     const previousAuthority = this.get(spec.id)?.authority;
@@ -299,7 +319,7 @@ export class RoleRegistry extends EventEmitter {
       triggers: Array.isArray(meta.triggers) ? meta.triggers.map((t) => ({ ...t })) : [],
     };
 
-    if (readOptional(file) !== docs) writeAgents(file, docs);
+    if (readOptionalRegularFile(file) !== docs) writeAgents(file, docs);
     fs.mkdirSync(roleDir, { recursive: true });
     fs.writeFileSync(path.join(roleDir, "role.json"), JSON.stringify(normalized, null, 2) + "\n", "utf8");
     removeLegacyDocs(roleDir);
@@ -311,7 +331,7 @@ export class RoleRegistry extends EventEmitter {
   migrateRoleDocs() {
     const roles = this.list();
     for (const role of roles) {
-      if (role.agentsSource === "legacy") writeAgents(role.agentsPath, role.agentsMd);
+      if (role.agentsSource === "legacy" || role.agentsSource === "role-dir") writeAgents(role.agentsPath, role.agentsMd);
       removeLegacyDocs(role._dir);
     }
     this.loadAll();
