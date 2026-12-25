@@ -236,6 +236,7 @@ export async function sendOwnerMessageToRole(orch, roleId, text, { sessionId = n
       roleId,
       sessionId: platformSessionId,
       prompt: `老板消息/指令：\n${promptText}${inboxHint}${ceo ? "" : "\n\n当前为老板直接对话，请直接答复老板并在本轮收口，结果自动回到本岗位直连窗口。禁止调用 co report 或 co decide。"}`,
+      skillText: promptText,
       taskId: task.id,
       triggerType: "owner_chat",
       cwd,

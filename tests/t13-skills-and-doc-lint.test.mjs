@@ -10,6 +10,7 @@ import { buildRoleSystemPrompt } from "../src/execution/prompt-builder.mjs";
 import {
   loadOnDemandSkillContext,
   loadProgressiveSkillsIndex,
+  loadPromptSkillsIndex,
   loadSkillCatalog,
   matchSkillsForText,
 } from "../src/execution/skills-loader.mjs";
@@ -443,4 +444,70 @@ test("T13-4. CLI `co doc-lint` supports company overlay, files, stdin, --externa
   assert.equal(extOut.ok, true);
   assert.deepEqual(extOut.args, ["--flag", "42"]);
   assert.equal(extOut.hq, dir);
+});
+
+test("T13-7. Full 13-skill index, untruncated dual-card mount, owner_chat skill mount (skillText), and arch_missing_diagram warning", async (t) => {
+  const { dir, write, app } = setupCompany(t, { startApp: true });
+  const skills = [
+    "baas-eval-compare", "chatdb-readonly", "comm-timing-attribution", "console-auth-storm-triage",
+    "console-serving-yaml", "feishu-doc-and-meeting", "grafana-readonly", "m5-kernel-optimization",
+    "pi-model-acceptance", "quant-backend-audit", "s5000-pod-lifecycle", "smg-multirepo-verify",
+    "writing-human-docs",
+  ];
+  for (const name of skills) {
+    if (name === "feishu-doc-and-meeting") {
+      write(`skills/${name}/SKILL.md`, `---\nname: ${name}\ndescription: 修改飞书文档\ntriggers: [飞书文档, 正式方案]\n---\n${"规范正文".repeat(520)}\n尾部硬红线检查`);
+    } else if (name === "writing-human-docs") {
+      write(`skills/${name}/SKILL.md`, `---\nname: ${name}\ndescription: 写给人看的飞书文档\ntriggers: [飞书文档, 正式方案]\n---\n${"人读规范".repeat(400)}\n尾部发布前自检`);
+    } else {
+      write(`skills/${name}/SKILL.md`, `---\nname: ${name}\ndescription: ${name} 用途说明\ntriggers: [${name}]\n---\nbody`);
+    }
+  }
+
+  // 1) loadPromptSkillsIndex keeps all 13 skills visible including writing-human-docs
+  const idx = loadPromptSkillsIndex(dir);
+  assert.ok(idx.includes("writing-human-docs"), idx);
+  assert.ok(idx.includes("smg-multirepo-verify"), idx);
+  assert.doesNotMatch(idx, /已省略/);
+
+  // 2) Dual-card on-demand mount preserves trailing checklists/red-lines untruncated
+  const mounted = loadOnDemandSkillContext(dir, { text: "起草飞书文档正式方案" });
+  assert.equal(mounted.matched.length, 2);
+  assert.match(mounted.promptSection, /尾部硬红线检查/);
+  assert.match(mounted.promptSection, /尾部发布前自检/);
+  assert.doesNotMatch(mounted.promptSection, /完整规范见上述/);
+
+  // 3) owner_chat mounts skills from skillText and ignores inboxHint noise in prompt
+  app.registry.saveRole({ id: "ceo", name: "CEO", tier: 1, runtime: "mock", reportsTo: "owner" });
+  const capturedPrompts = [];
+  t.mock.method(app.orchestrator, "_enqueueRoleRun", async (opts) => {
+    capturedPrompts.push(opts.prompt);
+    return { text: "ok", runId: "run-test" };
+  });
+  await app.orchestrator.executeRoleRun({
+    roleId: "ceo",
+    prompt: "老板消息：\n你好\n\n（未读：飞书文档正式方案）",
+    skillText: "你好",
+    triggerType: "owner_chat",
+  });
+  await app.orchestrator.executeRoleRun({
+    roleId: "ceo",
+    prompt: "老板消息：\n请起草飞书文档正式方案",
+    skillText: "请起草飞书文档正式方案",
+    triggerType: "owner_chat",
+  });
+  assert.doesNotMatch(capturedPrompts[0], /本次任务按需挂载技能/);
+  assert.match(capturedPrompts[1], /本次任务按需挂载技能/);
+  assert.match(capturedPrompts[1], /writing-human-docs/);
+  assert.match(capturedPrompts[1], /feishu-doc-and-meeting/);
+
+  // 4) lintDoc emits non-blocking arch_missing_diagram warning pointing to exact line
+  const missing = lintDoc("# 方案\n\n## 总体架构\n\n纯文字描述。");
+  assert.equal(missing.ok, true);
+  assert.equal(missing.warnings.length, 1);
+  assert.equal(missing.warnings[0].rule, "arch_missing_diagram");
+  assert.equal(missing.warnings[0].line, 3);
+  assert.equal(lintDoc("# 方案\n\n## 总体架构\n\n<whiteboard token=\"x\"/>").warnings.length, 0);
+  assert.equal(lintDoc("# 方案\n\n## 总体架构\n\n```mermaid\nflowchart LR\nA-->B\n```").warnings.length, 0);
+  assert.equal(lintDoc("# 方案\n\n## 总体架构\n\n![架构图](arch.png)").warnings.length, 0);
 });

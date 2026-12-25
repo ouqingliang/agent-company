@@ -220,6 +220,19 @@ export function lintDoc(
     }
   }
 
+  if (nonWsChars > 0 && !/<whiteboard\b|```mermaid\b|!\[[^\]]*\]\(|<svg\b|data:image\//i.test(rawText)) {
+    const archIdx = lines.findIndex((line) => /^#{1,3}\s+.*(?:总体架构|系统架构|架构设计)/.test(line));
+    if (archIdx !== -1) {
+      warnings.push({
+        rule: "arch_missing_diagram",
+        severity: "warning",
+        line: archIdx + 1,
+        matches: [lines[archIdx].trim()],
+        message: "检测到架构章节，但正文未见飞书画板（<whiteboard>）、Mermaid 或图片；正式技术方案请配一张 ≤8 框的架构图",
+      });
+    }
+  }
+
   return {
     ok: errors.length === 0,
     nonWsChars,

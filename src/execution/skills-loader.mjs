@@ -188,7 +188,7 @@ export function loadProgressiveSkillsIndex(
 }
 
 export function loadPromptSkillsIndex(companyDir) {
-  return loadProgressiveSkillsIndex(companyDir, { maxChars: 750, maxEntryChars: 36, compact: true });
+  return loadProgressiveSkillsIndex(companyDir, { maxChars: 1200, maxEntryChars: 36, compact: true });
 }
 
 function escapeRegex(value) {
@@ -247,8 +247,8 @@ export function loadOnDemandSkillContext(
     text = "",
     actionTags = [],
     maxSkills = 3,
-    maxCharsPerSkill = 1100,
-    maxTotalChars = 2800,
+    maxCharsPerSkill = 2400,
+    maxTotalChars = 5200,
   } = {}
 ) {
   const matched = matchSkillsForText(companyDir, text, { actionTags, maxSkills });

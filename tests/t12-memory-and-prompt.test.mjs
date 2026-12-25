@@ -383,7 +383,7 @@ test("Batch A cold prompt shows eight complete skill rows without bodies and tol
   assert.doesNotMatch(bare, /可用技能索引|undefined.*分离/);
   const prompt = buildRoleSystemPrompt({ ...options, paths: { companyDir: dir } });
   const index = prompt.slice(prompt.indexOf("## 可用技能索引"), prompt.indexOf("项目原件见"));
-  assert.ok(index.length <= 750);
+  assert.ok(index.length <= 1200);
   assert.equal(index.split("\n").filter(line => line.startsWith("- ")).length, 8);
   assert.ok(names.every(name => index.includes(name)));
   assert.doesNotMatch(index, /已省略|禁止常驻的正文章节/);

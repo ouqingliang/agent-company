@@ -2254,12 +2254,12 @@ export class CompanyOrchestrator extends EventEmitter {
       : [];
     let effectivePrompt = opts.prompt;
     if (
-      actionTags.length > 0 &&
+      (actionTags.length > 0 || triggerType === "owner_chat") &&
       this.paths?.companyDir &&
       !String(effectivePrompt || "").includes("## 本次任务按需挂载技能")
     ) {
       const onDemand = loadOnDemandSkillContext(this.paths.companyDir, {
-        text: effectivePrompt,
+        text: opts.skillText ?? effectivePrompt,
         actionTags,
       }).promptSection;
       if (onDemand) effectivePrompt = `${effectivePrompt}\n\n${onDemand}`;
