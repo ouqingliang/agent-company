@@ -615,7 +615,7 @@ export async function handleEntityRoutes({
   if (directSessionPatch && req.method === "PATCH") {
     const sessionId = directSessionPatch[1];
     const resolved = resolveRoleForDirectSession(sessionId);
-    if (!resolved.role || !resolved.exists) {
+    if (!resolved.role) {
       sendJson(res, resolved.errorStatus || 404, { error: resolved.error || `Session not found: ${sessionId}` });
       return true;
     }

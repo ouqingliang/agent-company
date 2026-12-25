@@ -794,6 +794,17 @@ test("SMP-9 & SMP-10 (B-P1-4 & B-P1-5). No DB write before 403 auth; atomic comp
   assert.equal(denied.status, 403);
   assert.equal(app.db.getRoleSession(defId), null, "403 must never insert default session row");
 
+  // Direct composite PATCH on non-persisted default session: 403 zero-write, 404 unknown, 200 creates atomically
+  const deniedComp = await api("PATCH", `/api/sessions/${defId}`, { projectSlug: "proj-x", model: "gpt-6.1-terra" }, "worker-a");
+  assert.equal(deniedComp.status, 403);
+  assert.equal(app.db.getRoleSession(defId), null, "403 composite PATCH must never insert default session row");
+  const unknownComp = await api("PATCH", `/api/sessions/sess-no-such-id`, { title: "x" });
+  assert.equal(unknownComp.status, 404);
+  const okDefComp = await api("PATCH", `/api/sessions/${defId}`, { projectSlug: "proj-x", runtime: "codex", model: "gpt-6.1-terra", thinking: "low" });
+  assert.equal(okDefComp.status, 200);
+  assert.equal(app.db.getRoleSession(defId).project_slug, "proj-x");
+  assert.equal(app.db.getRoleSession(defId).model_id, "gpt-6.1-terra");
+
   // B-P1-5: composite PATCH with valid title + invalid model fails atomically (zero write, zero broadcast)
   const topic = app.orchestrator.createRoleTopicSession("ceo", { title: "原标题", modelRuntime: "codex", modelProvider: "openai-codex", modelId: "gpt-6.3-astra", modelThinking: "high" });
   let broadcasts = 0;
