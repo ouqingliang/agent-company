@@ -514,7 +514,7 @@ test("5. R1 fixes: ownerFacing defers on follow-up, failed batch does not steal 
   await orch.waitForDrain();
   assert.equal(ownerPushes.length, 0, "ownerFacing barrier must defer owner push when CEO spawns follow-up subtask");
 
-  // 5b) P1-2: Failed sibling batch must NOT steal single reply slot while another batch under same origin is still pending
+  // 5b) P1-2: Failed sibling batch must NOT steal single reply slot while another sibling barrier under same origin is still pending
   const origin = db.createTask({
     id: "origin-two-batches",
     title: "双批次父单",
@@ -524,10 +524,21 @@ test("5. R1 fixes: ownerFacing defers on follow-up, failed batch does not steal 
     callerSessionId: ceoSess.id,
     expectsCallback: true,
   });
-  const pendingChild = db.createTask({
+  const siblingBarrier = orch.createBarrier({
+    callerRole: "lead",
+    callerSessionId: orch.db.ensureDefaultRoleSession("lead").id,
+    parentTaskId: origin.id,
+    title: "仍在途的第二批次",
+    triggerMode: BARRIER_TRIGGER_MODE.ALL_SETTLED,
+    expectedCount: 1,
+    sealed: true,
+    notifyOwner: false,
+  });
+  const siblingTask = db.createTask({
     id: "pending-child-b2",
     parentId: origin.id,
-    title: "仍在途的另一批",
+    barrierId: siblingBarrier.id,
+    title: "第二批子任务",
     description: "still running",
     createdBy: "lead",
     assignedTo: "eng-b",
@@ -540,11 +551,29 @@ test("5. R1 fixes: ownerFacing defers on follow-up, failed batch does not steal 
     text: "第一批提前失败",
   });
   assert.equal(failedAttempt.delivered, false);
-  assert.equal(failedAttempt.deferred, true, "failed reply must defer while sibling subtask is still pending");
+  assert.equal(failedAttempt.deferred, true, "failed reply must defer while sibling barrier is still pending");
   assert.equal(db.getTask(origin.id).upstream_reported_at, null, "reply slot must not be stolen early");
 
-  // Finish the sibling and deliver the complete final reply
-  db.updateTask(pendingChild.id, { status: TASK_STATUS.DONE, resultSummary: "done" });
+  // Complete sibling barrier and verify the original task now delivers its final reply exactly once
+  db.updateTask(siblingTask.id, { status: TASK_STATUS.DONE, resultSummary: "done" });
+  db.updateBarrier(siblingBarrier.id, { status: "completed", completedAt: db.now() });
+  const originFinal = await deliverUnifiedReply(orch, {
+    originTask: origin,
+    roleId: "lead",
+    status: TASK_STATUS.DONE,
+    text: "双批次全部收口最终正文",
+  });
+  assert.equal(originFinal.delivered, true, "origin must deliver once sibling barrier completes");
+  assert.equal(db.getTask(origin.id).result_summary, "双批次全部收口最终正文");
+  assert.ok(db.getTask(origin.id).upstream_reported_at);
+  const dupAttempt = await deliverUnifiedReply(orch, {
+    originTask: origin,
+    roleId: "lead",
+    status: TASK_STATUS.DONE,
+    text: "重复交卷应被忽略",
+  });
+  assert.equal(dupAttempt.delivered, false);
+  assert.equal(dupAttempt.duplicate, true);
   const finalText = "完整最终答卷：" + "X".repeat(1500) + "-TAIL-MARKER";
   const parentBatch = orch.createBarrier({
     callerRole: "ceo",
@@ -580,5 +609,38 @@ test("5. R1 fixes: ownerFacing defers on follow-up, failed batch does not steal 
   assert.equal(structured.length, 1);
   assert.ok(structured[0].summary.endsWith("-TAIL-MARKER"), "parent batch structured summary must retain full tail");
   assert.equal(structured[0].summary.length, finalText.length);
+
+  // List view slimTask still caps result_summary at 160 chars
+  const { slimTask } = await import("../src/domain/task-view.mjs");
+  const slimmed = slimTask(db.getTask(nestedOrigin.id));
+  assert.ok(slimmed.result_summary.length <= 160, "slimTask must keep list preview <= 160 chars");
+
+  // 5d) P1-4: Late-finishing initial executeRoleRun does NOT overwrite upstream_reported_at task
+  const lateTask = db.createTask({
+    id: "late-finish-origin",
+    title: "晚结束首轮任务",
+    description: "already reported",
+    createdBy: "ceo",
+    assignedTo: "lead",
+    callerSessionId: ceoSess.id,
+    expectsCallback: true,
+  });
+  db.tryClaimUpstreamReport(lateTask.id);
+  db.updateTask(lateTask.id, { status: TASK_STATUS.FAILED, resultSummary: "最终失败结论-不可覆写" });
+  const lateBefore = db.getTask(lateTask.id);
+  assert.equal(lateBefore.status, TASK_STATUS.FAILED);
+  assert.ok(lateBefore.upstream_reported_at);
+  await origExec({
+    roleId: "lead",
+    sessionId: orch.db.ensureDefaultRoleSession("lead").id,
+    prompt: "late finish turn",
+    taskId: lateTask.id,
+    triggerType: "delegation",
+    newSession: false,
+    depth: 1,
+  });
+  const lateAfter = db.getTask(lateTask.id);
+  assert.equal(lateAfter.status, TASK_STATUS.FAILED, "late executeRoleRun must not flip FAILED back to DONE");
+  assert.equal(lateAfter.result_summary, "最终失败结论-不可覆写", "late executeRoleRun must not overwrite final summary");
   await orch.waitForDrain();
 });
