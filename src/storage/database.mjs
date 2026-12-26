@@ -66,6 +66,7 @@ export class CompanyDatabase {
         verify_cmd TEXT DEFAULT '',
         independent INTEGER NOT NULL DEFAULT 0,
         expects_callback INTEGER NOT NULL DEFAULT 0,
+        upstream_reported_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -74,6 +75,8 @@ export class CompanyDatabase {
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
         caller_role TEXT NOT NULL,
+        caller_session_id TEXT,
+        parent_task_id TEXT,
         objective_id TEXT,
         trigger_mode TEXT NOT NULL DEFAULT 'all_or_any_fail',
         expected_count INTEGER NOT NULL DEFAULT 0,
@@ -302,6 +305,7 @@ export class CompanyDatabase {
       ["resource_locks_json", "TEXT DEFAULT '[]'"],
       ["independent", "INTEGER NOT NULL DEFAULT 0"],
       ["expects_callback", "INTEGER NOT NULL DEFAULT 0"],
+      ["upstream_reported_at", "TEXT"],
     ]) {
       if (!cols.has(col)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${col} ${type}`);
     }
@@ -325,6 +329,9 @@ export class CompanyDatabase {
     const barrierCols = new Set(this.db.prepare("PRAGMA table_info(delegation_barriers)").all().map((c) => c.name));
     if (!barrierCols.has("caller_session_id")) {
       this.db.exec("ALTER TABLE delegation_barriers ADD COLUMN caller_session_id TEXT");
+    }
+    if (!barrierCols.has("parent_task_id")) {
+      this.db.exec("ALTER TABLE delegation_barriers ADD COLUMN parent_task_id TEXT");
     }
     const hadEmpCtxHash = this.db.prepare("PRAGMA table_info(employee_sessions)").all().some(c => c.name === "context_hash");
     if (!hadEmpCtxHash) {
@@ -352,6 +359,7 @@ export class CompanyDatabase {
       CREATE INDEX IF NOT EXISTS idx_tasks_caller_session ON tasks(caller_session_id);
       CREATE INDEX IF NOT EXISTS idx_tasks_target_session ON tasks(target_session_id);
       CREATE INDEX IF NOT EXISTS idx_tasks_created_by_status ON tasks(created_by, status);
+      CREATE INDEX IF NOT EXISTS idx_barriers_parent_task ON delegation_barriers(parent_task_id);
       CREATE INDEX IF NOT EXISTS idx_role_sessions_project ON role_sessions(project_slug, role_id, status);
     `);
 
@@ -561,6 +569,15 @@ export class CompanyDatabase {
       ) LIMIT 1`).get(parentTaskId, sinceIso, sinceIso));
   }
 
+  tryClaimUpstreamReport(taskId) {
+    if (!taskId) return false;
+    const ts = this.now();
+    const res = this.db
+      .prepare("UPDATE tasks SET upstream_reported_at = ?, updated_at = ? WHERE id = ? AND upstream_reported_at IS NULL")
+      .run(ts, ts, taskId);
+    return Number(res.changes || 0) === 1;
+  }
+
   updateTask(id, patch) {
     const existing = this.getTask(id);
     if (!existing) return null;
@@ -617,6 +634,7 @@ export class CompanyDatabase {
     title,
     callerRole = "ceo",
     callerSessionId = null,
+    parentTaskId = null,
     objectiveId = null,
     triggerMode = "all_or_any_fail",
     expectedCount = 0,
@@ -630,14 +648,15 @@ export class CompanyDatabase {
     this.db
       .prepare(
         `INSERT INTO delegation_barriers
-         (id, title, caller_role, caller_session_id, objective_id, trigger_mode, expected_count, sealed, notify_owner, status, trigger_reason, summary, results_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '[]', ?, ?)`
+         (id, title, caller_role, caller_session_id, parent_task_id, objective_id, trigger_mode, expected_count, sealed, notify_owner, status, trigger_reason, summary, results_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '[]', ?, ?)`
       )
       .run(
         id,
         title || "多部门并行批次",
         callerRole,
         callerSessionId || null,
+        parentTaskId || null,
         objectiveId,
         triggerMode,
         exp,
@@ -648,6 +667,14 @@ export class CompanyDatabase {
         ts
       );
     return this.getBarrier(id);
+  }
+
+  listBarriersByParentTask(parentTaskId) {
+    if (!parentTaskId) return [];
+    const rows = this.db
+      .prepare("SELECT * FROM delegation_barriers WHERE parent_task_id = ? ORDER BY created_at ASC, id ASC")
+      .all(parentTaskId);
+    return rows.map((r) => this._hydrateBarrier(r));
   }
 
   getBarrier(id) {

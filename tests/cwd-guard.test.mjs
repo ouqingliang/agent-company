@@ -196,7 +196,7 @@ test("directory loss after successful work falls back, while a valid callback st
   assert.equal(app.db.listRunsByTask(recovered.id)[0].trigger_type,"async_delegate_callback");
   assert.deepEqual(calls().map(c => c.role),["lead","ceo"]);
   assertFallback(calls()[1],lost,path.join(dir,"ceo-workspace"));
-  assert.equal(app.db.listCeoInbox().find(i => i.task_id===taskId).status,"processed");
+  assert.equal(app.db.listCeoInbox().find(i => i.task_id===taskId),undefined);
 
   const ok = await delegate("valid callback",{cwd:valid});
   assert.equal(ok.status,200);
@@ -207,7 +207,7 @@ test("directory loss after successful work falls back, while a valid callback st
   assert.equal(app.db.listRunsByTask(review.id)[0].trigger_type,"async_delegate_callback");
   assert.deepEqual(calls().slice(2).map(c => [c.role,c.cwd]),[["lead",valid],["ceo",valid]]);
   assert.doesNotMatch(calls().at(-1).input,/原任务工作目录已清理或失效/);
-  assert.equal(app.db.listCeoInbox().find(i => i.task_id===okId).status,"processed");
+  assert.equal(app.db.listCeoInbox().find(i => i.task_id===okId),undefined);
 });
 
 test("queued callback passes the recovered directory to inline delegation and synthesis", async t => {
@@ -237,7 +237,7 @@ test("queued callback passes the recovered directory to inline delegation and sy
     assertFallback(calls()[2],lost,fallback);
     assert.ok(calls()[4].input.includes("finished in "+fallback));
     assert.equal(app.db.getTask(review.id).result_summary,"fixture synthesis");
-    assert.equal(app.db.listCeoInbox().find(i => i.task_id===taskId).status,"processed");
+    assert.equal(app.db.listCeoInbox().find(i => i.task_id===taskId),undefined);
     assert.deepEqual([orch.getEmployeeState("ceo").status,orch.getEmployeeState("ceo").consecutiveErrors],["idle",0]);
   } finally { orch.abortRoleRun("ceo"); await blocking; await orch.waitForDrain(); }
 });

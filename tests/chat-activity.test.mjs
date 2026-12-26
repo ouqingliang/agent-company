@@ -201,7 +201,7 @@ test("a CEO steer reuses the failure receipt and wakes only its originating topi
   assert.equal(runs.filter(r => db.getTask(r.task_id).parent_id === job.taskId).length, 1);
   const failed = db.listRunsByRole("lead").find(r => r.trigger_type === "steer");
   const inbox = db.listCeoInbox();
-  assert.deepEqual(inbox.map(i => i.status), ["processed", "processed"]);
+  assert.deepEqual(inbox.map(i => i.status), ["processed"]);
   const receipt = inbox.find(i => i.title.startsWith("[纠偏失败]"));
   assert.ok(receipt.summary.includes(failed.id));
   assert.match(receipt.summary, /Simulated worker failure/);

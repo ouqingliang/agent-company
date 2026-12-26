@@ -615,6 +615,7 @@ try {
       const out = await req("POST", "/api/barriers", {
         callerRole: CALLER,
         callerSessionId: CALLER_SESSION,
+        parentTaskId: PARENT_TASK,
         title,
         triggerMode: flags.mode || undefined,
         expectedCount: flags.count ? Number(flags.count) : 0,

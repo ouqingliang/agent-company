@@ -35,11 +35,13 @@ import {
   buildDelegationPrompt,
   delegateTask,
   handleInlineDelegations,
+  isCallbackReviewTask,
   startAsyncDelegation,
   TERMINAL_SUMMARY_PREFIX_RE,
   validateDelegationPermission,
   wakeDelegationCaller,
 } from "./delegation.mjs";
+export { isCallbackReviewTask };
 import { runAutonomousTask, runCeoDailyBriefing, sendOwnerMessageToCeo, triageCeoUrgentItem } from "./ceo-ops.mjs";
 
 export function uid(prefix) {
@@ -74,16 +76,6 @@ export function resolveEffectiveRoleForSession(role, session) {
     model: modelId !== null && modelId !== undefined ? String(modelId).trim() : "",
     thinking: modelThinking !== null && modelThinking !== undefined ? String(modelThinking).trim() : "",
   };
-}
-
-export function isCallbackReviewTask(task) {
-  if (!task) return false;
-  const title = String(task.title || "");
-  return (
-    title.startsWith("[异步回推审阅]") ||
-    title.startsWith("[流式审阅") ||
-    title.startsWith("[批次聚合汇报]")
-  );
 }
 
 export function isIndependentTask(task) {
@@ -2779,11 +2771,14 @@ export class CompanyOrchestrator extends EventEmitter {
                 });
               }
               if (opts.taskId && !opts.skipMarkTaskDone) {
-                this.db.updateTask(opts.taskId, {
-                  status: TASK_STATUS.DONE,
-                  resultSummary: cleanText.slice(0, 1200),
-                });
-                this.broadcast("task_updated", this.db.getTask(opts.taskId));
+                const currentTask = this.db.getTask(opts.taskId);
+                if (!currentTask?.upstream_reported_at) {
+                  this.db.updateTask(opts.taskId, {
+                    status: TASK_STATUS.DONE,
+                    resultSummary: cleanText.slice(0, 1200),
+                  });
+                  this.broadcast("task_updated", this.db.getTask(opts.taskId));
+                }
                 this._checkOrphanSubtasksOnDone({
                   taskId: opts.taskId,
                   roleId: opts.roleId,
@@ -3494,8 +3489,11 @@ export class CompanyOrchestrator extends EventEmitter {
       }
 
       if (taskId && !skipMarkTaskDone) {
-        this.db.updateTask(taskId, { status: TASK_STATUS.DONE, resultSummary: finalOutput.slice(0, 1200) });
-        this.broadcast("task_updated", this.db.getTask(taskId));
+        const currentTask = this.db.getTask(taskId);
+        if (!currentTask?.upstream_reported_at) {
+          this.db.updateTask(taskId, { status: TASK_STATUS.DONE, resultSummary: finalOutput.slice(0, 1200) });
+          this.broadcast("task_updated", this.db.getTask(taskId));
+        }
         this._checkOrphanSubtasksOnDone({ taskId, roleId, runId, ownerFacing });
       }
 

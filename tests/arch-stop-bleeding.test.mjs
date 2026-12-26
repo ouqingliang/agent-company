@@ -287,18 +287,20 @@ test("Fix 4: Stale callback interception, cwd-normalized coalescing, and soft-in
   assert.equal(db.getCeoInboxItem(inbox1.id).status, "processed");
   assert.ok(db.listRunTraceEvents("run-child-1").some((e) => e.event_type === "callback_skipped"));
 
-  // Pre-completed parent finished strictly before child creation -> also skipped
+  // Pre-completed parent (status='done' while waiting for async child) is NOT stale;
+  // replay after upstream_reported_at IS skipped cleanly.
   const oldDoneParent = db.createTask({
-    id: "task-parent-old-done", title: "过期已完成主单", description: "done", createdBy: "owner", assignedTo: "ceo",
+    id: "task-parent-old-done", title: "等待子任务的已完成回合主单", description: "done", createdBy: "owner", assignedTo: "ceo",
   });
-  db.updateTask(oldDoneParent.id, { status: TASK_STATUS.DONE, resultSummary: "已完结" });
+  db.updateTask(oldDoneParent.id, { status: TASK_STATUS.DONE, resultSummary: "已派下去" });
   db.db.prepare("UPDATE tasks SET updated_at = '2026-01-01T00:00:00.000Z' WHERE id = ?").run(oldDoneParent.id);
   const childOfOldDone = db.createTask({
     id: "task-child-stale-2", parentId: oldDoneParent.id, title: "子单2", description: "child", createdBy: "ceo", assignedTo: "ops-lead",
   });
+  db.tryClaimUpstreamReport(childOfOldDone.id);
   const skipped2 = await wakeDelegationCaller(orch, {
     callerRoleId: "ceo", toRole: "ops-lead", task: childOfOldDone, cwd: companyDir, depth: 0,
-    status: TASK_STATUS.DONE, summary: "过期回报",
+    status: TASK_STATUS.DONE, summary: "重复回报",
   });
   assert.equal(skipped2.skippedStale, true);
   assert.equal(db.listChildTasks(childOfOldDone.id).length, 0);

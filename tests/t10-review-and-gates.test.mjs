@@ -751,7 +751,8 @@ test("T10-8c. Restart during a legacy single or current batch rewrite delivers a
       const reports = () => next.db.listMessages("ceo").filter(m => m.kind === "report");
       const [source] = next.db.listCeoInbox().filter(i => i.from_role === "lead");
       const [pending] = next.db.listPendingCeoReports();
-      assert.equal(source.status, "unread");
+      if (!batch) assert.equal(source.status, "unread");
+      else assert.equal(source, undefined);
       assert.equal(reports().length, 0);
       const interruptedIds = next.db.listTasks().filter(task => task.result_summary?.startsWith("因服务重启中断")).map(task => task.id);
       const recovered = await recover();
@@ -761,7 +762,7 @@ test("T10-8c. Restart during a legacy single or current batch rewrite delivers a
       assert.equal(report.task_id, pending.taskId);
       assert.equal(report.objective_id, null);
       assert.ok(validateCeoReportContent(report.content, { paths }).ok);
-      assert.equal(next.db.getCeoInboxItem(source.id).status, "processed");
+      if (source) assert.equal(next.db.getCeoInboxItem(source.id).status, "processed");
       assert.deepEqual(next.db.listPendingCeoReports(), []);
       if (batch) {
         assert.equal(next.db.getBarrier(pending.barrierId).owner_message_id, report.id);
@@ -1706,8 +1707,8 @@ test("T10-25. co report propagates taskId across callbacks, CEO chat/ops, and li
   const review = t.mock.method(orch, "executeRoleRun", async opts => {
     const result = await origExec(opts);
     if (opts.triggerType === "async_delegate_callback") {
-      assert.match(opts.prompt, /内部审阅回调.*不会自动推送老板.*派单闭环.*阶段性真结果.*co report/);
-      assert.doesNotMatch(opts.prompt, /co decide/);
+      assert.match(opts.prompt, /请核实并收口；中途进展才用 co report --progress/);
+      assert.doesNotMatch(opts.prompt, /内部审阅回调|需要上报的事项请同步直属上级|co decide/);
       await reportViaCli("正式验收结论已通过", opts.taskId, "阶段结论");
     }
     return result;
@@ -1719,7 +1720,7 @@ test("T10-25. co report propagates taskId across callbacks, CEO chat/ops, and li
   assert.equal(reports.length, 1);
   assert.match(reports[0].content, /阶段结论[\s\S]*正式验收结论已通过/);
   assert.equal(app.db.getTask(reports[0].task_id).parent_id, source.taskId);
-  assert.equal(app.db.listCeoInbox().find(item => item.task_id === source.taskId)?.status, "processed");
+  assert.equal(app.db.listCeoInbox().find(item => item.task_id === source.taskId), undefined);
   assert.deepEqual(sseMessages.map(m => m.id), [reports[0].id]);
 
   // 2) 主对话 / 紧急研判 / 日报：轮内调用 co report 时，只发一条，保留原有返回值与收件箱核销
@@ -1858,7 +1859,7 @@ readline.createInterface({ input: process.stdin }).on("line", (raw) => {
       assert.equal(b.status, "completed");
       assert.equal(b.owner_message_id, msgA.id);
       assert.equal(b.review_task_id, msgA.task_id);
-      assert.deepEqual(liveFix.app.db.listCeoInbox().map((i) => i.status), ["processed"]);
+      assert.deepEqual(liveFix.app.db.listCeoInbox(), []);
     }
   }
   } finally {

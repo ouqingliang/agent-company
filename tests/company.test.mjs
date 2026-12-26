@@ -529,7 +529,7 @@ test("12. Async Delegation: instant queued response, background persistence, CEO
     assert.equal(wakeRes.async, true);
     await app.orchestrator.waitForDrain();
     assert.equal(app.db.listMessages("ceo").length, beforeCeoMsgs);
-    assert.equal(app.db.listCeoInbox().find(item => item.task_id === wakeRes.taskId)?.status, "processed");
+    assert.equal(app.db.listCeoInbox().find(item => item.task_id === wakeRes.taskId), undefined);
     assert.ok(app.db.listRunsByRole("ceo").some(run => run.trigger_type === "async_delegate_callback"));
 
     // CEO delegation defaults to async+wake unless sync: true is explicitly requested

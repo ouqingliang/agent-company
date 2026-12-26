@@ -244,7 +244,7 @@ export function buildRoleSystemPrompt({
 ${STEER_RULE}`,
     manager && "co schedule 自定时回检，co inbox 核销，co role reset 后用 co org 核验。",
     auth.canManageOrg && `co role hire/update/delete 管编制${ceo ? "" : `（tier: 3、reportsTo: "${role.id}"）`}。`,
-    ceo && `仅真正需要决策者拍板的重大改动才用 co decide（用人话讲清前因后果、选项差异与风险，禁堆哈希/路径）；co report 只给${policy.ownerTitle}说大白话主干结论与动作（底层细节留原件链接，硬上限 ${reportMaxChars} 字/${reportMaxLines} 行）。`,
+    ceo && `仅真正需要决策者拍板的重大改动才用 co decide（用人话讲清前因后果、选项差异与风险，禁堆哈希/路径）；最终答复直接写出正文自动回传，中途进展才用 co report --progress（给${policy.ownerTitle}说大白话主干结论与动作，底层细节留原件链接，硬上限 ${reportMaxChars} 字/${reportMaxLines} 行）。`,
     auth.canGitPush && "co sync 可做双仓同步，co self-upgrade 按权限门禁。",
     "参数查 co <命令> --help。",
   ].filter(Boolean).join("\n");

@@ -1,12 +1,24 @@
 import { recordActivity, recordRequest } from "./chat-activity.mjs";
 import { BARRIER_STATUS, BARRIER_TRIGGER_MODE, TASK_STATUS } from "../domain/types.mjs";
-import { delegationSoftTimeout, loadRefFileAnchors, normalizeResourceLocks, normalizeTaskTier, resolveDelegationCwd, validateDelegationCwd } from "./delegation.mjs";
+import {
+  delegationSoftTimeout,
+  deliverUnifiedReply,
+  hasPendingSubtasksForOrigin,
+  isEligibleOriginForReply,
+  loadRefFileAnchors,
+  normalizeResourceLocks,
+  normalizeTaskTier,
+  resolveDelegationCwd,
+  resolveOriginTaskForTurn,
+  validateDelegationCwd,
+} from "./delegation.mjs";
 
 export function createBarrier(
   orch,
   {
     callerRole = "ceo",
     callerSessionId = null,
+    parentTaskId = null,
     title = "多部门并行批次",
     triggerMode = BARRIER_TRIGGER_MODE.ALL_OR_ANY_FAIL,
     expectedCount = 0,
@@ -27,6 +39,7 @@ export function createBarrier(
     title: String(title || "多部门并行批次").trim(),
     callerRole,
     callerSessionId: callerSessionId || null,
+    parentTaskId: parentTaskId || null,
     triggerMode,
     expectedCount,
     sealed,
@@ -135,6 +148,7 @@ export async function delegateBatch(
   const barrier = createBarrier(orch, {
     callerRole: fromRole,
     callerSessionId: callerSessionId || null,
+    parentTaskId: parentTaskId || null,
     title: batchTitle,
     triggerMode,
     expectedCount: normalized.length,
@@ -223,7 +237,10 @@ export function buildBarrierStructuredResults(orch, barrierId) {
       status: t.status,
       ok: t.status === TASK_STATUS.DONE,
       durationMs: latestRun?.duration_ms || 0,
-      summary: outputText || t.result_summary || (errorText ? `Error: ${errorText}` : ""),
+      summary:
+        t.upstream_reported_at && t.result_summary
+          ? t.result_summary
+          : outputText || t.result_summary || (errorText ? `Error: ${errorText}` : ""),
       error: t.status === TASK_STATUS.FAILED ? errorText || t.result_summary || "执行失败" : "",
       urgent: Boolean(urgent),
       urgentTitle: urgent?.title || "",
@@ -247,7 +264,20 @@ export async function evaluateBarrier(orch, barrierId, { settledTaskId = null, u
     return { triggered: false, alreadyTriggered: true };
   }
 
-  const { total, expected, done, failed } = barrier.counts;
+  const barrierTasks = orch.db.listTasksByBarrier(barrierId);
+  const total = barrierTasks.length;
+  const expected = Number(barrier.expected_count || 0);
+  let done = 0;
+  let failed = 0;
+  for (const t of barrierTasks) {
+    if (t.status === TASK_STATUS.FAILED) {
+      failed += 1;
+    } else if (t.status === TASK_STATUS.DONE) {
+      if (!hasPendingSubtasksForOrigin(orch, t.id, { roleId: t.assigned_to })) {
+        done += 1;
+      }
+    }
+  }
   const isCompleteSet =
     total > 0 && ((barrier.sealed && (expected <= 0 || total >= expected)) || (expected > 0 && total >= expected));
 
@@ -530,6 +560,7 @@ export async function wakeBarrierCaller(orch, { barrier, triggerReason, structur
 
     reviewTask = orch.db.createTask({
       id: orch._uid("task"),
+      parentId: barrier.parent_task_id || null,
       title: `[批次聚合汇报] ${barrier.title}`,
       description: `Barrier ${barrier.id} (${triggerReason}) | 完成 ${doneCount} / 失败 ${failedCount} / 在途 ${inFlightCount}`,
       createdBy: "barrier",
@@ -544,7 +575,13 @@ export async function wakeBarrierCaller(orch, { barrier, triggerReason, structur
     recordActivity(orch, { action: "batch_callback", sender: "barrier", recipient: callerRoleId,
       toSession: barrier.caller_session_id, parentId: structuredResults[0]?.taskId, taskId: reviewTask.id,
       content: barrier.title + " · " + reasonLabel + "\n\n" + detailLines });
-    const ownerFacing = callerRoleId === "ceo" && Boolean(barrier.notify_owner);
+    const originTask = resolveOriginTaskForTurn(orch, reviewTask, callerRoleId);
+    const hasUpstreamOrigin = isEligibleOriginForReply(originTask, { roleId: callerRoleId });
+    const ownerFacing = !hasUpstreamOrigin && callerRoleId === "ceo" && Boolean(barrier.notify_owner);
+    const replyTarget = hasUpstreamOrigin ? "原派单人" : ownerFacing ? "老板" : null;
+    const closingHint = replyTarget
+      ? `若仍需补派请直接派单（全部收口后再交卷）；无新派子任务时，直接写出最终结论，系统会自动回传${replyTarget}。`
+      : "请记录核验结论和后续动作。";
     const prompt = `[BARRIER_AGGREGATION_CALLBACK]
 你发起的多部门并行批次已触发聚合屏障：
 - Barrier ID: \`${barrier.id}\`
@@ -560,9 +597,7 @@ ${JSON.stringify(compactResults, null, 2)}
 ### 各下属详细汇报
 ${detailLines}
 
-请立即核验以上结果。${ownerFacing
-  ? "系统会把汇总结论自动推送给老板，请直接输出精炼汇报。"
-  : "本轮仅供内部审阅，请记录核验结论和后续动作。"}`;
+请立即核验以上结果。${closingHint}`;
 
     const res = await orch.executeRoleRun({
       roleId: callerRoleId,
@@ -582,27 +617,28 @@ ${detailLines}
       .filter((r) => r.status === TASK_STATUS.DONE || r.status === TASK_STATUS.FAILED)
       .map((r) => r.taskId);
 
-    if (callerRoleId === "ceo") {
-      if (barrier.notify_owner) {
-        const isFirstHit = triggerReason === "first_hit";
-        const hasFailure = !isFirstHit && (failedCount > 0 || triggerReason !== "all_done");
-        const headerIcon = hasFailure ? "⚠️" : "📬";
-        const statusLabel = isFirstHit
-          ? `竞速命中（命中 ${doneCount} / 已止损冗余 ${failedCount}）`
-          : hasFailure
-          ? `存在异常（完成 ${doneCount} / 失败 ${failedCount}）`
-          : `全部完成 (${doneCount}/${structuredResults.length})`;
-        const content = `${headerIcon} **CEO 批次主动汇报 · ${barrier.title}**（${statusLabel}）\n\n${
-          res.text || "(CEO 已完成多部门结果汇总)"
-        }`;
-        await orch.publishCeoCallbackReport({ content }, {
-          taskId: reviewTask.id, runId: res.runId, barrierId: barrier.id, settledTaskIds, barrierSummary: res.text || "", sessionId: barrier.caller_session_id || null,
-        });
-        orch.broadcast("stats_updated", orch.getCombinedStats());
-        return;
-      }
+    if (callerRoleId === "ceo" && settledTaskIds.length > 0) {
       const processedCount = orch.db.markCeoInboxProcessedByTaskIds(settledTaskIds);
-      orch.broadcast("ceo_inbox_updated", { processedCount });
+      if (processedCount > 0) orch.broadcast("ceo_inbox_updated", { processedCount });
+    }
+
+    if (ownerFacing) {
+      const isFirstHit = triggerReason === "first_hit";
+      const hasFailure = !isFirstHit && (failedCount > 0 || triggerReason !== "all_done");
+      const headerIcon = hasFailure ? "⚠️" : "📬";
+      const statusLabel = isFirstHit
+        ? `竞速命中（命中 ${doneCount} / 已止损冗余 ${failedCount}）`
+        : hasFailure
+        ? `存在异常（完成 ${doneCount} / 失败 ${failedCount}）`
+        : `全部完成 (${doneCount}/${structuredResults.length})`;
+      const content = `${headerIcon} **CEO 批次主动汇报 · ${barrier.title}**（${statusLabel}）\n\n${
+        res.text || "(CEO 已完成多部门结果汇总)"
+      }`;
+      await orch.publishCeoCallbackReport({ content }, {
+        taskId: reviewTask.id, runId: res.runId, barrierId: barrier.id, settledTaskIds, barrierSummary: res.text || "", sessionId: barrier.caller_session_id || null,
+      });
+      orch.broadcast("stats_updated", orch.getCombinedStats());
+      return;
     }
 
     const completedBarrier = orch.db.updateBarrier(barrier.id, {
@@ -614,10 +650,33 @@ ${detailLines}
     });
     orch.broadcast("barrier_updated", completedBarrier);
     orch.broadcast("stats_updated", orch.getCombinedStats());
+
+    if (hasUpstreamOrigin) {
+      await deliverUnifiedReply(orch, {
+        originTask,
+        currentTaskId: reviewTask.id,
+        roleId: callerRoleId,
+        status: TASK_STATUS.DONE,
+        text: res.text || "(已完成批次结果汇总)",
+        excludeBarrierIds: [barrier.id],
+      });
+    }
   } catch (err) {
     console.error(`[Barrier ${barrier.id} wakeCaller ${callerRoleId} error]`, err.message);
+    if (reviewTask?.id) {
+      const latestRev = orch.db.getTask(reviewTask.id);
+      if (latestRev && [TASK_STATUS.QUEUED, TASK_STATUS.RUNNING].includes(latestRev.status)) {
+        const updatedRev = orch.db.updateTask(reviewTask.id, {
+          status: TASK_STATUS.FAILED,
+          resultSummary: `Error: ${err.message}`,
+        });
+        if (updatedRev) orch.broadcast("task_updated", updatedRev);
+      }
+    }
+    const originTask = reviewTask ? resolveOriginTaskForTurn(orch, reviewTask, callerRoleId) : null;
+    const hasUpstreamOrigin = isEligibleOriginForReply(originTask, { roleId: callerRoleId });
     let errMsg = null;
-    if (callerRoleId === "ceo" && barrier.notify_owner) {
+    if (!hasUpstreamOrigin && callerRoleId === "ceo" && barrier.notify_owner) {
       errMsg = orch.db.addMessage({
         channel: "ceo",
         sender: "ceo",
@@ -633,12 +692,23 @@ ${detailLines}
       status: BARRIER_STATUS.FAILED,
       reviewTaskId: reviewTask?.id || null,
       ownerMessageId: errMsg?.id || null,
-      summary: `CEO 汇总失败: ${err.message}`,
+      summary: `${callerRoleId} 汇总失败: ${err.message}`,
       results: structuredResults,
       completedAt: orch.db.now(),
     });
     orch.broadcast("barrier_updated", failedBarrier);
     orch.broadcast("stats_updated", orch.getCombinedStats());
+
+    if (hasUpstreamOrigin) {
+      await deliverUnifiedReply(orch, {
+        originTask,
+        currentTaskId: reviewTask?.id || null,
+        roleId: callerRoleId,
+        status: TASK_STATUS.FAILED,
+        text: `批次汇总执行失败：${err.message}`,
+        excludeBarrierIds: [barrier.id],
+      });
+    }
   } finally {
     for (const r of structuredResults) {
       if (r.status === TASK_STATUS.DONE || r.status === TASK_STATUS.FAILED) {

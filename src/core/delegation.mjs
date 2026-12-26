@@ -592,10 +592,13 @@ export function startAsyncDelegation(
       });
 
       const hasUrgent = out.urgentActions && out.urgentActions.length > 0;
+      const shouldWake = willWake();
       const shouldNotifyCeoInbox =
         hasUrgent ||
-        ((fromRole === "ceo" || fromRole === "owner") && fromRole !== toRole) ||
-        (wakeTarget === "ceo" && wakeTarget !== toRole);
+        fromRole === "owner" ||
+        (((fromRole === "ceo" && fromRole !== toRole) || (wakeTarget === "ceo" && wakeTarget !== toRole)) &&
+          !barrierId &&
+          !shouldWake);
       let inboxItem = null;
       if (shouldNotifyCeoInbox) {
         const priority = hasUrgent ? INBOX_PRIORITY.URGENT : INBOX_PRIORITY.ROUTINE;
@@ -623,7 +626,19 @@ export function startAsyncDelegation(
       });
       orch.broadcast("stats_updated", orch.getCombinedStats());
 
-      if (!willWake() || wakeTarget !== fromRole) {
+      const hasPendingChildren =
+        Boolean(barrierId || shouldWake) &&
+        hasPendingSubtasksForOrigin(orch, childTask.id, { roleId: toRole });
+
+      if (hasPendingChildren) {
+        // Still waiting on nested subtasks/batches; defer final reply until they settle.
+        if (hasUrgent && inboxItem && !orch.isDraining()) {
+          await orch.triageCeoUrgentItem(inboxItem);
+        }
+        return;
+      }
+
+      if (!shouldWake || wakeTarget !== fromRole) {
         recordReply(orch, childTask, barrierId ? "batch_reply" : "reply", out.text);
       }
       if (barrierId) {
@@ -634,7 +649,7 @@ export function startAsyncDelegation(
         if (evalRes?.alreadyTriggered && hasUrgent && inboxItem && !orch.isDraining()) {
           await orch.triageCeoUrgentItem(inboxItem);
         }
-      } else if (willWake()) {
+      } else if (shouldWake) {
         await wakeDelegationCaller(orch, {
           callerRoleId: wakeTarget,
           sourceCallerRole: fromRole,
@@ -727,6 +742,11 @@ export function startAsyncDelegation(
   });
 }
 
+const PENDING_BARRIER_STATUSES = new Set([
+  BARRIER_STATUS.COLLECTING,
+  BARRIER_STATUS.WAITING,
+  BARRIER_STATUS.TRIGGERED,
+]);
 const TERMINAL_BARRIER_STATUSES = new Set([
   BARRIER_STATUS.TRIGGERED,
   BARRIER_STATUS.COMPLETED,
@@ -734,21 +754,187 @@ const TERMINAL_BARRIER_STATUSES = new Set([
 ]);
 export const TERMINAL_SUMMARY_PREFIX_RE = /^(?:已中止|已取消|已核销|已被批次最终聚合汇报覆盖|已被上级新方向打断覆盖)(?:[:：\s]|$)/;
 
-function findStaleCallbackReason(orch, { task, callerRoleId, sourceCallerRole, toRole }) {
-  const latestTask = task?.id ? orch.db.getTask(task.id) : null;
-  const sameCaller = !sourceCallerRole || sourceCallerRole === callerRoleId;
+export function isCallbackReviewTask(task) {
+  if (!task) return false;
+  const title = String(task.title || "");
+  return (
+    title.startsWith("[异步回推审阅]") ||
+    title.startsWith("[流式审阅") ||
+    title.startsWith("[批次聚合汇报]")
+  );
+}
 
-  // 1) Duplicate callback guard: already reviewed & completed for this caller.
-  if (latestTask?.id) {
-    const existingReview = orch.db
-      .listChildTasks(latestTask.id)
-      .find((t) => t.assigned_to === callerRoleId && t.status === TASK_STATUS.DONE && String(t.title || "").startsWith("[异步回推审阅]"));
-    if (existingReview) {
-      return `任务 ${latestTask.id} 已有已完成的异步回推审阅 (${existingReview.id})`;
+export function resolveOriginTaskForTurn(orch, task, roleId) {
+  let cur = task?.id ? orch.db.getTask(task.id) || task : task;
+  const visited = new Set();
+  for (let hop = 0; hop < 32 && cur; hop++) {
+    if (cur.id) {
+      if (visited.has(cur.id)) return null;
+      visited.add(cur.id);
     }
+    if (cur.assigned_to === roleId && !isCallbackReviewTask(cur)) {
+      return cur;
+    }
+    cur = cur.parent_id ? orch.db.getTask(cur.parent_id) : null;
+  }
+  return null;
+}
+
+export function isEligibleOriginForReply(originTask, { roleId } = {}) {
+  if (!originTask || !originTask.id) return false;
+  if (isCallbackReviewTask(originTask)) return false;
+  const caller = String(originTask.created_by || "").trim();
+  if (!caller) return false;
+  if (["owner", "scheduler", "system", "barrier"].includes(caller)) return false;
+  if (caller === roleId || caller === originTask.assigned_to) return false;
+  return Number(originTask.expects_callback) === 1;
+}
+
+export function hasPendingSubtasksForOrigin(
+  orch,
+  originTaskId,
+  { roleId = null, excludeTaskIds = [], excludeBarrierIds = [] } = {}
+) {
+  if (!originTaskId) return false;
+  const excludedTasks = new Set([originTaskId, ...excludeTaskIds].filter(Boolean));
+  const excludedBarriers = new Set(excludeBarrierIds.filter(Boolean));
+  const originTask = orch.db.getTask(originTaskId);
+  const ownerRole = roleId || originTask?.assigned_to || null;
+
+  const activeTaskIds = new Set();
+  for (const exec of orch.activeExecutions?.values?.() || []) {
+    if (exec?.taskId) activeTaskIds.add(exec.taskId);
   }
 
-  // 2) Inspect direct parent only (never traverse through review callbacks to historical failed tasks).
+  const barrierCache = new Map();
+  const getBarrierStatus = (bid) => {
+    if (!bid) return null;
+    if (!barrierCache.has(bid)) {
+      barrierCache.set(bid, orch.db.getBarrier(bid)?.status || null);
+    }
+    return barrierCache.get(bid);
+  };
+
+  const visited = new Set([originTaskId]);
+  const queue = [originTaskId];
+  while (queue.length > 0 && visited.size <= 500) {
+    const curId = queue.shift();
+    if (typeof orch.db.listBarriersByParentTask === "function") {
+      for (const b of orch.db.listBarriersByParentTask(curId)) {
+        if (!excludedBarriers.has(b.id) && PENDING_BARRIER_STATUSES.has(b.status)) {
+          return true;
+        }
+      }
+    }
+    for (const child of orch.db.listChildTasks(curId)) {
+      if (visited.has(child.id)) continue;
+      visited.add(child.id);
+      if (Number(child.independent) === 1 || child.created_by === "scheduler") continue;
+      if (TERMINAL_SUMMARY_PREFIX_RE.test(String(child.result_summary || "").trim())) continue;
+
+      const isReview = isCallbackReviewTask(child);
+      const expectsCb = Number(child.expects_callback) === 1;
+      const belongsToExcludedBarrier = Boolean(child.barrier_id && excludedBarriers.has(child.barrier_id));
+      const inActiveBarrier = Boolean(
+        child.barrier_id &&
+        !belongsToExcludedBarrier &&
+        PENDING_BARRIER_STATUSES.has(getBarrierStatus(child.barrier_id))
+      );
+
+      if (!excludedTasks.has(child.id) && !belongsToExcludedBarrier) {
+        const isActiveStatus = child.status === TASK_STATUS.QUEUED || child.status === TASK_STATUS.RUNNING;
+        if (isActiveStatus && (expectsCb || inActiveBarrier || (isReview && (!ownerRole || child.assigned_to === ownerRole)))) {
+          return true;
+        }
+        if (!child.barrier_id && expectsCb && !child.upstream_reported_at && activeTaskIds.has(child.id)) {
+          return true;
+        }
+      }
+
+      if (isReview || expectsCb || Boolean(child.barrier_id)) {
+        queue.push(child.id);
+      }
+    }
+  }
+  return false;
+}
+
+export async function deliverUnifiedReply(
+  orch,
+  {
+    originTask,
+    currentTaskId = null,
+    roleId,
+    status = TASK_STATUS.DONE,
+    text = "",
+    excludeTaskIds = [],
+    excludeBarrierIds = [],
+  }
+) {
+  const freshOrigin = originTask?.id ? orch.db.getTask(originTask.id) || originTask : null;
+  if (!isEligibleOriginForReply(freshOrigin, { roleId })) {
+    return { delivered: false, ineligible: true };
+  }
+  if (freshOrigin.upstream_reported_at) {
+    return { delivered: false, duplicate: true };
+  }
+  const excluded = [freshOrigin.id, currentTaskId, ...excludeTaskIds].filter(Boolean);
+  if (
+    status === TASK_STATUS.DONE &&
+    hasPendingSubtasksForOrigin(orch, freshOrigin.id, {
+      roleId,
+      excludeTaskIds: excluded,
+      excludeBarrierIds,
+    })
+  ) {
+    return { delivered: false, deferred: true };
+  }
+
+  const finalText = String(text || (status === TASK_STATUS.FAILED ? "执行失败" : "(已完成)")).trim();
+  const claimed = orch.db.tryClaimUpstreamReport(freshOrigin.id);
+  if (!claimed) {
+    return { delivered: false, duplicate: true };
+  }
+  const nextStatus = status === TASK_STATUS.FAILED ? TASK_STATUS.FAILED : freshOrigin.status;
+  const updated = orch.db.updateTask(freshOrigin.id, {
+    status: nextStatus,
+    resultSummary: finalText.slice(0, 1200),
+  });
+  if (updated) orch.broadcast("task_updated", updated);
+  const latestOrigin = updated || freshOrigin;
+
+  if (latestOrigin.barrier_id) {
+    recordReply(orch, latestOrigin, status === TASK_STATUS.FAILED ? "failed" : "batch_reply", finalText);
+    await orch._evaluateBarrier(latestOrigin.barrier_id, { settledTaskId: latestOrigin.id });
+    return { delivered: true, barrierId: latestOrigin.barrier_id, originTaskId: latestOrigin.id };
+  }
+
+  const callerRoleId = latestOrigin.created_by;
+  if (!callerRoleId || callerRoleId === "owner" || callerRoleId === roleId || !orch.registry.get(callerRoleId)) {
+    return { delivered: false, noRecipient: true };
+  }
+
+  await wakeDelegationCaller(orch, {
+    callerRoleId,
+    sourceCallerRole: callerRoleId,
+    notifySessionId: latestOrigin.caller_session_id || null,
+    toRole: roleId,
+    task: latestOrigin,
+    cwd: latestOrigin.cwd || null,
+    depth: Math.max(0, Number(latestOrigin.depth || 1) - 1),
+    status,
+    summary: finalText,
+    alreadyClaimed: true,
+  });
+  return { delivered: true, callerRoleId, originTaskId: latestOrigin.id };
+}
+
+function findStaleCallbackReason(orch, { task, alreadyClaimed = false }) {
+  const latestTask = task?.id ? orch.db.getTask(task.id) : null;
+  if (!alreadyClaimed && latestTask?.upstream_reported_at) {
+    return `任务 ${latestTask.id} 已完成回传 (${latestTask.upstream_reported_at})`;
+  }
+
   const parentId = latestTask?.parent_id || task?.parent_id || null;
   if (!parentId) return null;
   const parent = orch.db.getTask(parentId);
@@ -764,7 +950,7 @@ function findStaleCallbackReason(orch, { task, callerRoleId, sourceCallerRole, t
   const taskTitle = String(latestTask?.title || task?.title || "");
   const isScheduledTask =
     taskTitle.startsWith("[定时派单]") || latestTask?.created_by === "scheduler" || task?.created_by === "scheduler";
-  const parentIsReview = String(parent.title || "").startsWith("[异步回推审阅]");
+  const parentIsReview = isCallbackReviewTask(parent);
 
   if (parent.status === TASK_STATUS.FAILED) {
     if (parentIsReview || isScheduledTask) return null;
@@ -772,39 +958,21 @@ function findStaleCallbackReason(orch, { task, callerRoleId, sourceCallerRole, t
     return `父任务 ${parent.id} 已进入终态 (${cancelled ? "已中止取消" : "failed"})`;
   }
 
-  if (parent.status === TASK_STATUS.DONE) {
-    const summaryText = String(parent.result_summary || "").trim();
-    if (TERMINAL_SUMMARY_PREFIX_RE.test(summaryText)) {
-      return `父任务 ${parent.id} 已标记终结 (${summaryText.slice(0, 40)})`;
-    }
-    if (isScheduledTask) return null;
-
-    const allowedOwners = new Set([callerRoleId, sourceCallerRole, toRole].filter(Boolean));
-    if (!allowedOwners.has(parent.assigned_to)) {
-      return `父任务 ${parent.id} 已进入终态 (done)`;
-    }
-    // Cross-role --notify callbacks (e.g. T2 delegates to T3 with --notify ceo) are valid even after T2's turn closed.
-    if (!sameCaller) return null;
-
-    const completedBeforeChild = Boolean(
-      latestTask?.created_at && parent.updated_at && parent.updated_at < latestTask.created_at
-    );
-    if (parent.assigned_to === callerRoleId && completedBeforeChild) {
-      return `父任务 ${parent.id} 已进入终态 (done)`;
-    }
+  if (TERMINAL_SUMMARY_PREFIX_RE.test(String(parent.result_summary || "").trim()) && !isScheduledTask) {
+    return `父任务 ${parent.id} 已标记终结 (${String(parent.result_summary || "").trim().slice(0, 40)})`;
   }
   return null;
 }
 
 export async function wakeDelegationCaller(
   orch,
-  { callerRoleId, sourceCallerRole = null, notifySessionId = null, toRole, task, cwd, depth, status, summary, inboxItemId, sourceError }
+  { callerRoleId, sourceCallerRole = null, notifySessionId = null, toRole, task, cwd, depth, status, summary, inboxItemId, sourceError, alreadyClaimed = false }
 ) {
   let reviewTask;
   try {
     // Keep 's skip receipt when the original task itself could not start.
     if (sourceError?.code === "INVALID_CWD") throw sourceError;
-    const staleReason = findStaleCallbackReason(orch, { task, callerRoleId, sourceCallerRole, toRole });
+    const staleReason = findStaleCallbackReason(orch, { task, alreadyClaimed });
     if (staleReason) {
       const note = `拦截过时异步回推（未唤醒 ${callerRoleId}）：${staleReason}`;
       const [run] = task?.id ? orch.db.listRunsByTask(task.id) : [];
@@ -866,28 +1034,46 @@ export async function wakeDelegationCaller(
         callerSessionId: task.target_session_id || task.caller_session_id || null,
       });
     }
-    reviewTask = orch.db.createTask({
-      id: orch._uid("task"),
-      parentId: task.id,
-      title: `[异步回推审阅] ${toRole}: ${task.title}`,
-      description: String(summary || ""),
-      createdBy: toRole,
-      assignedTo: callerRoleId,
-      targetSessionId: callerSessionId,
-      depth: Math.max(0, Number(depth) || 0),
+    const txRes = orch.db.transaction(() => {
+      if (!alreadyClaimed && task?.id) {
+        const claimed = orch.db.tryClaimUpstreamReport(task.id);
+        if (!claimed) return { duplicate: true };
+      }
+      const created = orch.db.createTask({
+        id: orch._uid("task"),
+        parentId: task.id,
+        title: `[异步回推审阅] ${toRole}: ${task.title}`,
+        description: String(summary || ""),
+        createdBy: toRole,
+        assignedTo: callerRoleId,
+        targetSessionId: callerSessionId,
+        depth: Math.max(0, Number(depth) || 0),
+      });
+      return { duplicate: false, reviewTask: created };
     });
+    if (txRes.duplicate) {
+      return { skippedStale: true, duplicate: true, reason: `任务 ${task.id} 已完成回传` };
+    }
+    reviewTask = txRes.reviewTask;
     recordActivity(orch, { action: status === TASK_STATUS.DONE ? "callback" : "callback_failed",
       sender: toRole, recipient: callerRoleId, fromSession: task.target_session_id, toSession: callerSessionId,
       parentId: task.id, taskId: reviewTask.id, content: summary });
     orch.broadcast("task_updated", reviewTask);
 
+    const originTask = resolveOriginTaskForTurn(orch, reviewTask, callerRoleId);
+    const hasUpstreamCaller = isEligibleOriginForReply(originTask, { roleId: callerRoleId });
     const intro = !task.id ? `你发给 \`${toRole}\` 的纠偏指令已结束：` : sameCaller
       ? `你异步派发给 \`${toRole}\` 的任务已结束：`
       : `下属 \`${toRole}\` 的定时任务已结束并通知你审阅：`;
+    const closingHint = hasUpstreamCaller
+      ? "若仍需补派请直接派单（全部收口后再交卷）；无新派子任务时，直接写出最终结论，系统会自动回传原派单人。"
+      : callerRoleId === "ceo"
+      ? "请核实并收口；中途进展才用 co report --progress。"
+      : "请核实并收口本轮结果。";
     const res = await orch.executeRoleRun({
       roleId: callerRoleId,
       sessionId: callerSessionId,
-      prompt: `${workingDir.promptPrefix}[ASYNC_DELEGATION_CALLBACK]\n${intro}${task.id ? `\n- Task ID: \`${task.id}\`` : ""}\n- 标题：${task.title}\n- 最终状态：${status}\n- 下属汇报：\n${summary}\n\n本轮为内部审阅回调，回复不会自动推送老板。请核实并记录结果。${callerRoleId === "ceo" ? "常规推进直接派单闭环，仅形成阶段性真结果时用 co report 汇报（保留通用术语，用完整短句讲清原因和影响，底层细节留原件）。" : "需要上报的事项请同步直属上级。"}`,
+      prompt: `${workingDir.promptPrefix}[ASYNC_DELEGATION_CALLBACK]\n${intro}${task.id ? `\n- Task ID: \`${task.id}\`` : ""}\n- 标题：${task.title}\n- 最终状态：${status}\n- 下属汇报：\n${summary}\n\n${closingHint}`,
       taskId: reviewTask.id,
       triggerType,
       coalesceKey: `async_delegate_callback:${callerRoleId}:${callerSessionId || "default"}`,
@@ -905,6 +1091,16 @@ export async function wakeDelegationCaller(
         orch.broadcast("ceo_inbox_updated", { processedCount: 1 });
       }
       orch.broadcast("stats_updated", orch.getCombinedStats());
+    }
+
+    if (hasUpstreamCaller) {
+      await deliverUnifiedReply(orch, {
+        originTask,
+        currentTaskId: reviewTask.id,
+        roleId: callerRoleId,
+        status: TASK_STATUS.DONE,
+        text: res.text || "(已完成)",
+      });
     }
   } catch (err) {
     if (!reviewTask && err?.code === "INVALID_CWD") {
@@ -931,6 +1127,29 @@ export async function wakeDelegationCaller(
       return;
     }
     console.error(`[Async delegate wakeCaller ${callerRoleId} error]`, err.message);
+    if (reviewTask?.id) {
+      const latestRev = orch.db.getTask(reviewTask.id);
+      if (latestRev && [TASK_STATUS.QUEUED, TASK_STATUS.RUNNING].includes(latestRev.status)) {
+        const updatedRev = orch.db.updateTask(reviewTask.id, {
+          status: TASK_STATUS.FAILED,
+          resultSummary: `Error: ${err.message}`,
+        });
+        if (updatedRev) orch.broadcast("task_updated", updatedRev);
+      }
+    }
+    if (reviewTask) {
+      const originTask = resolveOriginTaskForTurn(orch, reviewTask, callerRoleId);
+      const cancelledByUpstream = err?.code === "ABORTED" && err.cancelledBy === originTask?.created_by;
+      if (isEligibleOriginForReply(originTask, { roleId: callerRoleId }) && !cancelledByUpstream) {
+        await deliverUnifiedReply(orch, {
+          originTask,
+          currentTaskId: reviewTask.id,
+          roleId: callerRoleId,
+          status: TASK_STATUS.FAILED,
+          text: `执行失败：${err.message}`,
+        });
+      }
+    }
   }
 }
 

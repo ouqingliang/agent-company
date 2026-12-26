@@ -187,7 +187,7 @@ test("T6-2. each_done mode streams incremental barrier_progress + caller wake pe
     assert.match(stream, /沿原单只补缺口.*确实依赖.*才交接.*不重复通知/);
     assert.doesNotMatch(stream, /打回重做|立即.*转发|co delegate|co ask/);
     assert.match(stream, /co abort <roleId> --task <taskId>.*止损/);
-    assert.match(prompt("barrier_callback"), /系统会把汇总结论自动推送给老板，请直接输出精炼汇报/);
+    assert.match(prompt("barrier_callback"), /无新派子任务时，直接写出最终结论，系统会自动回传老板/);
   } finally {
     app.close();
     fs.rmSync(base, { recursive: true, force: true });

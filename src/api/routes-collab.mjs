@@ -225,6 +225,7 @@ export async function handleCollabRoutes({
       const barrier = orchestrator.createBarrier({
         callerRole: req._authRole || body.callerRole || body.fromRole || "ceo",
         callerSessionId: body.callerSessionId || null,
+        parentTaskId: body.parentTaskId || null,
         title: body.title,
         triggerMode: body.triggerMode || undefined,
         expectedCount: body.expectedCount ?? 0,

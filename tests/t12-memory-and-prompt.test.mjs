@@ -509,7 +509,7 @@ test("T12-5. T2 co delegate defaults to async+wake (--sync still sync), T2-with-
     "当前待老板确认事项 (1)",
     "立即释放回合",
     "仅真正需要决策者拍板的重大改动才用 co decide",
-    "co report 只给老板说大白话主干结论与动作（底层细节留原件链接，硬上限 4000 字/90 行）。",
+    "最终答复直接写出正文自动回传，中途进展才用 co report --progress（给老板说大白话主干结论与动作，底层细节留原件链接，硬上限 4000 字/90 行）。",
   ]) {
     assert.ok(ceoSystem.includes(phrase), phrase);
   }
@@ -617,7 +617,7 @@ test("T12-5. T2 co delegate defaults to async+wake (--sync still sync), T2-with-
   const ceoCallback = spy.mock.calls.map(({ arguments: [run] }) => run)
     .find(run => run.roleId === "ceo" && run.triggerType === "async_delegate_callback");
   assert.ok(ceoCallback, "expected CEO async_delegate_callback run");
-  assert.ok(ceoCallback.prompt.includes("常规推进直接派单闭环，仅形成阶段性真结果时用 co report 汇报（保留通用术语，用完整短句讲清原因和影响，底层细节留原件）。"));
+  assert.ok(ceoCallback.prompt.includes("请核实并收口；中途进展才用 co report --progress。"));
 });
 
 test("T12-6. Single, async and batch delegation pass only soft timeouts to execution", async t => {
