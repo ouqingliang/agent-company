@@ -2,7 +2,7 @@ import { api } from "../api.js";
 import { showToast } from "../desktop-ux.js";
 import { esc } from "../markdown.js";
 import { store } from "../store.js";
-import { closeModal, openModal, renderDiagnostics } from "./modals.js";
+import { closeModal, openModal, renderDiagnostics, renderRunExtras } from "./modals.js";
 import { renderPublicServices } from "./services-view.js";
 
 const tabs = { services: "插件", engines: "额度与引擎", run: "定时与运行" };
@@ -114,13 +114,44 @@ export function renderAgyMetrics(root, signal) {
       const credits = balance != null && Number.isFinite(Number(balance)) ? Number(balance).toLocaleString("zh-CN", {
         minimumFractionDigits: 2, maximumFractionDigits: 2,
       }) : "—";
+      const codexSource = codexQuota?.source || null;
+      const codexState = !codexQuota
+        ? "待回执"
+        : codexSource === "oauth_live"
+          ? "实时接口"
+          : codexSource === "session_log"
+            ? (codexQuota.stale ? "历史日志·已过期" : "历史日志")
+            : codexSource === "unavailable"
+              ? "拉取失败"
+              : "共享池";
+      const codexSourceLabel = codexSource === "oauth_live"
+        ? "实时接口"
+        : codexSource === "session_log"
+          ? "历史日志"
+          : codexSource === "unavailable"
+            ? "不可用"
+            : null;
+      const codexSubtitle = `Codex 与 Pi 共用额度${codexQuota?.planType ? ` · ${esc(codexQuota.planType)}` : ""}`;
       const codexRows = windows.map(w => row(w.windowMinutes === 10080 ? "周" : w.windowMinutes % 60 === 0 ?
         `${w.windowMinutes / 60}h` : `${w.windowMinutes} 分钟`, w)).join("");
+      const onlyWeekly = codexSource === "oauth_live" &&
+        windows.some(w => w.windowMinutes === 10080) &&
+        !windows.some(w => w.windowMinutes <= 360);
+      const codexAlert = codexQuota?.error || (codexQuota?.stale && codexSource === "session_log" ? "当前展示历史日志，非实时额度" : "");
+      const codexBody = [
+        codexRows || `<p>${codexSource === "unavailable" ? "实时接口与历史日志均不可用" : "暂无额度窗口回执"}</p>`,
+        onlyWeekly ? '<p class="quota-note">当前套餐仅提供周额度窗口</p>' : "",
+        codexAlert ? `<p class="quota-warn" role="alert">${esc(codexAlert)}</p>` : "",
+      ].join("");
+      const codexFooter = [
+        `Credits ${credits}`,
+        ...(codexSourceLabel ? [`来源 ${codexSourceLabel}`] : []),
+        `${codexSource ? "采样" : "回执"} ${esc(quotaTime(codexQuota?.sampledAt))}`,
+      ];
       status.innerHTML = `<div class="quota-pools">
         ${card("Antigravity", "Google · AGY", quota ? "额度回执" : "待回执",
           row("5h", quota?.["5h"]) + row("周", quota?.weekly), [`近 1 小时缓存 ${hits(cache?.lastHour)}`, `今日缓存 ${hits(cache?.today)}`])}
-        ${card("ChatGPT / Codex", "Codex 与 Pi 共用额度", codexQuota ? "共享池" : "待回执",
-          codexRows || "<p>暂无额度窗口回执</p>", [`Credits ${credits}`, `回执 ${esc(quotaTime(codexQuota?.sampledAt))}`])}
+        ${card("ChatGPT / Codex", codexSubtitle, codexState, codexBody, codexFooter)}
         ${card("Google AI Ultra", "Pi · Google", "本地统计", "<p>官方暂无余量接口</p>",
           [`今日 ${esc(piUltraUsage?.today ?? "—")} 轮`, `近 7 日 ${esc(piUltraUsage?.last7Days ?? "—")} 轮`])}
       </div><p class="quota-feedback">${refreshing ? "刷新中…" : `上次刷新 ${esc(quotaTime(updatedAt))}`}
@@ -140,7 +171,7 @@ function renderRun(root, signal, { onReload, onLogout }) {
     <button class="sm" id="btnAutonomy"></button>
     <button class="sm" id="btnHardReload">↻ 刷新界面</button>
     ${store.authRequired ? '<button class="sm" id="btnLogout">退出登录</button>' : ""}
-  </div><div class="system-schedules"></div>`;
+  </div><div class="system-run-extras"></div><div class="system-schedules"></div>`;
   const auto = root.querySelector("#btnAutonomy");
   auto.onclick = async () => {
     auto.disabled = true;
@@ -157,6 +188,10 @@ function renderRun(root, signal, { onReload, onLogout }) {
   root.querySelector("#btnHardReload").onclick = onReload;
   const logout = root.querySelector("#btnLogout");
   if (logout) logout.onclick = onLogout;
+  const extras = root.querySelector(".system-run-extras");
+  renderRunExtras(extras, signal).catch(error => {
+    if (!signal.aborted) extras.textContent = error.message;
+  });
   return renderSchedules(root.querySelector(".system-schedules"), signal);
 }
 

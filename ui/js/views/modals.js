@@ -357,12 +357,68 @@ const OWNERSHIP_LABELS = {
   managed: "无黑框托管 Watchdog",
 };
 
+const ENGINE_LABELS = {
+  antigravityCli: "Antigravity CLI",
+  codexCli: "Codex CLI",
+  piCodexOAuth: "Pi · OpenAI Codex",
+  piGoogleUltra: "Pi · Google AI Ultra",
+  piOpenAiChatGpt: "Pi · OpenAI",
+  piGoogleApiKey: "Pi · Google API",
+  piGoogleVertex: "Pi · Google Vertex",
+};
+const CORE_ENGINE_KEYS = new Set(["antigravityCli", "codexCli", "piCodexOAuth", "piGoogleUltra"]);
+
+function isEngineReady(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  if (typeof entry.status === "string") return /^ready(?:\s|\(|$)/i.test(entry.status.trim());
+  if (typeof entry.installed === "boolean") return entry.installed;
+  return Boolean(entry.available);
+}
+
+function formatEngineNote(entry) {
+  if (!entry || typeof entry !== "object") return "未检测到状态";
+  const parts = [];
+  if (entry.version) parts.push(`版本 ${entry.version}`);
+  if (entry.source && entry.source !== "default") parts.push(entry.source);
+  if (typeof entry.reason === "string" && entry.reason.trim()) parts.push(entry.reason.trim());
+  else if (typeof entry.error === "string" && entry.error.trim()) parts.push(entry.error.trim());
+  else if (!isEngineReady(entry) && typeof entry.detail === "string" && entry.detail.trim()) parts.push(entry.detail.trim().slice(0, 120));
+  if (!parts.length) parts.push(isEngineReady(entry) ? "已就绪" : "未就绪或未登录");
+  return parts.join(" · ");
+}
+
 export async function renderDiagnostics(root, signal) {
-  root.innerHTML = '<p role="status">正在检测本地引擎与 Git 仓库…</p>';
-  const [diag, apkMeta] = await Promise.all([
-    api("/api/diagnostics", { signal }),
-    api("/api/mobile/apk/meta", { signal }).catch(() => null),
-  ]);
+  root.innerHTML = '<p role="status">正在检测在用引擎…</p>';
+  const diag = await api("/api/diagnostics", { signal });
+  if (signal.aborted) return;
+  const runtimes = diag?.runtimes && typeof diag.runtimes === "object" ? diag.runtimes : {};
+  const entries = Object.entries(runtimes).filter(([key, value]) => CORE_ENGINE_KEYS.has(key) || isEngineReady(value));
+  const rowsHtml = entries.length
+    ? entries
+        .map(([key, value]) => {
+          const ready = isEngineReady(value);
+          const label = ENGINE_LABELS[key] || key;
+          const badgeClass = ready ? "done" : "failed";
+          const badgeText = ready ? "就绪" : "异常";
+          return `<div class="engine-row" data-engine="${esc(key)}" data-ready="${ready ? "true" : "false"}">
+            <div class="engine-meta">
+              <strong>${esc(label)}</strong>
+              <small>${esc(formatEngineNote(value))}</small>
+            </div>
+            <span class="badge ${badgeClass}">${badgeText}</span>
+          </div>`;
+        })
+        .join("")
+    : '<p class="muted">暂无已启用的引擎记录</p>';
+  root.innerHTML = `<section class="card">
+    <div class="card-title"><h4>在用引擎</h4></div>
+    <div class="engine-list">${rowsHtml}</div>
+  </section>`;
+}
+
+export async function renderRunExtras(root, signal) {
+  root.innerHTML = '<p role="status">正在读取仓库状态…</p>';
+  const diag = await api("/api/diagnostics", { signal });
   const repos = diag.repos || {};
   const desktop = isDesktopApp();
   const desktopStatus = desktop ? await window.agentDesktop.getStatus().catch(() => null) : null;
@@ -441,42 +497,13 @@ export async function renderDiagnostics(root, signal) {
   if (signal.aborted) return;
   root.innerHTML = `
     ${desktopCard}
-    <div class="card">
-      <div class="card-title">Android 客户端</div>
-      ${apkMeta?.available ? `<p>${[
-        apkMeta.versionName && "v" + apkMeta.versionName,
-        (apkMeta.size / 1048576).toFixed(1) + " MB",
-        apkMeta.sha256 && "SHA256 " + String(apkMeta.sha256).slice(0, 12),
-        apkMeta.commit && "提交 " + String(apkMeta.commit).slice(0, 8),
-      ].filter(Boolean).map(esc).join(" · ")}</p>
-      <p>后台及锁屏可接收拍板、汇报与紧急通知。</p>
-      <a class="button primary sm" href="/api/mobile/apk" download="agent-company-android.apk">⬇️ 一键下载 Android APK</a>`
-        : `<p>${apkMeta ? "此服务器尚未提供 APK。可到项目的 GitHub Releases 下载。" : "暂时无法读取安装包信息。"}</p>`}
-      ${window.agentMobile ? `<button class="sm" id="btnMobileSettings">⚙️ 连接与通知设置</button>
-        <button class="sm" id="btnMobileTest">🔔 测试手机弹窗通知</button>` : ""}
-    </div>
     <div class="card" style="display:flex;flex-direction:column;gap:8px;">
-      <div class="card-title"><span>平台代码与公司数据</span></div>
+      <div class="card-title"><span>平台与记忆仓</span></div>
       ${renderRepoRow("code", "① 平台代码仓 (code · OS 源码)", repos.code)}
       ${renderRepoRow("company", "② 公司本体仓 (company · 组织 + 记忆，忽略 runtime DB)", repos.company)}
     </div>
-    <div class="card">
-      <div class="card-title"><h4>挂载路径</h4></div>
-      ${diag.mounts?.length ? diag.mounts.map(mount => `<div class="repo-row">
-        <strong>${esc(mount.alias)}</strong><code>${esc(mount.path || "—")}</code>
-        <span class="badge ${mount.status === "available" ? "done" : "queued"}">${esc(mount.reason || "可用")}</span>
-      </div>`).join("") : '<p class="muted">未配置挂载路径</p>'}
-    </div>
-    <div class="card">
-      <div class="card-title"><span>Runtime & Pi OAuth 诊断</span></div>
-      <pre style="background:#0b0e14;padding:10px;border-radius:6px;overflow:auto;font-family:var(--mono);font-size:11px;">${esc(
-        JSON.stringify(diag.runtimes, null, 2)
-      )}</pre>
-    </div>
   `;
 
-  bindClick("btnMobileSettings", () => window.agentMobile.openSettings());
-  bindClick("btnMobileTest", () => window.agentMobile.testNotification());
   root.querySelectorAll(".repo-open").forEach((b) => { b.onclick = () => window.agentDesktop.openPath(b.dataset.dir); });
   bindClick("btnDesktopNotifyTest", async () => {
     await window.agentDesktop.notifyTest();
@@ -530,7 +557,7 @@ export async function renderDiagnostics(root, signal) {
           "success",
           4200
         );
-        if (!signal.aborted) await renderDiagnostics(root, signal);
+        if (!signal.aborted) await renderRunExtras(root, signal);
       } catch (err) {
         showToast(err.message, "error");
       }

@@ -723,6 +723,14 @@ body.resizing { user-select: none; cursor: col-resize; }
 .quota-card header { display: grid; grid-template-columns: 1fr auto; gap: 4px; align-items: center; }
 .quota-card h5 { margin: 0; border-left: 3px solid var(--accent); padding-left: 7px; font-size: 14px; }
 .quota-card small, .quota-feedback, .quota-body p { color: var(--muted); font-size: 12px; }
+.quota-note { margin-top: 6px; font-size: 11px; color: var(--muted); }
+.quota-warn { margin-top: 8px; padding: 5px 8px; border-radius: 6px; background: var(--amber-soft); color: #fcd34d; font-size: 11px; }
+.engine-list { display: grid; gap: 6px; margin-top: 6px; }
+.engine-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; background: var(--surface); border-radius: 8px; }
+.engine-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.engine-meta strong { font-size: 13px; }
+.engine-meta small { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.system-run-extras { display: grid; gap: 8px; margin-bottom: 12px; }
 .quota-state, .quota-card footer span { border-radius: 6px; background: var(--surface); padding: 3px 6px; font-size: 11px; }
 .quota-state { color: var(--accent); }
 .quota-body { flex: 1; padding-block: 12px; }
