@@ -170,6 +170,92 @@ test("fetchJsonWithProxy uses HTTP CONNECT tunnel for HTTPS and bypasses proxy v
   });
   assert.equal(direct.status, 200);
   assert.equal(direct.body.via, "direct");
+
+  // P1-01: NO_PROXY with mismatched port must NOT bypass proxy
+  const mismatchedPort = await fetchJsonWithProxy(targetUrl, {
+    timeoutMs: 2000,
+    env: { HTTP_PROXY: proxyUrl, NO_PROXY: `127.0.0.1:${Number(new URL(targetUrl).port) + 1}` },
+  });
+  assert.equal(mismatchedPort.body.via, "http-proxy");
+
+  // P1-01: NO_PROXY with matching port DOES bypass proxy
+  const matchedPort = await fetchJsonWithProxy(targetUrl, {
+    timeoutMs: 2000,
+    env: { HTTP_PROXY: proxyUrl, NO_PROXY: `127.0.0.1:${new URL(targetUrl).port}` },
+  });
+  assert.equal(matchedPort.body.via, "direct");
+
+  // P1-02 & P1-03: malformed proxy credentials & sync throw inside CONNECT reject cleanly without leaking timers/sockets
+  await assert.rejects(
+    () => fetchJsonWithProxy("https://example.test/backend-api/wham/usage", {
+      timeoutMs: 2000,
+      env: { HTTPS_PROXY: "http://%E0%A4%A:pw@127.0.0.1:1" },
+    }),
+    URIError
+  );
+
+  let closedTunnels = 0;
+  let sawTlsClientHello = false;
+  const tunnelSockets = new Set();
+  const tunnelProxy = http.createServer();
+  tunnelProxy.on("connect", (req, socket) => {
+    tunnelSockets.add(socket);
+    socket.on("end", () => { socket.end(); });
+    socket.on("close", () => { tunnelSockets.delete(socket); closedTunnels++; });
+    socket.once("data", chunk => {
+      // TLS record header starts with 0x16 (Handshake) proving https.request runs TLS directly on tunnel socket
+      sawTlsClientHello = chunk[0] === 0x16;
+    });
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+  });
+  await new Promise(r => tunnelProxy.listen(0, "127.0.0.1", r));
+  t.after(() => {
+    for (const s of tunnelSockets) s.destroy();
+    return new Promise(r => tunnelProxy.close(r));
+  });
+  const tunnelProxyUrl = `http://127.0.0.1:${tunnelProxy.address().port}`;
+
+  // P1-02: invalid header char inside CONNECT callback rejects cleanly (no uncaughtException)
+  await assert.rejects(
+    () => fetchJsonWithProxy("https://example.test/backend-api/wham/usage", {
+      headers: { Authorization: "Bearer bad\r\ninjected" },
+      timeoutMs: 2000,
+      env: { HTTPS_PROXY: tunnelProxyUrl },
+    }),
+    /Invalid character in header content/i
+  );
+
+  // P1-05: CONNECT 200 forwards TLS ClientHello directly and timeout destroys tunnel socket
+  await assert.rejects(
+    () => fetchJsonWithProxy("https://example.test/backend-api/wham/usage", {
+      timeoutMs: 120,
+      env: { HTTPS_PROXY: tunnelProxyUrl },
+    }),
+    { code: "ETIMEDOUT" }
+  );
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(sawTlsClientHello, true, "expected direct TLS ClientHello over CONNECT tunnel");
+  assert.equal(closedTunnels, 2, "expected both sync-error and timeout tunnel sockets closed cleanly");
+});
+
+test("P1-04: plan_type-only live payload is rejected so fallback session_log is preserved", async t => {
+  const { codexHome, env } = makeTempEnv(t);
+  writeJson(path.join(codexHome, "auth.json"), { tokens: { access_token: "TOK" } });
+  writeSessionLog(codexHome, {
+    timestamp: "2026-12-25T04:20:45.663Z",
+    primary: { used_percent: 10, window_minutes: 10080, resets_at: 1798855500 },
+    credits: "88.00",
+  });
+  const nowMs = Date.parse("2026-12-26T02:00:00.000Z");
+  const get = createCodexQuotaCache(env, {
+    now: () => nowMs,
+    fetchJson: async () => ({ status: 200, body: { plan_type: "promax" } }),
+  });
+  const res = await get();
+  assert.equal(res.source, "session_log");
+  assert.equal(res.stale, true);
+  assert.equal(res.credits, "88.00");
+  assert.equal(res.error, "实时接口响应格式异常");
 });
 
 test("CODEX_HOME missing or 401 falls back to PI_CODING_AGENT_DIR without rewriting auth.json", async t => {

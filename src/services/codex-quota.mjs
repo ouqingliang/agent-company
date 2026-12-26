@@ -83,7 +83,7 @@ function parseWhamUsage(body, sampledAtIso) {
   const allowed = normalizeBoolean(rateLimit?.allowed);
   const limitReached = normalizeBoolean(rateLimit?.limit_reached);
   const resetCreditsAvailable = normalizeNonNegNumber(body.rate_limit_reset_credits?.available_count);
-  if (!windows.length && credits === null && planType === null) return null;
+  if (!windows.length && credits === null) return null;
   return {
     windows,
     credits,
@@ -181,16 +181,31 @@ export async function readCodexQuota(sessionsDir) {
   return best;
 }
 
-function matchesNoProxy(hostname, noProxyValue) {
+function matchesNoProxy(targetUrl, noProxyValue) {
   if (!noProxyValue) return false;
-  const host = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  const host = String(targetUrl.hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  const effectivePort = String(targetUrl.port || (targetUrl.protocol === "https:" ? 443 : 80));
   return String(noProxyValue)
     .split(",")
     .map(part => part.trim().toLowerCase())
     .filter(Boolean)
     .some(entry => {
       if (entry === "*") return true;
-      const pattern = entry.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+      let pattern = entry;
+      let portConstraint = null;
+      const ipv6Port = /^(\[[^\]]+\]):(\d+)$/.exec(entry);
+      if (ipv6Port) {
+        pattern = ipv6Port[1];
+        portConstraint = ipv6Port[2];
+      } else {
+        const hostPort = /^([^:]+):(\d+)$/.exec(entry);
+        if (hostPort) {
+          pattern = hostPort[1];
+          portConstraint = hostPort[2];
+        }
+      }
+      if (portConstraint && portConstraint !== effectivePort) return false;
+      pattern = pattern.replace(/^\[|\]$/g, "");
       if (!pattern) return false;
       if (pattern.startsWith(".")) return host === pattern.slice(1) || host.endsWith(pattern);
       return host === pattern || host.endsWith(`.${pattern}`);
@@ -198,7 +213,7 @@ function matchesNoProxy(hostname, noProxyValue) {
 }
 
 function resolveProxyUrl(targetUrl, env = {}) {
-  if (matchesNoProxy(targetUrl.hostname, env.NO_PROXY || env.no_proxy)) return null;
+  if (matchesNoProxy(targetUrl, env.NO_PROXY || env.no_proxy)) return null;
   const isHttps = targetUrl.protocol === "https:";
   const raw = isHttps
     ? env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy
@@ -271,6 +286,11 @@ export function fetchJsonWithProxy(urlStr, { headers = {}, timeoutMs = REQUEST_T
       finish(reject, err);
     }, timeoutMs);
 
+    const failWith = err => {
+      cleanup();
+      finish(reject, err);
+    };
+
     const requestPath = `${target.pathname}${target.search}`;
     const sendDirect = socket => {
       const transport = isHttps ? https : http;
@@ -284,63 +304,70 @@ export function fetchJsonWithProxy(urlStr, { headers = {}, timeoutMs = REQUEST_T
         ...(socket ? { socket, servername: target.hostname } : {}),
       };
       activeReq = transport.request(reqOptions, res => {
-        readStreamJson(res, err => finish(reject, err), data => finish(resolve, data));
+        readStreamJson(res, failWith, data => finish(resolve, data));
       });
-      activeReq.on("error", err => finish(reject, err));
+      activeReq.on("error", failWith);
       activeReq.end();
     };
 
-    if (!proxy) {
-      sendDirect();
-      return;
-    }
-
-    const proxyHeaders = { Host: `${target.hostname}:${targetPort}` };
-    if (proxy.username || proxy.password) {
-      const creds = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
-      proxyHeaders["Proxy-Authorization"] = `Basic ${Buffer.from(creds).toString("base64")}`;
-    }
-
-    const proxyTransport = proxy.protocol === "https:" ? https : http;
-    const proxyPort = Number(proxy.port || (proxy.protocol === "https:" ? 443 : 80));
-    if (!isHttps) {
-      activeReq = proxyTransport.request(
-        {
-          hostname: proxy.hostname,
-          port: proxyPort,
-          path: target.href,
-          method: "GET",
-          headers: { ...proxyHeaders, ...headers, Host: target.host },
-          agent: false,
-        },
-        res => readStreamJson(res, err => finish(reject, err), data => finish(resolve, data))
-      );
-      activeReq.on("error", err => finish(reject, err));
-      activeReq.end();
-      return;
-    }
-
-    proxyReq = proxyTransport.request({
-      hostname: proxy.hostname,
-      port: proxyPort,
-      method: "CONNECT",
-      path: `${target.hostname}:${targetPort}`,
-      headers: proxyHeaders,
-      agent: false,
-    });
-    proxyReq.on("connect", (res, socket, head) => {
-      tunnelSocket = socket;
-      if (res.statusCode !== 200) {
-        socket.destroy();
-        finish(reject, Object.assign(new Error("proxy_connect_failed"), { code: "PROXY_CONNECT_FAILED" }));
+    try {
+      if (!proxy) {
+        sendDirect();
         return;
       }
-      if (head?.length) socket.unshift(head);
-      socket.on("error", err => finish(reject, err));
-      sendDirect(socket);
-    });
-    proxyReq.on("error", err => finish(reject, err));
-    proxyReq.end();
+
+      const proxyHeaders = { Host: `${target.hostname}:${targetPort}` };
+      if (proxy.username || proxy.password) {
+        const creds = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
+        proxyHeaders["Proxy-Authorization"] = `Basic ${Buffer.from(creds).toString("base64")}`;
+      }
+
+      const proxyTransport = proxy.protocol === "https:" ? https : http;
+      const proxyPort = Number(proxy.port || (proxy.protocol === "https:" ? 443 : 80));
+      if (!isHttps) {
+        activeReq = proxyTransport.request(
+          {
+            hostname: proxy.hostname,
+            port: proxyPort,
+            path: target.href,
+            method: "GET",
+            headers: { ...proxyHeaders, ...headers, Host: target.host },
+            agent: false,
+          },
+          res => readStreamJson(res, failWith, data => finish(resolve, data))
+        );
+        activeReq.on("error", failWith);
+        activeReq.end();
+        return;
+      }
+
+      proxyReq = proxyTransport.request({
+        hostname: proxy.hostname,
+        port: proxyPort,
+        method: "CONNECT",
+        path: `${target.hostname}:${targetPort}`,
+        headers: proxyHeaders,
+        agent: false,
+      });
+      proxyReq.on("connect", (res, socket, head) => {
+        tunnelSocket = socket;
+        if (res.statusCode !== 200) {
+          failWith(Object.assign(new Error("proxy_connect_failed"), { code: "PROXY_CONNECT_FAILED" }));
+          return;
+        }
+        try {
+          if (head?.length) socket.unshift(head);
+          socket.on("error", failWith);
+          sendDirect(socket);
+        } catch (err) {
+          failWith(err);
+        }
+      });
+      proxyReq.on("error", failWith);
+      proxyReq.end();
+    } catch (err) {
+      failWith(err);
+    }
   });
 }
 
@@ -445,14 +472,14 @@ export function createCodexQuotaCache(env = {}, { fetchJson = fetchJsonWithProxy
         ...emptyQuotaResult({
           source: "session_log",
           sampledAt: fallback.sampledAt,
-          stale: !Number.isFinite(ageMs) || ageMs > SESSION_LOG_STALE_MS,
+          stale: !Number.isFinite(ageMs) || ageMs < -5 * 60_000 || ageMs > SESSION_LOG_STALE_MS,
           error: live.error,
         }),
         windows: fallback.windows,
         credits: fallback.credits,
       };
     }
-    return emptyQuotaResult({ source: "unavailable", error: live.error, stale: true, sampledAt: null });
+    return emptyQuotaResult({ error: live.error });
   };
 
   return async (force = false) => {
