@@ -194,6 +194,8 @@ export async function handleEntityRoutes({
     const { manifest, dir } = createOrBindProject(paths.companyDir, {
       slug,
       name: body.name,
+      ...(body.stage !== undefined ? { stage: body.stage } : {}),
+      ...(body.rules !== undefined ? { rules: body.rules } : {}),
       lead: leadId,
       members: initialMembers,
       tempMembers: initialTempMembers,

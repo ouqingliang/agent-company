@@ -394,10 +394,10 @@ test("Fix 5a/5b/5c: Slim resume anchor, 0-Token wait-for-idle upgrade queue, and
   assert.ok(steady.length < cold.length * 0.4, `expected slim resume anchor, got ${steady.length} vs ${cold.length}`);
   assert.match(steady, /invoke_subagent/);
   assert.match(steady, /platform-lead/);
-  assert.doesNotMatch(steady, /默认全部直接办完再报结果/);
+  assert.doesNotMatch(steady, /老板明确交办的活默认即一次性闭环授权/);
   assert.match(steady, /禁结尾反问要不要办/);
   assert.match(changed, /\[上下文变更提示\]/);
-  assert.match(changed, /默认全部直接办完再报结果/);
+  assert.match(changed, /老板明确交办的活默认即一次性闭环授权/);
 
   // 5b) 0-Token wait-for-idle upgrade queue (409 mentions --wait, idempotent enqueue, status, cancel, auto-trigger on idle)
   const exitCodes = [];

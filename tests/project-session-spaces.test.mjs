@@ -553,3 +553,54 @@ test("6. P1-4: non-CEO chatRoomKey buckets messages/drafts per session and updat
     globalThis.CSS = prevCss;
   }
 });
+
+test("project.json stage/rules persist, preserve on omit, inject into prompts, bump contextHash, and stay backward-compatible", async () => {
+  const { createOrBindProject, readProjectManifest, addProjectMember } = await import("../src/core/projects.mjs");
+  const { buildRoleSystemPrompt, buildResumeRoleAnchor, computeContextHash } = await import("../src/execution/prompt-builder.mjs");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "proj-stage-rules-"));
+  try {
+    // Legacy project.json without stage/rules
+    const legacyDir = path.join(tmpDir, "projects", "legacy-proj");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, "project.json"), JSON.stringify({ slug: "legacy-proj", name: "旧项目" }), "utf8");
+    const legacy = readProjectManifest(tmpDir, "legacy-proj");
+    assert.equal(legacy.stage, "");
+    assert.deepEqual(legacy.rules, []);
+
+    // Create/bind with stage + rules
+    const { manifest } = createOrBindProject(tmpDir, {
+      slug: "acc-test",
+      name: "ACC 测试项目",
+      stage: "起步开发",
+      rules: ["老板交办默认闭环", "仅内部 5 人高频使用", "老板交办默认闭环"],
+      members: ["ceo"],
+    });
+    assert.equal(manifest.stage, "起步开发");
+    assert.deepEqual(manifest.rules, ["老板交办默认闭环", "仅内部 5 人高频使用"]);
+
+    // Omit stage/rules on subsequent update or addProjectMember -> preserved
+    const rebound = createOrBindProject(tmpDir, { slug: "acc-test", summary: "updated" }).manifest;
+    assert.equal(rebound.stage, "起步开发");
+    assert.deepEqual(rebound.rules, ["老板交办默认闭环", "仅内部 5 人高频使用"]);
+    const withMember = addProjectMember(tmpDir, "acc-test", "platform-lead");
+    assert.equal(withMember.stage, "起步开发");
+    assert.deepEqual(withMember.rules, ["老板交办默认闭环", "仅内部 5 人高频使用"]);
+
+    // Prompt injection & contextHash sensitivity
+    const role = { id: "ceo", name: "CEO", tier: 1, reportsTo: "owner", runtime: "mock" };
+    const sysPrompt = buildRoleSystemPrompt({ role, project: manifest, cwd: tmpDir });
+    const resumeAnchor = buildResumeRoleAnchor({ role, project: manifest, cwd: tmpDir });
+    assert.match(sysPrompt, /当前项目空间：ACC 测试项目（`acc-test`）｜阶段：起步开发。/);
+    assert.match(sysPrompt, /## 本项目活规矩（进入即生效）\n- 老板交办默认闭环\n- 仅内部 5 人高频使用/);
+    assert.match(resumeAnchor, /阶段：起步开发/);
+    assert.match(resumeAnchor, /本项目活规矩（进入即生效）/);
+
+    const h1 = computeContextHash("", "", { role, rules: "r", project: manifest });
+    const hStage = computeContextHash("", "", { role, rules: "r", project: { ...manifest, stage: "线上运行" } });
+    const hRules = computeContextHash("", "", { role, rules: "r", project: { ...manifest, rules: [...manifest.rules, "新增规矩"] } });
+    assert.notEqual(h1, hStage, "stage change must change contextHash");
+    assert.notEqual(h1, hRules, "rules change must change contextHash");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

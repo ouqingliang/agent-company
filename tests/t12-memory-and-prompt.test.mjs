@@ -517,7 +517,7 @@ test("T12-5. T2 co delegate defaults to async+wake (--sync still sync), T2-with-
   for (const manager of [ceo, role]) {
     const sysPrompt = buildRoleSystemPrompt({ ...args, role: manager, directReports: [] });
     assert.match(sysPrompt, manager === ceo ? /CEO 全局自治/ : /仅限自主增删改直属 Tier 3 岗位/);
-    assert.match(sysPrompt, /自主权与审批边界[\s\S]*默认全部直接办完再报结果.*明确 Bug 修复.*禁结尾反问要不要办.*仅 3 类红线（重大架构方向取舍、重大流程与核心交互变更、合入主干或生产发布）前先走 co decide 请示.*严禁擅动/);
+    assert.match(sysPrompt, /自主权与审批边界[\s\S]*一次性闭环授权.*禁重复发 co decide 或结尾反问.*修 Bug.*仅真正高危操作先走 co decide.*动线上生产业务.*全平台核心架构改动.*project\.json（stage\/rules）/);
     assert.doesNotMatch(sysPrompt, /🟢|🟡|🔴|三色自主权边界/);
     for (const directReports of [[], reports]) {
       const steadyAnchor = buildResumeRoleAnchor({ ...args, role: manager, directReports });
@@ -530,7 +530,7 @@ test("T12-5. T2 co delegate defaults to async+wake (--sync still sync), T2-with-
         directReports,
         contextDelta: { prevHash: "aaaa11112222", nextHash: "bbbb33334444" },
       });
-      assert.match(deltaAnchor, /默认全部直接办完再报结果.*明确 Bug 修复.*仅 3 类红线（重大架构方向取舍、重大流程与核心交互变更、合入主干或生产发布）前先走 co decide 请示.*严禁擅动/);
+      assert.match(deltaAnchor, /一次性闭环授权.*禁重复发 co decide 或结尾反问.*修 Bug.*仅真正高危操作先走 co decide.*动线上生产业务.*全平台核心架构改动.*project\.json（stage\/rules）/);
       assert.doesNotMatch(deltaAnchor, /🟢|🟡|🔴/);
     }
   }

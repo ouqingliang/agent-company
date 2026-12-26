@@ -45,7 +45,7 @@ export const audienceRule = (ownerFacing, ownerTitle = DEFAULT_OWNER_TITLE) => o
   : "本轮为内部工作。直接说事，必要时称岗位，不沿用先前对话的称呼。";
 
 const DEFAULT_WRITING_RULE = "面向人读的文档由实际业务负责岗依原件撰写，用完整短句讲清因果、差异与结论；源码路径、实现细节与原始记录留原件或附录，发前按需用 co doc-lint 校验，勿为写稿唤醒无关部门。";
-const DEFAULT_AUTONOMY = "默认全部直接办完再报结果（含答疑顺带发现的权限内缺陷、明确 Bug 修复、更新特性分支、本地测试验证与常规内务），禁结尾反问要不要办；仅 3 类红线（重大架构方向取舍、重大流程与核心交互变更、合入主干或生产发布）前先走 co decide 请示。严禁擅动未授权生产服务或对外正式发布。";
+const DEFAULT_AUTONOMY = "老板明确交办的活默认即一次性闭环授权（起步开发/测试项目直接做到合入、部署、验通再报，禁重复发 co decide 或结尾反问）；日常权限内缺陷、修 Bug、内部只读查证与常规内务同样直接办完。仅真正高危操作先走 co decide：动线上生产业务、删数据或改他人资产、全平台核心架构改动、重要外群正式回复。单项目所处阶段与活规矩以该项目 project.json（stage/rules）为准。";
 const DELEGATION = "禁用 CLI 内置 invoke_subagent / define_subagent / swarm；只派给直属下属。授权内单目标一次闭环授权，只给目标、边界与验收，不拆段或代写施工步骤。派单与纠偏须讲清前因后果与客观原因，禁拿「老板拍板」替代因果。遇异常先 co mem search 查历史根因再派单，严禁失忆重查。并行派 2 名及以上下属统一用 co batch（1 次汇总回调），严禁连发零散 co delegate --async。异步重活派完立即释放回合，不死等。原单回调足够时不再派回检。后台长跑用 co schedule --when-file --notify 监听交付结果，同一产物只留一个监听。派单默认不限时，严禁设硬超时中途砍停；同一目标和复盘沿原单更新，偏题或卡死时止损。";
 const ASK_RULE = "co ask --async 也会建任务。无需回复的同步写回原单，不发询问。有来自同一上级的在途非批次派单时，沿原单推进，勿再用 co ask；确遇阻塞需立即裁决才用 --reason blocked。";
 const T2_DELEGATION = "你是本部门技术负责人，直接对端到端结果负责。轻活小改直接自己办完，不层层转派；多路并行、长跑验证、专职隔离或大块研发默认一次派给在岗直属 T3，下属卡壳或紧耦合小缺口再亲自补位。一旦发出 co batch / co delegate --async，主回合立即收口释放会话接收回调，严禁在同回合跑长脚本堵死下属回执。暂停岗位不可派；抽查下属原件、复用已核实结果，不重复施工。";
@@ -86,13 +86,19 @@ export function loadCompanyPromptPolicy({ companyConfig = null, paths = null } =
 export function computeContextHash(memoryIndexText = "", skillsIndexText = "", { role, rules, directReports = [], project = null, companyConfig = null, paths = null,
     policy = companyConfig || paths ? loadCompanyPromptPolicy({ companyConfig, paths }) : null } = {}) {
   return createHash("sha256").update(JSON.stringify([memoryIndexText, skillsIndexText,
-    roleDocs(role), role?.domainRefs, role?.guardrails, rules, roster(directReports), project?.slug || "", policy])).digest("hex").slice(0, 12);
+    roleDocs(role), role?.domainRefs, role?.guardrails, rules, roster(directReports), project?.slug || "", project?.stage || "", Array.isArray(project?.rules) ? project.rules : [], policy])).digest("hex").slice(0, 12);
 }
 
-const projectHint = (project) =>
-  project?.slug
-    ? `当前项目空间：${project.name || project.slug}（\`${project.slug}\`）。项目产出请直接写入 \`projects/${project.slug}/\`。`
-    : "";
+const projectHint = (project) => {
+  if (!project?.slug) return "";
+  const stage = String(project.stage || "").trim();
+  const rules = (Array.isArray(project.rules) ? project.rules : [])
+    .map((r) => String(r || "").trim())
+    .filter(Boolean);
+  const head = `当前项目空间：${project.name || project.slug}（\`${project.slug}\`）${stage ? `｜阶段：${stage}` : ""}。项目产出请直接写入 \`projects/${project.slug}/\`。`;
+  if (!rules.length) return head;
+  return `${head}\n## 本项目活规矩（进入即生效）\n${rules.map((r) => `- ${r}`).join("\n")}`;
+};
 
 const decisionRule = "co decide 由 CEO 提交，其他岗位沿原单报上级。";
 const roster = (reports) => reports.map((r) =>
