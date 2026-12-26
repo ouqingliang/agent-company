@@ -473,3 +473,112 @@ test("4. Multi-project concurrent routing, failure delivery, idempotency, exempt
     migrated.close();
   }
 });
+
+test("5. R1 fixes: ownerFacing defers on follow-up, failed batch does not steal reply slot, >1200-char nested summary stays intact", async (t) => {
+  const { orch, db } = makeFixture(t);
+  const ceoSess = orch.createRoleTopicSession("ceo", { title: "R1Fixes", projectSlug: "acc" });
+
+  // 5a) P1-1: CEO direct batch spawns follow-up async child during barrier_callback -> must NOT push premature owner message
+  const ownerPushes = [];
+  t.mock.method(orch, "publishCeoCallbackReport", async (report) => {
+    ownerPushes.push(report?.content || "");
+    return { ok: true };
+  });
+  const origExec = orch.executeRoleRun.bind(orch);
+  let ceoSpawnedFollowUp = false;
+  t.mock.method(orch, "executeRoleRun", async (opts) => {
+    if (opts.roleId === "ceo" && opts.triggerType === "barrier_callback" && !ceoSpawnedFollowUp) {
+      ceoSpawnedFollowUp = true;
+      await orch.delegateTask({
+        fromRole: "ceo",
+        toRole: "lead",
+        callerSessionId: opts.sessionId,
+        parentTaskId: opts.taskId,
+        title: "CEO 补派复核",
+        description: "follow-up check",
+        async: true,
+        wakeCaller: true,
+      });
+      return { ...(await origExec(opts)), text: "CEO 中途补派，暂不推老板" };
+    }
+    return origExec(opts);
+  });
+
+  await orch.delegateBatch({
+    fromRole: "ceo",
+    callerSessionId: ceoSess.id,
+    title: "CEO 直派批次",
+    triggerMode: BARRIER_TRIGGER_MODE.ALL_SETTLED,
+    tasks: [{ toRole: "lead", title: "子项", description: "first pass" }],
+  });
+  await orch.waitForDrain();
+  assert.equal(ownerPushes.length, 0, "ownerFacing barrier must defer owner push when CEO spawns follow-up subtask");
+
+  // 5b) P1-2: Failed sibling batch must NOT steal single reply slot while another batch under same origin is still pending
+  const origin = db.createTask({
+    id: "origin-two-batches",
+    title: "双批次父单",
+    description: "wait both",
+    createdBy: "ceo",
+    assignedTo: "lead",
+    callerSessionId: ceoSess.id,
+    expectsCallback: true,
+  });
+  const pendingChild = db.createTask({
+    id: "pending-child-b2",
+    parentId: origin.id,
+    title: "仍在途的另一批",
+    description: "still running",
+    createdBy: "lead",
+    assignedTo: "eng-b",
+    expectsCallback: true,
+  });
+  const failedAttempt = await deliverUnifiedReply(orch, {
+    originTask: origin,
+    roleId: "lead",
+    status: TASK_STATUS.FAILED,
+    text: "第一批提前失败",
+  });
+  assert.equal(failedAttempt.delivered, false);
+  assert.equal(failedAttempt.deferred, true, "failed reply must defer while sibling subtask is still pending");
+  assert.equal(db.getTask(origin.id).upstream_reported_at, null, "reply slot must not be stolen early");
+
+  // Finish the sibling and deliver the complete final reply
+  db.updateTask(pendingChild.id, { status: TASK_STATUS.DONE, resultSummary: "done" });
+  const finalText = "完整最终答卷：" + "X".repeat(1500) + "-TAIL-MARKER";
+  const parentBatch = orch.createBarrier({
+    callerRole: "ceo",
+    callerSessionId: ceoSess.id,
+    title: "外层嵌套批次",
+    triggerMode: BARRIER_TRIGGER_MODE.ALL_SETTLED,
+    expectedCount: 1,
+    sealed: true,
+    notifyOwner: false,
+  });
+  const nestedOrigin = db.createTask({
+    id: "nested-batch-member",
+    barrierId: parentBatch.id,
+    title: "嵌套成员",
+    description: "member",
+    createdBy: "ceo",
+    assignedTo: "lead",
+    callerSessionId: ceoSess.id,
+    expectsCallback: true,
+  });
+
+  // 5c) P1-3: >1200-char nested answer arrives intact in parent batch structured results
+  const finalAttempt = await deliverUnifiedReply(orch, {
+    originTask: nestedOrigin,
+    roleId: "lead",
+    status: TASK_STATUS.DONE,
+    text: finalText,
+  });
+  assert.equal(finalAttempt.delivered, true);
+  assert.equal(db.getTask(nestedOrigin.id).result_summary, finalText, "result_summary must not truncate nested answer");
+  const { buildBarrierStructuredResults } = await import("../src/core/barrier.mjs");
+  const structured = buildBarrierStructuredResults(orch, parentBatch.id);
+  assert.equal(structured.length, 1);
+  assert.ok(structured[0].summary.endsWith("-TAIL-MARKER"), "parent batch structured summary must retain full tail");
+  assert.equal(structured[0].summary.length, finalText.length);
+  await orch.waitForDrain();
+});

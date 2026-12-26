@@ -623,22 +623,29 @@ ${detailLines}
     }
 
     if (ownerFacing) {
-      const isFirstHit = triggerReason === "first_hit";
-      const hasFailure = !isFirstHit && (failedCount > 0 || triggerReason !== "all_done");
-      const headerIcon = hasFailure ? "⚠️" : "📬";
-      const statusLabel = isFirstHit
-        ? `竞速命中（命中 ${doneCount} / 已止损冗余 ${failedCount}）`
-        : hasFailure
-        ? `存在异常（完成 ${doneCount} / 失败 ${failedCount}）`
-        : `全部完成 (${doneCount}/${structuredResults.length})`;
-      const content = `${headerIcon} **CEO 批次主动汇报 · ${barrier.title}**（${statusLabel}）\n\n${
-        res.text || "(CEO 已完成多部门结果汇总)"
-      }`;
-      await orch.publishCeoCallbackReport({ content }, {
-        taskId: reviewTask.id, runId: res.runId, barrierId: barrier.id, settledTaskIds, barrierSummary: res.text || "", sessionId: barrier.caller_session_id || null,
+      const hasPendingFollowUp = hasPendingSubtasksForOrigin(orch, reviewTask.id, {
+        roleId: callerRoleId,
+        excludeTaskIds: [reviewTask.id],
+        excludeBarrierIds: [barrier.id],
       });
-      orch.broadcast("stats_updated", orch.getCombinedStats());
-      return;
+      if (!hasPendingFollowUp) {
+        const isFirstHit = triggerReason === "first_hit";
+        const hasFailure = !isFirstHit && (failedCount > 0 || triggerReason !== "all_done");
+        const headerIcon = hasFailure ? "⚠️" : "📬";
+        const statusLabel = isFirstHit
+          ? `竞速命中（命中 ${doneCount} / 已止损冗余 ${failedCount}）`
+          : hasFailure
+          ? `存在异常（完成 ${doneCount} / 失败 ${failedCount}）`
+          : `全部完成 (${doneCount}/${structuredResults.length})`;
+        const content = `${headerIcon} **CEO 批次主动汇报 · ${barrier.title}**（${statusLabel}）\n\n${
+          res.text || "(CEO 已完成多部门结果汇总)"
+        }`;
+        await orch.publishCeoCallbackReport({ content }, {
+          taskId: reviewTask.id, runId: res.runId, barrierId: barrier.id, settledTaskIds, barrierSummary: res.text || "", sessionId: barrier.caller_session_id || null,
+        });
+        orch.broadcast("stats_updated", orch.getCombinedStats());
+        return;
+      }
     }
 
     const completedBarrier = orch.db.updateBarrier(barrier.id, {

@@ -880,7 +880,6 @@ export async function deliverUnifiedReply(
   }
   const excluded = [freshOrigin.id, currentTaskId, ...excludeTaskIds].filter(Boolean);
   if (
-    status === TASK_STATUS.DONE &&
     hasPendingSubtasksForOrigin(orch, freshOrigin.id, {
       roleId,
       excludeTaskIds: excluded,
@@ -898,7 +897,7 @@ export async function deliverUnifiedReply(
   const nextStatus = status === TASK_STATUS.FAILED ? TASK_STATUS.FAILED : freshOrigin.status;
   const updated = orch.db.updateTask(freshOrigin.id, {
     status: nextStatus,
-    resultSummary: finalText.slice(0, 1200),
+    resultSummary: finalText,
   });
   if (updated) orch.broadcast("task_updated", updated);
   const latestOrigin = updated || freshOrigin;
