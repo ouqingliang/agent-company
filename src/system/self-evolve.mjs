@@ -37,6 +37,35 @@ export function getHeadCommit(rootDir) {
   return tryRunGit(["rev-parse", "HEAD"], rootDir);
 }
 
+function runCompanyRegressionGate({ rootDir, companyDir }) {
+  if (!companyDir) return { ok: true, skipped: true };
+  const scriptPath = path.join(path.resolve(companyDir), "evals", "regression", "run-regression.mjs");
+  if (!fs.existsSync(scriptPath)) return { ok: true, skipped: true };
+  try {
+    const resolvedCompany = path.resolve(companyDir);
+    execFileSync(process.execPath, [scriptPath], {
+      cwd: resolvedCompany,
+      env: {
+        ...cleanSandboxEnv(process.env),
+        AGENT_COMPANY_DIR: resolvedCompany,
+        AGENT_HQ_DIR: resolvedCompany,
+        AGENT_CODE_DIR: path.resolve(rootDir),
+      },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    return { ok: true, skipped: false, scriptPath };
+  } catch (err) {
+    const detail = `${err.stdout || ""}\n${err.stderr || err.message}`.trim();
+    return {
+      ok: false,
+      stage: "company_regression",
+      error: `公司级永久回归门禁失败，拒绝重启：\n${detail}`.trim(),
+    };
+  }
+}
+
 export function runQualityGate({
   rootDir,
   companyDir = null,
@@ -47,7 +76,9 @@ export function runQualityGate({
   if (worktree) {
     try {
       const res = runWorktreeSandboxCheck({ codeDir: rootDir, companyDir, includeWorkingTree, skipVerify });
-      return { ok: true, worktree: true, ...res };
+      const regRes = runCompanyRegressionGate({ rootDir, companyDir });
+      if (!regRes.ok) return regRes;
+      return { ok: true, worktree: true, companyRegression: regRes, ...res };
     } catch (err) {
       const msg = `${err.stdout || ""}\n${err.stderr || err.message}`.trim();
       return { ok: false, stage: "worktree_sandbox", error: `Worktree 沙箱门禁失败，拒绝重启：\n${msg}` };
@@ -75,7 +106,10 @@ export function runQualityGate({
       };
     }
   }
-  return { ok: true, worktree: false };
+
+  const regRes = runCompanyRegressionGate({ rootDir, companyDir });
+  if (!regRes.ok) return regRes;
+  return { ok: true, worktree: false, companyRegression: regRes };
 }
 
 /**

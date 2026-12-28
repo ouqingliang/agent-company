@@ -367,3 +367,24 @@ test("HR-6. memory-store v3->v4 migration, noTrack, dual-timeline facts, oversiz
   assert.match(barrierClipped, /fullLength=1510/);
   assert.match(barrierClipped, /完整输出见任务 task-abc123\/barrierId=bar-1/);
 });
+
+test("HR-7. runQualityGate executes optional <companyDir>/evals/regression/run-regression.mjs and blocks on failure", async (t) => {
+  const { runQualityGate } = await import("../src/system/self-evolve.mjs");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hr7-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const mockCode = path.join(root, "code");
+  const mockCompany = path.join(root, "company");
+  fs.mkdirSync(mockCode, { recursive: true });
+  writeFile(mockCode, "package.json", JSON.stringify({ name: "mock-code", scripts: { test: "node -e \"process.exit(0)\"" } }));
+  writeFile(mockCompany, "evals/regression/run-regression.mjs", "console.log('reg-ok');\n");
+
+  const okRes = runQualityGate({ rootDir: mockCode, companyDir: mockCompany, skipVerify: true });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.companyRegression?.skipped, false);
+
+  writeFile(mockCompany, "evals/regression/run-regression.mjs", "console.error('reg-boom'); process.exit(2);\n");
+  const failRes = runQualityGate({ rootDir: mockCode, companyDir: mockCompany, skipVerify: true });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.stage, "company_regression");
+  assert.match(failRes.error, /reg-boom/);
+});
