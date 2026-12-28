@@ -481,10 +481,19 @@ test("HT-11. dual-connection recordRuleFeedback atomicity & explicit id preserve
   assert.notEqual(rA1.id, rB.id, "distinct feedback events must not overwrite each other");
   assert.equal(rA2.id, rA1.id, "duplicate feedbackEventId must return existing row");
 
-  // Same event on dual connections must produce strictly 1 row.
+  // Same event on dual connections must produce strictly 1 row; raw duplicate insert must hit UNIQUE index.
   const c1 = s1.recordRuleFeedback({ ruleId: "rule-atomic", runId: "run-b", outcome: "relapse", feedbackEventId: "owner_msg:db:12", mountedAt: 1004 });
   const c2 = s2.recordRuleFeedback({ ruleId: "rule-atomic", runId: "run-b", outcome: "relapse", feedbackEventId: "owner_msg:db:12", mountedAt: 1005 });
   assert.equal(c1.id, c2.id);
+  // Empty string feedbackEventId must not overwrite an existing non-empty feedback_event_id.
+  const afterEmpty = s2.recordRuleFeedback({ id: rA1.id, ruleId: "rule-atomic", runId: "run-a", outcome: "passed", feedbackEventId: "   ", mountedAt: 1006 });
+  assert.equal(afterEmpty.feedback_event_id, "owner_msg:db:10");
+  assert.throws(
+    () => s2._openDb().prepare(
+      "INSERT INTO rule_telemetry (id, rule_id, run_id, role_id, project_slug, mounted_at, outcome, feedback_event_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    ).run("dup-id", "rule-atomic", "run-b", "ceo", "p", 1007, "relapse", "owner_msg:db:12"),
+    /UNIQUE constraint failed/
+  );
 
   const report = s1.getRuleTelemetry({ ruleId: "rule-atomic", relapseMinFeedback: 3, relapseRateThreshold: 0.5 });
   assert.equal(report.totalFeedback, 3);
@@ -506,13 +515,18 @@ test("HT-12. _listRecentSessionRunIds error propagates and does NOT advance mono
   });
   t.after(() => consolidator.destroy());
 
-  const orig = consolidator._listRecentSessionRunIds.bind(consolidator);
-  consolidator._listRecentSessionRunIds = () => { throw new Error("SQLITE_BUSY: database is locked"); };
+  const origPrepare = db.db.prepare.bind(db.db);
+  db.db.prepare = (sql, ...args) => {
+    if (String(sql).includes("SELECT id FROM runs")) {
+      throw new Error("SQLITE_BUSY: database is locked");
+    }
+    return origPrepare(sql, ...args);
+  };
   await assert.rejects(() => consolidator.flushSession("ceo", "sess-err"), /SQLITE_BUSY/);
   assert.equal(consolidator.getSessionCursor("ceo", "sess-err"), 0, "cursor must not advance when run lookup fails");
 
   // Recovery succeeds and advances cursor cleanly.
-  consolidator._listRecentSessionRunIds = orig;
+  db.db.prepare = origPrepare;
   const ok = await consolidator.flushSession("ceo", "sess-err");
   assert.equal(ok.skipped, false);
   assert.ok(ok.cursorTo > 0);

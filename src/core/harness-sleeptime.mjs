@@ -263,30 +263,31 @@ export class SessionIdleConsolidator {
       let firstError = null;
       let hasError = false;
       try {
-        lastResult = await this._runFlush(channel, sessionId, { roleId, projectSlug });
-      } catch (err) {
-        hasError = true;
-        firstError = err;
-      }
-      // Drain follow-up triggers that arrived while the previous flush was in flight
-      // (both success and error paths) so newly arrived messages are never stranded.
-      while (!this.disposed && this.pendingReflush.has(key)) {
-        this.pendingReflush.delete(key);
         try {
           lastResult = await this._runFlush(channel, sessionId, { roleId, projectSlug });
-        } catch (followErr) {
-          if (this.onError) this.onError(followErr, { channel, sessionId, roleId, projectSlug });
-          else if (!hasError) {
-            hasError = true;
-            firstError = followErr;
+        } catch (err) {
+          hasError = true;
+          firstError = err;
+        }
+        // Drain follow-up triggers atomically with clearing inFlight (no await between loop exit and delete).
+        while (!this.disposed && this.pendingReflush.has(key)) {
+          this.pendingReflush.delete(key);
+          try {
+            lastResult = await this._runFlush(channel, sessionId, { roleId, projectSlug });
+          } catch (followErr) {
+            if (this.onError) this.onError(followErr, { channel, sessionId, roleId, projectSlug });
+            if (!hasError) {
+              hasError = true;
+              firstError = followErr;
+            }
           }
         }
+      } finally {
+        this.inFlight.delete(key);
       }
       if (hasError) throw firstError;
       return lastResult;
-    })().finally(() => {
-      this.inFlight.delete(key);
-    });
+    })();
     this.inFlight.set(key, runner);
     return runner;
   }
@@ -325,10 +326,9 @@ export class SessionIdleConsolidator {
       }
     }
 
-    let corrections = 0;
     let relapsesRecorded = 0;
     const correctionMsgs = rows.filter((m) => isCorrectionSignal(m.content));
-    corrections = correctionMsgs.length;
+    const corrections = correctionMsgs.length;
     if (correctionMsgs.length > 0) {
       if (typeof this.memoryStore?.recordRuleFeedback !== "function" || typeof this.memoryStore?.listRecentMountedRules !== "function") {
         throw new Error("memoryStore.recordRuleFeedback and listRecentMountedRules are required for correction feedback");

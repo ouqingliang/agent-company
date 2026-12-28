@@ -370,13 +370,9 @@ export class MemoryStore {
         ON rule_telemetry(run_id, rule_id);
       PRAGMA user_version = ${MEMORY_SCHEMA_VERSION}`);
     }
-    try {
-      db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_rule_telemetry_rule_feedback
-        ON rule_telemetry(rule_id, feedback_event_id)
-        WHERE feedback_event_id IS NOT NULL`);
-    } catch (err) {
-      console.warn(`[memory-store] could not ensure unique rule_telemetry feedback index: ${err?.message || err}`);
-    }
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_rule_telemetry_rule_feedback
+      ON rule_telemetry(rule_id, feedback_event_id)
+      WHERE feedback_event_id IS NOT NULL`);
   }
 
   _openDb() {
@@ -852,7 +848,9 @@ export class MemoryStore {
     const resolvedOutcome = String(outcome ?? "").trim();
     if (!resolvedOutcome) throw Object.assign(new Error("outcome 不能为空"), { status: 400 });
     const resolvedFeedbackId = feedbackEventId ?? feedback_event_id ?? null;
-    const resolvedFeedbackKey = resolvedFeedbackId !== null && resolvedFeedbackId !== undefined ? String(resolvedFeedbackId) : null;
+    const resolvedFeedbackKey = resolvedFeedbackId !== null && resolvedFeedbackId !== undefined
+      ? String(resolvedFeedbackId).trim() || null
+      : null;
     const resolvedRuleId = String(ruleId ?? rule_id ?? "").trim();
     const resolvedRunId = String(runId ?? run_id ?? "").trim();
     const resolvedRoleId = String(roleId ?? role_id ?? "").trim();
@@ -877,7 +875,7 @@ export class MemoryStore {
         const existing = db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(String(id));
         if (existing) {
           const targetRuleId = resolvedRuleId || existing.rule_id;
-          if (resolvedFeedbackKey) {
+          if (resolvedFeedbackKey && targetRuleId !== resolvedRuleId) {
             const dup = db.prepare(
               "SELECT * FROM rule_telemetry WHERE rule_id = ? AND feedback_event_id = ? LIMIT 1"
             ).get(targetRuleId, resolvedFeedbackKey);
@@ -886,10 +884,11 @@ export class MemoryStore {
               return dup;
             }
           }
-          // Never overwrite an existing row that already carries a different feedback_event_id.
-          if (existing.feedback_event_id === null || !resolvedFeedbackKey) {
+          const hasExistingFeedback = existing.feedback_event_id !== null && String(existing.feedback_event_id).trim() !== "";
+          // Never overwrite an existing row that already carries a different non-empty feedback_event_id.
+          if (!hasExistingFeedback || !resolvedFeedbackKey) {
             db.prepare("UPDATE rule_telemetry SET outcome = ?, feedback_event_id = ? WHERE id = ?").run(
-              resolvedOutcome, resolvedFeedbackKey ?? existing.feedback_event_id, existing.id
+              resolvedOutcome, resolvedFeedbackKey ?? (hasExistingFeedback ? existing.feedback_event_id : null), existing.id
             );
             const updated = db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(existing.id);
             db.exec("COMMIT");
