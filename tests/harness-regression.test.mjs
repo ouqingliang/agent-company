@@ -330,6 +330,19 @@ test("HR-6. memory-store v3->v4 migration, noTrack, dual-timeline facts, oversiz
   assert.equal(matchesSkillScope(alphaMeta, { projectSlug: "beta", filePaths: ["src/alpha/index.mjs"] }), false);
   assert.equal(matchesSkillScope(alphaMeta, { projectSlug: "alpha", filePaths: ["src/beta/index.mjs"] }), false);
   assert.equal(matchesSkillScope(alphaMeta, { projectSlug: "alpha", filePaths: ["src/alpha/index.mjs"] }), true);
+  // Path traversal and malformed/ReDoS glob safety.
+  assert.equal(matchesSkillScope(alphaMeta, { projectSlug: "alpha", filePaths: ["src/alpha/../../other/file.mjs"] }), false);
+  assert.equal(matchesSkillScope(alphaMeta, { projectSlug: "alpha", filePaths: ["../src/alpha/index.mjs"] }), false);
+  assert.equal(matchesSkillScope({ globs: ["src/{unclosed.mjs"] }, { filePaths: ["src/{unclosed.mjs"] }), true);
+  const redosStart = Date.now();
+  assert.equal(
+    matchesSkillScope(
+      { globs: ["**/**/**/**/**/*.ts"] },
+      { filePaths: ["a/".repeat(40) + "file.js"] }
+    ),
+    false
+  );
+  assert.ok(Date.now() - redosStart < 200, "glob matching must stay linear-time without ReDoS");
 
   assert.deepEqual(
     matchSkillsForText(companyDir, "deploycheck", { projectSlug: "beta", filePaths: ["src/beta/a.mjs"] }).map((s) => s.name),

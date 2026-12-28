@@ -58,40 +58,133 @@ function parseScopeInline(key, value, out, seen) {
   pushUniqueStrings(out, seen, splitTopLevelItems(inner, delim));
 }
 
-function globToRegExp(pattern) {
-  const norm = String(pattern || "").replace(/\\/g, "/").replace(/^\.\//, "");
-  let regex = "";
-  let braceDepth = 0;
-  for (let i = 0; i < norm.length; i++) {
-    const ch = norm[i];
-    if (ch === "*") {
-      if (norm[i + 1] === "*") {
-        if (norm[i + 2] === "/") {
-          regex += "(?:.*/)?";
-          i += 2;
-        } else {
-          regex += ".*";
-          i += 1;
+const MAX_BRACE_EXPANSIONS = 32;
+
+function expandSingleBrace(pattern) {
+  const results = [pattern];
+  const out = [];
+  while (results.length && out.length < MAX_BRACE_EXPANSIONS) {
+    const cur = results.shift();
+    let depth = 0;
+    let start = -1;
+    let end = -1;
+    let hasTopComma = false;
+    const parts = [];
+    let partStart = 0;
+    for (let i = 0; i < cur.length; i++) {
+      const ch = cur[i];
+      if (ch === "{") {
+        if (depth === 0) { start = i; partStart = i + 1; hasTopComma = false; }
+        depth++;
+      } else if (ch === "," && depth === 1) {
+        hasTopComma = true;
+        parts.push(cur.slice(partStart, i));
+        partStart = i + 1;
+      } else if (ch === "}" && depth > 0) {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          if (hasTopComma) {
+            parts.push(cur.slice(partStart, i));
+            break;
+          }
+          start = -1;
+          end = -1;
+          parts.length = 0;
         }
-      } else {
-        regex += "[^/]*";
       }
-    } else if (ch === "?") {
-      regex += "[^/]";
-    } else if (ch === "{") {
-      braceDepth++;
-      regex += "(?:";
-    } else if (ch === "}" && braceDepth > 0) {
-      braceDepth--;
-      regex += ")";
-    } else if (ch === "," && braceDepth > 0) {
-      regex += "|";
+    }
+    if (start >= 0 && end > start && parts.length > 0) {
+      const prefix = cur.slice(0, start);
+      const suffix = cur.slice(end + 1);
+      for (const p of parts) {
+        if (results.length + out.length >= MAX_BRACE_EXPANSIONS) break;
+        results.push(`${prefix}${p}${suffix}`);
+      }
     } else {
-      regex += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      out.push(cur);
     }
   }
-  const anchored = norm.startsWith("/") ? `^${regex}$` : `(?:^|/)${regex}$`;
-  return new RegExp(anchored);
+  return out;
+}
+
+// Linear-time wildcard matcher for a single path segment (no RegExp, zero ReDoS risk).
+function matchSegmentWildcard(pat, text) {
+  let pi = 0;
+  let ti = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (ti < text.length) {
+    if (pi < pat.length && (pat[pi] === "?" || pat[pi] === text[ti])) {
+      pi++;
+      ti++;
+    } else if (pi < pat.length && pat[pi] === "*") {
+      starIdx = pi;
+      matchIdx = ti;
+      pi++;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx++;
+      ti = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pat.length && pat[pi] === "*") pi++;
+  return pi === pat.length;
+}
+
+// Iterative segment matcher supporting `**`, `*`, `?` in O(P * S) time (zero backtracking).
+function matchNormalizedSegments(patSegs, pathSegs, anchored) {
+  const m = patSegs.length;
+  const n = pathSegs.length;
+  const dp = new Uint8Array((m + 1) * (n + 1));
+  const idx = (i, j) => i * (n + 1) + j;
+  if (anchored) {
+    dp[idx(0, 0)] = 1;
+  } else {
+    for (let j = 0; j <= n; j++) dp[idx(0, j)] = 1;
+  }
+  for (let i = 1; i <= m; i++) {
+    const p = patSegs[i - 1];
+    if (p === "**") {
+      for (let j = 0; j <= n; j++) {
+        dp[idx(i, j)] = dp[idx(i - 1, j)] || (j > 0 && dp[idx(i, j - 1)]) ? 1 : 0;
+      }
+    } else {
+      for (let j = 1; j <= n; j++) {
+        dp[idx(i, j)] = dp[idx(i - 1, j - 1)] && matchSegmentWildcard(p, pathSegs[j - 1]) ? 1 : 0;
+      }
+    }
+  }
+  return dp[idx(m, n)] === 1;
+}
+
+function normalizeScopeCandidate(raw) {
+  const s = String(raw || "").replace(/\\/g, "/").trim();
+  if (!s || s.includes("\0")) return null;
+  const norm = path.posix.normalize(s).replace(/\/+$/, "");
+  if (!norm || norm === ".") return null;
+  const segs = norm.split("/");
+  if (segs.includes("..")) return null;
+  return norm;
+}
+
+function matchesGlobPattern(rawPattern, candidateNorm) {
+  const expanded = expandSingleBrace(String(rawPattern || "").replace(/\\/g, "/").trim());
+  const candAnchored = candidateNorm.startsWith("/");
+  const candSegs = candidateNorm.replace(/^\/+/, "").split("/").filter(Boolean);
+  for (const patRaw of expanded) {
+    if (!patRaw || patRaw.includes("\0")) continue;
+    const anchored = patRaw.startsWith("/");
+    const patNorm = path.posix.normalize(patRaw).replace(/^\.\//, "").replace(/\/+$/, "");
+    if (!patNorm || patNorm === ".") continue;
+    const patSegs = patNorm.replace(/^\/+/, "").split("/").filter(Boolean);
+    if (patSegs.includes("..")) continue;
+    if (anchored && !candAnchored) continue;
+    if (matchNormalizedSegments(patSegs, candSegs, anchored)) return true;
+  }
+  return false;
 }
 
 export function matchesSkillScope(skill, { projectSlug = "", filePaths = [], cwd = "" } = {}) {
@@ -112,11 +205,10 @@ export function matchesSkillScope(skill, { projectSlug = "", filePaths = [], cwd
   if (globs.length > 0) {
     const rawPaths = Array.isArray(filePaths) ? filePaths : (filePaths ? [filePaths] : []);
     const candidates = [...rawPaths, ...(cwd ? [cwd] : [])]
-      .map((p) => String(p || "").replace(/\\/g, "/").replace(/\/+$/, ""))
+      .map(normalizeScopeCandidate)
       .filter(Boolean);
     if (!candidates.length) return false;
-    const compiled = globs.map(globToRegExp);
-    const matchedGlob = candidates.some((candidate) => compiled.some((re) => re.test(candidate)));
+    const matchedGlob = candidates.some((candidate) => globs.some((pat) => matchesGlobPattern(pat, candidate)));
     if (!matchedGlob) return false;
   }
 

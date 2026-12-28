@@ -3102,17 +3102,17 @@ export class CompanyOrchestrator extends EventEmitter {
       activity: triggerType === "steer" ? "接收上级纠偏并继续推进" : sessionIdToUse ? "续接常驻会话..." : "开启新会话...",
     });
     if (Array.isArray(_mountedSkills) && _mountedSkills.length && typeof this.memoryStore?.recordRuleMount === "function") {
-      try {
-        for (const skill of _mountedSkills) {
+      for (const skill of _mountedSkills) {
+        try {
           this.memoryStore.recordRuleMount({
             ruleId: skill.name,
             runId,
             roleId,
             projectSlug: _projectSlug || "",
           });
+        } catch (err) {
+          console.warn(`[orchestrator] recordRuleMount failed (rule=${skill?.name}, run=${runId}): ${err?.message || err}`);
         }
-      } catch {
-        // Never fail a role run on rule telemetry write errors.
       }
     }
 
