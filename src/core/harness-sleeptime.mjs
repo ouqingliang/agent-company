@@ -313,7 +313,7 @@ export class SessionIdleConsolidator {
           limit: cfg.maxRulesPerFeedback,
         });
         for (const msg of correctionMsgs) {
-          const feedbackEventId = `corr:${channel}:${sessionId || "default"}:${msg.id}`;
+          const feedbackEventId = `owner_msg:db:${msg.id}`;
           for (const rule of recentRules) {
             this.memoryStore.recordRuleFeedback({
               ruleId: rule.rule_id,

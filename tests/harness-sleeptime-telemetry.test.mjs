@@ -271,8 +271,8 @@ test("HT-5 & HT-6. Correction links relapse feedback idempotently and flags reti
   assert.equal(res1.corrections, 2);
   assert.equal(res1.relapsesRecorded, 4);
 
-  // Idempotency check: re-recording exact same feedbackEventId MUST NOT duplicate rows or increment counts.
-  const fbId1 = `corr:ceo:sess-r:${c1.id}`;
+  // Idempotency check: re-recording exact same canonical feedbackEventId (e.g. from patrol) MUST NOT duplicate rows or increment counts.
+  const fbId1 = `owner_msg:db:${c1.id}`;
   memoryStore.recordRuleFeedback({ ruleId: "weak-text-rule", runId: "run-1", roleId: "ceo", projectSlug: "alpha", outcome: "relapse", feedbackEventId: fbId1 });
   const beforeThreshold = memoryStore.getRuleTelemetry({
     ruleId: "weak-text-rule",
@@ -354,4 +354,54 @@ test("HT-7 & HT-8. app.close()/destroy() clears timers cleanly and sendOwnerMess
   assert.equal(app.orchestrator.idleConsolidator.pendingCount(), 0);
   assert.equal(app.orchestrator.idleConsolidator.disposed, true);
   assert.equal(app.orchestrator.idleConsolidator.schedule("ceo", "sess-after-close").scheduled, false);
+});
+
+test("HT-9. single-mount rule still accumulates repeated owner corrections across idle flushes", async (t) => {
+  const nowMs = Date.parse("2026-12-28T09:00:00.000Z");
+  const harness = {
+    enabled: true,
+    idleDebounceMinutes: 1,
+    minNewMessages: 1,
+    relapseMinFeedback: 3,
+    relapseRateThreshold: 0.5,
+    telemetryLookbackDays: 7,
+    maxRulesPerFeedback: 5,
+    relapseOutcomes: ["relapse"],
+  };
+  const { db, memoryStore } = makeStores(t, harness);
+  db.createRun({
+    id: "run-single",
+    roleId: "ceo",
+    sessionId: "sess-single",
+    triggerType: "owner_chat",
+    runtime: "mock",
+    model: "mock",
+    promptPreview: "p",
+  });
+  db.db.prepare("UPDATE runs SET started_at = ? WHERE id = ?").run(new Date(nowMs - 1000).toISOString(), "run-single");
+  memoryStore.recordRuleMount({ ruleId: "sticky-weak-rule", runId: "run-single", roleId: "ceo", projectSlug: "beta", mountedAt: nowMs - 1000 });
+
+  const consolidator = new SessionIdleConsolidator({
+    db,
+    memoryStore,
+    getConfig: () => harness,
+    now: () => nowMs,
+  });
+  t.after(() => consolidator.destroy());
+
+  for (let i = 1; i <= 3; i++) {
+    db.addMessage({ channel: "ceo", sender: "owner", recipient: "ceo", sessionId: "sess-single", content: `第${i}次纠偏：不对，不要再漏检` });
+    await consolidator.flushSession("ceo", "sess-single", { roleId: "ceo", projectSlug: "beta" });
+  }
+
+  const report = memoryStore.getRuleTelemetry({
+    ruleId: "sticky-weak-rule",
+    sinceMs: nowMs - 7 * 86_400_000,
+    relapseMinFeedback: 3,
+    relapseRateThreshold: 0.5,
+  });
+  assert.equal(report.totalFeedback, 3);
+  assert.equal(report.relapseCount, 3);
+  assert.equal(report.retirementCandidates.length, 1);
+  assert.equal(report.retirementCandidates[0].ruleId, "sticky-weak-rule");
 });

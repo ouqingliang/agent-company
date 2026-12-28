@@ -919,11 +919,6 @@ export class MemoryStore {
       ? Math.floor(Number(limit))
       : null;
 
-    const queryRows = (whereParts, params) => {
-      const sql = `SELECT * FROM rule_telemetry${whereParts.length ? " WHERE " + whereParts.join(" AND ") : ""} ORDER BY mounted_at DESC`;
-      return db.prepare(sql).all(...params);
-    };
-
     const dedupeByRule = (rows) => {
       const out = [];
       const seen = new Set();
@@ -937,19 +932,24 @@ export class MemoryStore {
     };
 
     const hasSince = sinceMs !== null && sinceMs !== undefined && Number.isFinite(Number(sinceMs));
+    const orderBy = "ORDER BY CASE WHEN feedback_event_id IS NULL THEN 0 ELSE 1 END, mounted_at DESC";
+    const queryPrioritized = (whereParts, params) => {
+      const sql = `SELECT * FROM rule_telemetry${whereParts.length ? " WHERE " + whereParts.join(" AND ") : ""} ${orderBy}`;
+      return db.prepare(sql).all(...params);
+    };
     if (cleanRunIds.length > 0) {
       const placeholders = cleanRunIds.map(() => "?").join(", ");
-      const where = [`run_id IN (${placeholders})`, "feedback_event_id IS NULL"];
+      const where = [`run_id IN (${placeholders})`];
       const params = [...cleanRunIds];
       if (hasSince) {
         where.push("mounted_at >= ?");
         params.push(Number(sinceMs));
       }
-      const matched = dedupeByRule(queryRows(where, params));
+      const matched = dedupeByRule(queryPrioritized(where, params));
       if (matched.length > 0) return matched;
     }
 
-    const where = ["feedback_event_id IS NULL"];
+    const where = [];
     const params = [];
     if (resolvedRole) {
       where.push("role_id = ?");
@@ -963,7 +963,7 @@ export class MemoryStore {
       where.push("mounted_at >= ?");
       params.push(Number(sinceMs));
     }
-    return dedupeByRule(queryRows(where, params));
+    return dedupeByRule(queryPrioritized(where, params));
   }
 
   getRuleTelemetry({
