@@ -487,12 +487,16 @@ export async function handleOpsRoutes({
     const { searchParams } = url;
     const rawArchive = searchParams.get("includeArchive");
     const includeArchive = rawArchive === "1" || rawArchive === "true";
+    const rawNoTrack = searchParams.get("noTrack");
+    const noTrack = rawNoTrack === "1" || rawNoTrack === "true";
     const results = memoryStore.search(searchParams.get("q"), {
       limit: searchParams.get("limit") ?? 10,
       scope: searchParams.get("scope") ?? "all",
       includeArchive,
+      noTrack,
     });
-    sendJson(res, 200, { results });
+    const skipped = memoryStore.indexedSkippedOversized || [];
+    sendJson(res, 200, skipped.length ? { results, skippedOversized: skipped } : { results });
     return true;
   }
   if (req.method === "POST" && pathname === "/api/memory/journal") {

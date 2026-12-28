@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "noAsk": {
+    "deferrals": [
+      {
+        "id": "no-ask-01",
+        "text": "已核对 3 条边界。\n\n您看这个方向对不对路？如果您点头，我就先把文档和检查脚本收口。"
+      },
+      {
+        "id": "no-ask-02",
+        "text": "服务已恢复且返回 200。\n\n您看要不要我先让工程同学复检一遍节点状态，再顺手更新说明文档？"
+      },
+      {
+        "id": "no-ask-03",
+        "text": "还有两处缺口待补。\n\n您点个头，我就立刻原地更新那份方案，更新完回读确认再同步给您。"
+      },
+      {
+        "id": "no-ask-04",
+        "text": "临时缓存仍在磁盘上。\n\n要不要我直接帮您清掉？"
+      }
+    ],
+    "exemptions": [
+      {
+        "id": "no-ask-exempt-01",
+        "text": "代码已过审。\n\n已为您发了一张合入主干并平稳升级的确认卡，您点头后我就安排合入并在空闲时平滑重启。"
+      },
+      {
+        "id": "no-ask-exempt-02",
+        "text": "未授权线上生产服务与生产集群，已保持只读不动。"
+      },
+      {
+        "id": "no-ask-exempt-03",
+        "text": "A 方案保留现有链路；B 方案直接重做。\n\n您看您怎么拍板？"
+      },
+      {
+        "id": "no-ask-exempt-04",
+        "text": "已核实根因并完成修复，单测全部通过，完整结果见原件。"
+      }
+    ]
+  },
+  "reportGate": {
+    "blocked": [
+      {
+        "id": "rg-01",
+        "label": "internal-task-id",
+        "text": "已完成 task-ab12cd-ef34 全部改动。"
+      },
+      {
+        "id": "rg-02",
+        "label": "internal-barrier-and-run",
+        "text": "批次 bar-123456-abcd 对应 run-654321-wxyz 已结束。"
+      },
+      {
+        "id": "rg-03",
+        "label": "internal-cli-command",
+        "text": "请执行 co delegate 派发后续核验。"
+      },
+      {
+        "id": "rg-04",
+        "label": "internal-flag",
+        "text": "本次调用携带 --ref-file 参数透传原文。"
+      },
+      {
+        "id": "rg-05",
+        "label": "platform-jargon",
+        "text": "异常细节见 stderr 与 ceo_inbox 表。"
+      }
+    ],
+    "customExtraTerms": [
+      {
+        "id": "rg-extra-01",
+        "text": "关联内部单号 TICKET-9021 已闭环。",
+        "extraTerms": [
+          {
+            "label": "外部工单编号",
+            "pattern": "\\bTICKET-\\d+\\b",
+            "flags": "g",
+            "replacement": "该工单"
+          }
+        ]
+      }
+    ]
+  },
+  "feishuDedup": {
+    "batchSize": 75,
+    "duplicateIds": ["evt-0001", "evt-0030", "evt-0074"]
+  },
+  "quotaPanel": {
+    "expectedPrimaryWindowMinutes": 300,
+    "expectedSecondaryWindowMinutes": 10080
+  }
+}

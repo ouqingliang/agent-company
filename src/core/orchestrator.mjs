@@ -29,7 +29,15 @@ import { abortMeeting, closeMeeting, interjectMeeting, startMeeting } from "./me
 import { assertValidWorkingDir, createAbortError } from "../execution/adapters/process-utils.mjs";
 import { REVIEWER, runUnbiasedReview } from "./review.mjs";
 import { getProjectMemberSet, normalizeProjectSlug, readProjectManifest } from "./projects.mjs";
-import { createBarrier, delegateBatch, evaluateBarrier, getBarrierDetail, sealBarrier } from "./barrier.mjs";
+import {
+  createBarrier,
+  delegateBatch,
+  evaluateBarrier,
+  formatSummaryPreview,
+  getBarrierDetail,
+  resolveSummaryPreviewMaxChars,
+  sealBarrier,
+} from "./barrier.mjs";
 import {
   askPeer,
   buildDelegationPrompt,
@@ -1132,13 +1140,14 @@ export class CompanyOrchestrator extends EventEmitter {
     try {
       const res = await item.fn(!primary, lockHolder);
       if ((item.taskIds || []).length > 1) {
-        const summaryText = (res?.text || "已合并至同批审阅执行").slice(0, 1200);
+        const previewMax = resolveSummaryPreviewMaxChars(this.configStore?.loadConfig?.());
+        const rawSummary = res?.text || "已合并至同批审阅执行";
         for (const tid of item.taskIds) {
           const t = this.db.getTask(tid);
           if (t && t.status === TASK_STATUS.QUEUED) {
             const updated = this.db.updateTask(tid, {
               status: TASK_STATUS.DONE,
-              resultSummary: summaryText,
+              resultSummary: formatSummaryPreview(rawSummary, previewMax, { taskId: tid, runId: res?.runId }),
             });
             if (updated) this.broadcast("task_updated", updated);
           }
@@ -1688,9 +1697,14 @@ export class CompanyOrchestrator extends EventEmitter {
       const nextArtifacts = existingArtifacts && typeof existingArtifacts === "object" && !Array.isArray(existingArtifacts)
         ? { ...existingArtifacts, orphanSubtasks: orphanSummaryItems }
         : { orphanSubtasks: orphanSummaryItems };
+      const previewMax = resolveSummaryPreviewMaxChars(this.configStore?.loadConfig?.());
       const nextSummary = ownerFacing
         ? latestTask.result_summary
-        : [latestTask.result_summary, notice].filter(Boolean).join("\n\n").slice(0, 1200);
+        : formatSummaryPreview(
+            [latestTask.result_summary, notice].filter(Boolean).join("\n\n"),
+            previewMax,
+            { taskId, runId }
+          );
       const updated = this.db.updateTask(taskId, {
         resultSummary: nextSummary,
         artifacts: nextArtifacts,
@@ -2612,7 +2626,14 @@ export class CompanyOrchestrator extends EventEmitter {
       : opts.actionTags
       ? [opts.actionTags]
       : [];
+    const targetRole = this.registry.get(opts.roleId);
+    const resolvedSession = targetRole ? this._resolvePlatformSession(opts.roleId, opts.sessionId || null) : null;
+    const effectiveTargetRole = targetRole ? resolveEffectiveRoleForSession(targetRole, resolvedSession) : null;
+    const platformSessionId = resolvedSession?.id || opts.sessionId || defaultRoleSessionId(opts.roleId);
+    const projectSlug = String(opts.projectSlug ?? resolvedSession?.project_slug ?? "").trim();
+    const skillCwd = opts.cwd || this._inheritedSessionCwd(resolvedSession, opts.stateless) || targetRole?.defaultDir || "";
     let effectivePrompt = opts.prompt;
+    let mountedSkills = [];
     if (
       (actionTags.length > 0 || triggerType === "owner_chat") &&
       this.paths?.companyDir &&
@@ -2621,18 +2642,20 @@ export class CompanyOrchestrator extends EventEmitter {
       const onDemand = loadOnDemandSkillContext(this.paths.companyDir, {
         text: opts.skillText ?? effectivePrompt,
         actionTags,
-      }).promptSection;
-      if (onDemand) effectivePrompt = `${effectivePrompt}\n\n${onDemand}`;
+        projectSlug,
+        filePaths: opts.filePaths || [],
+        cwd: skillCwd,
+      });
+      mountedSkills = Array.isArray(onDemand.mountedSkills) ? onDemand.mountedSkills : [];
+      if (onDemand.promptSection) effectivePrompt = `${effectivePrompt}\n\n${onDemand.promptSection}`;
     }
     const runOpts = effectivePrompt === opts.prompt ? opts : { ...opts, prompt: effectivePrompt };
-    const targetRole = this.registry.get(runOpts.roleId);
-    const resolvedSession = targetRole ? this._resolvePlatformSession(runOpts.roleId, runOpts.sessionId || null) : null;
-    const effectiveTargetRole = targetRole ? resolveEffectiveRoleForSession(targetRole, resolvedSession) : null;
-    const platformSessionId = resolvedSession?.id || runOpts.sessionId || defaultRoleSessionId(runOpts.roleId);
     const enrichedOpts = {
       ...runOpts,
       sessionId: platformSessionId,
       _roleSession: resolvedSession,
+      _mountedSkills: mountedSkills,
+      _projectSlug: projectSlug,
     };
     if (runOpts.taskId && targetRole) {
       const cwd = this._roleCwd(targetRole, runOpts.cwd || this._inheritedSessionCwd(resolvedSession, runOpts.stateless));
@@ -2775,7 +2798,11 @@ export class CompanyOrchestrator extends EventEmitter {
                 if (!currentTask?.upstream_reported_at) {
                   this.db.updateTask(opts.taskId, {
                     status: TASK_STATUS.DONE,
-                    resultSummary: cleanText.slice(0, 1200),
+                    resultSummary: formatSummaryPreview(
+                      cleanText,
+                      resolveSummaryPreviewMaxChars(this.configStore?.loadConfig?.()),
+                      { taskId: opts.taskId, runId: live.runId }
+                    ),
                   });
                   this.broadcast("task_updated", this.db.getTask(opts.taskId));
                 }
@@ -3018,6 +3045,8 @@ export class CompanyOrchestrator extends EventEmitter {
     injectedFailure = null,
     meetingSignal = null,
     lockHolder = null,
+    _mountedSkills = [],
+    _projectSlug = "",
   }) {
     if (taskId && this.db.getTask(taskId)?.status === TASK_STATUS.FAILED) {
       return { runId: null, sessionId: null, text: "", urgentActions: [], skippedCancelled: true };
@@ -3072,6 +3101,20 @@ export class CompanyOrchestrator extends EventEmitter {
       promptPreview: preserveOwnerDirect ? `[${OWNER_DIRECT_TITLE}]\n${prompt}` : prompt,
       activity: triggerType === "steer" ? "接收上级纠偏并继续推进" : sessionIdToUse ? "续接常驻会话..." : "开启新会话...",
     });
+    if (Array.isArray(_mountedSkills) && _mountedSkills.length && typeof this.memoryStore?.recordRuleMount === "function") {
+      try {
+        for (const skill of _mountedSkills) {
+          this.memoryStore.recordRuleMount({
+            ruleId: skill.name,
+            runId,
+            roleId,
+            projectSlug: _projectSlug || "",
+          });
+        }
+      } catch {
+        // Never fail a role run on rule telemetry write errors.
+      }
+    }
 
     const controller = new AbortController();
     this.activeAbortControllers.set(runId, {
@@ -3491,7 +3534,14 @@ export class CompanyOrchestrator extends EventEmitter {
       if (taskId && !skipMarkTaskDone) {
         const currentTask = this.db.getTask(taskId);
         if (!currentTask?.upstream_reported_at) {
-          this.db.updateTask(taskId, { status: TASK_STATUS.DONE, resultSummary: finalOutput.slice(0, 1200) });
+          this.db.updateTask(taskId, {
+            status: TASK_STATUS.DONE,
+            resultSummary: formatSummaryPreview(
+              finalOutput,
+              resolveSummaryPreviewMaxChars(this.configStore?.loadConfig?.()),
+              { taskId, runId }
+            ),
+          });
           this.broadcast("task_updated", this.db.getTask(taskId));
         }
         this._checkOrphanSubtasksOnDone({ taskId, roleId, runId, ownerFacing });
@@ -3576,7 +3626,16 @@ export class CompanyOrchestrator extends EventEmitter {
       this.db.addRunEvent(runId, roleId, hardTimedOut ? "hard_timeout" : "error", err.message);
 
       if (taskId) {
-        this.db.updateTask(taskId, { status: TASK_STATUS.FAILED, resultSummary: hardTimedOut ? err.message.slice(0, 1200) : `Error: ${err.message}` });
+        this.db.updateTask(taskId, {
+          status: TASK_STATUS.FAILED,
+          resultSummary: hardTimedOut
+            ? formatSummaryPreview(
+                err.message,
+                resolveSummaryPreviewMaxChars(this.configStore?.loadConfig?.()),
+                { taskId, runId }
+              )
+            : `Error: ${err.message}`,
+        });
         this.broadcast("task_updated", this.db.getTask(taskId));
         this.abortChildTasks({
           parentTaskId: taskId,
@@ -3945,7 +4004,12 @@ export class CompanyOrchestrator extends EventEmitter {
       const processedCount = this.db.markCeoInboxProcessedByTaskIds(settledTaskIds) + (inboxItemId ? 1 : 0);
       const barrier = barrierId && this.db.updateBarrier(barrierId, {
         status: BARRIER_STATUS.COMPLETED, reviewTaskId: taskId, ownerMessageId: message.id,
-        summary: (callback.barrierSummary ?? content ?? "").slice(0, 1200), completedAt: this.db.now(),
+        summary: formatSummaryPreview(
+          callback.barrierSummary ?? content ?? "",
+          resolveSummaryPreviewMaxChars(this.configStore?.loadConfig?.()),
+          { taskId, messageId: message.id, barrierId, runId }
+        ),
+        completedAt: this.db.now(),
       });
       if (key) this.db.deleteSchedulerState(key);
       return { message, inserted: !existing, barrier, processedCount };
@@ -4022,8 +4086,16 @@ export class CompanyOrchestrator extends EventEmitter {
     });
     this.broadcast("task_updated", recoveryTask);
 
+    const inboxSnippetMax = resolveSummaryPreviewMaxChars(
+      this.configStore?.loadConfig?.(),
+      this.configStore?.loadConfig?.()?.limits?.inboxSnippetMaxChars ?? 400
+    );
     const lines = items.map((item, idx) => {
-      const snippet = String(item.summary || "").replace(/\s+/g, " ").trim().slice(0, 400);
+      const snippet = formatSummaryPreview(
+        String(item.summary || "").replace(/\s+/g, " ").trim(),
+        inboxSnippetMax,
+        { taskId: item.task_id, messageId: item.id }
+      );
       return [
         `${idx + 1}. inboxId=${item.id} | from_role=\`${item.from_role}\` | task_id=\`${item.task_id}\` | status=\`${item.task_status}\``,
         `   标题: ${item.title}`,

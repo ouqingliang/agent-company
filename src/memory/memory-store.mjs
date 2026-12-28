@@ -6,8 +6,8 @@ import { companyFiles } from "../shared/company-files.mjs";
 import { assertSafeWorkspaceWrite, hasSensitiveCredentialSegment } from "../core/file-guard.mjs";
 
 const scopes = ["topics", "journal", "archive", "skills", "experiments", "projects", "workspaces"];
-const MAX_WORKSPACE_DOC_BYTES = 200 * 1024;
-const MEMORY_SCHEMA_VERSION = 3;
+export const DEFAULT_MAX_WORKSPACE_DOC_BYTES = 200 * 1024;
+const MEMORY_SCHEMA_VERSION = 4;
 const DECAY_FLOOR = 0.25;
 const DECAY_HALF_LIFE_DAYS = 30;
 const DECAY_LAMBDA = Math.LN2 / DECAY_HALF_LIFE_DAYS;
@@ -28,10 +28,65 @@ const STATUS_WEIGHTS = Object.freeze({
   superseded: 0.3,
 });
 const VALID_STATUSES = new Set(Object.keys(STATUS_WEIGHTS));
+const VALID_FACT_ACTIONS = new Set(["ADD", "UPDATE", "INVALIDATE", "NOOP"]);
+const DEFAULT_RELAPSE_OUTCOMES = Object.freeze(["relapsed", "corrected", "failed", "regression"]);
 const JOURNAL_DATE_RE = /(?:^|\/)(\d{4}-\d{2}-\d{2})\.md$/;
 const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const allCjk = new RegExp(cjk, "gu");
 const tokenize = text => text.replace(allCjk, " $& ");
+
+function resolveMaxWorkspaceDocBytes(option, companyConfig) {
+  const raw = option !== undefined ? option : companyConfig?.memory?.maxWorkspaceDocBytes;
+  if (raw === undefined) return DEFAULT_MAX_WORKSPACE_DOC_BYTES;
+  if (raw === null || raw === 0 || raw === Infinity) return Infinity;
+  const num = Number(raw);
+  if (Number.isFinite(num) && num > 0) return Math.floor(num);
+  return DEFAULT_MAX_WORKSPACE_DOC_BYTES;
+}
+
+function splitTextIntoByteChunks(text, maxBytes) {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0 || Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return [text];
+  }
+  const chunks = [];
+  const lines = text.split(/(?<=\n)/);
+  let current = "";
+  let currentBytes = 0;
+
+  const pushCurrent = () => {
+    if (current) {
+      chunks.push(current);
+      current = "";
+      currentBytes = 0;
+    }
+  };
+
+  for (const line of lines) {
+    const lineBytes = Buffer.byteLength(line, "utf8");
+    if (lineBytes <= maxBytes) {
+      if (currentBytes + lineBytes > maxBytes) pushCurrent();
+      current += line;
+      currentBytes += lineBytes;
+      continue;
+    }
+    pushCurrent();
+    let part = "";
+    let partBytes = 0;
+    for (const ch of line) {
+      const chBytes = Buffer.byteLength(ch, "utf8");
+      if (part && partBytes + chBytes > maxBytes) {
+        chunks.push(part);
+        part = "";
+        partBytes = 0;
+      }
+      part += ch;
+      partBytes += chBytes;
+    }
+    if (part) chunks.push(part);
+  }
+  pushCurrent();
+  return chunks.length ? chunks : [""];
+}
 
 export function parseMemoryFrontmatter(raw) {
   const defaults = { status: "active", supersededBy: "", importance: 1.0 };
@@ -149,11 +204,29 @@ function searchHit(row, terms, score) {
  * humans interact with CEO, not by manually reading raw agent markdown files.
  */
 export class MemoryStore {
-  constructor(memoryDir, { companyDir = null, companyConfig, ftsDbPath = null } = {}) {
+  constructor(
+    memoryDir,
+    {
+      companyDir = null,
+      companyConfig,
+      ftsDbPath = null,
+      maxWorkspaceDocBytes = undefined,
+      chunkOversized = undefined,
+      onOversized = null,
+    } = {}
+  ) {
     this.memoryDir = path.resolve(memoryDir);
     this.companyDir = path.resolve(companyDir || path.dirname(this.memoryDir));
     this.companyConfig = companyConfig;
     this.ftsDbPath = ftsDbPath ?? path.join(this.companyDir, "runtime", "memory-fts.sqlite");
+    this.maxWorkspaceDocBytes = resolveMaxWorkspaceDocBytes(maxWorkspaceDocBytes, companyConfig);
+    this.chunkOversized = chunkOversized !== undefined
+      ? Boolean(chunkOversized)
+      : Boolean(companyConfig?.memory?.chunkOversized);
+    this.onOversized = typeof onOversized === "function" ? onOversized : null;
+    this.indexedSkippedOversized = [];
+    this.indexedChunkedOversized = [];
+    this._warnedOversizedKeys = new Set();
     this.fts = null;
     this.indexPath = path.join(this.memoryDir, "INDEX.md");
     this.topicsDir = path.join(this.memoryDir, "topics");
@@ -246,13 +319,95 @@ export class MemoryStore {
     this.fts = null;
   }
 
-  _syncSearchIndex() {
+  _migrateSchema(db) {
+    const version = db.prepare("PRAGMA user_version").get().user_version;
+    if (version < 2) {
+      db.exec(`DROP TABLE IF EXISTS memory_fts;
+        CREATE VIRTUAL TABLE memory_fts USING fts5(
+          path UNINDEXED, scope UNINDEXED, mtime_ms UNINDEXED, size UNINDEXED,
+          raw_content UNINDEXED, tokenized_content, tokenized_path, tokenize='unicode61 remove_diacritics 1');`);
+    }
+    if (version < 3) {
+      db.exec(`CREATE TABLE IF NOT EXISTS memory_meta (
+        path TEXT PRIMARY KEY,
+        access_count INTEGER NOT NULL DEFAULT 0,
+        last_accessed_at INTEGER,
+        importance REAL NOT NULL DEFAULT 1.0,
+        status TEXT NOT NULL DEFAULT 'active',
+        superseded_by TEXT NOT NULL DEFAULT ''
+      );`);
+    }
+    if (version < MEMORY_SCHEMA_VERSION) {
+      db.exec(`CREATE TABLE IF NOT EXISTS memory_facts (
+        id TEXT PRIMARY KEY,
+        topic TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL DEFAULT '',
+        fact_key TEXT NOT NULL,
+        content TEXT NOT NULL,
+        source_ref TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        valid_at INTEGER NOT NULL,
+        invalid_at INTEGER,
+        superseded_by TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_memory_facts_active_key
+        ON memory_facts(topic, subject, fact_key, status);
+      CREATE TABLE IF NOT EXISTS rule_telemetry (
+        id TEXT PRIMARY KEY,
+        rule_id TEXT NOT NULL,
+        run_id TEXT NOT NULL DEFAULT '',
+        role_id TEXT NOT NULL DEFAULT '',
+        project_slug TEXT NOT NULL DEFAULT '',
+        mounted_at INTEGER NOT NULL,
+        outcome TEXT NOT NULL DEFAULT 'mounted',
+        feedback_event_id TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_rule_telemetry_rule_mounted
+        ON rule_telemetry(rule_id, mounted_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_rule_telemetry_run
+        ON rule_telemetry(run_id, rule_id);
+      PRAGMA user_version = ${MEMORY_SCHEMA_VERSION}`);
+    }
+  }
+
+  _openDb() {
     if (!this.fts) {
       fs.mkdirSync(path.dirname(this.ftsDbPath), { recursive: true });
       this.fts = new DatabaseSync(this.ftsDbPath);
       this.fts.exec("PRAGMA busy_timeout = 3000");
     }
     const db = this.fts;
+    const version = db.prepare("PRAGMA user_version").get().user_version;
+    if (version < MEMORY_SCHEMA_VERSION) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        this._migrateSchema(db);
+        db.exec("COMMIT");
+      } catch (err) {
+        try { db.exec("ROLLBACK"); } catch {}
+        throw err;
+      }
+    }
+    return db;
+  }
+
+  _emitOversizedWarning(entry) {
+    const key = `${entry.path}:${entry.mtimeMs}:${entry.size}:${entry.mode}`;
+    if (this._warnedOversizedKeys.has(key)) return;
+    this._warnedOversizedKeys.add(key);
+    if (this.onOversized) {
+      this.onOversized(entry);
+    } else if (entry.mode === "skipped") {
+      console.warn(
+        `[memory-store] 跳过超大文档索引: ${entry.path} (${entry.size}B > ${entry.maxBytes}B)，可调大 maxWorkspaceDocBytes 或启用 chunkOversized`
+      );
+    }
+  }
+
+  _syncSearchIndex() {
+    const db = this._openDb();
     const sources = [
       ["topics", this.memoryDir, "INDEX.md"], ["topics", this.topicsDir, "*.md"], ["journal", this.journalDir, "*.md"],
       ["archive", path.join(this.companyDir, "archive"), "**/*.md"], ["skills", path.join(this.companyDir, "skills"), "*/SKILL.md"],
@@ -264,26 +419,12 @@ export class MemoryStore {
       ["workspaces", path.join(this.companyDir, "workspaces"), "*/*/SUMMARY.md"],
       ["workspaces", path.join(this.companyDir, "workspaces"), "*/*/*/SUMMARY.md"],
     ];
+    const skippedOversized = [];
+    const chunkedOversized = [];
+    const pendingWarnings = [];
     db.exec("BEGIN IMMEDIATE");
     try {
-      const version = db.prepare("PRAGMA user_version").get().user_version;
-      if (version < 2) {
-        db.exec(`DROP TABLE IF EXISTS memory_fts;
-          CREATE VIRTUAL TABLE memory_fts USING fts5(
-            path UNINDEXED, scope UNINDEXED, mtime_ms UNINDEXED, size UNINDEXED,
-            raw_content UNINDEXED, tokenized_content, tokenized_path, tokenize='unicode61 remove_diacritics 1');`);
-      }
-      if (version < MEMORY_SCHEMA_VERSION) {
-        db.exec(`CREATE TABLE IF NOT EXISTS memory_meta (
-          path TEXT PRIMARY KEY,
-          access_count INTEGER NOT NULL DEFAULT 0,
-          last_accessed_at INTEGER,
-          importance REAL NOT NULL DEFAULT 1.0,
-          status TEXT NOT NULL DEFAULT 'active',
-          superseded_by TEXT NOT NULL DEFAULT ''
-        );
-        PRAGMA user_version = ${MEMORY_SCHEMA_VERSION}`);
-      }
+      this._migrateSchema(db);
       const upsertMeta = db.prepare(`INSERT INTO memory_meta(path, access_count, last_accessed_at, importance, status, superseded_by)
         VALUES(?, 0, NULL, ?, ?, ?)
         ON CONFLICT(path) DO UPDATE SET
@@ -292,7 +433,12 @@ export class MemoryStore {
           superseded_by = excluded.superseded_by`);
       const removeMeta = db.prepare("DELETE FROM memory_meta WHERE path = ?");
       const metaPaths = new Set(db.prepare("SELECT path FROM memory_meta").all().map((r) => r.path));
-      const known = new Map(db.prepare("SELECT rowid, path, mtime_ms, size, raw_content FROM memory_fts").all().map(row => [row.path, row]));
+      const known = new Map();
+      for (const row of db.prepare("SELECT rowid, path, mtime_ms, size, raw_content FROM memory_fts").all()) {
+        const list = known.get(row.path);
+        if (list) list.push(row);
+        else known.set(row.path, [row]);
+      }
       const insert = db.prepare("INSERT INTO memory_fts(path, scope, mtime_ms, size, raw_content, tokenized_content, tokenized_path) VALUES(?,?,?,?,?,?,?)");
       const remove = db.prepare("DELETE FROM memory_fts WHERE rowid = ?");
       for (const [scope, dir, pattern] of sources) {
@@ -304,21 +450,79 @@ export class MemoryStore {
               continue;
             }
           }
-          const prev = known.get(rel);
+          const prevRows = known.get(rel);
+          const prev = prevRows?.[0];
           try {
             const stat = fs.statSync(file);
-            if ((scope === "workspaces" || scope === "projects") && stat.size > MAX_WORKSPACE_DOC_BYTES) continue;
-            if (!prev || prev.mtime_ms !== stat.mtimeMs || prev.size !== stat.size) {
+            const isOversized = (scope === "workspaces" || scope === "projects")
+              && Number.isFinite(this.maxWorkspaceDocBytes)
+              && stat.size > this.maxWorkspaceDocBytes;
+            if (isOversized && !this.chunkOversized) {
+              const entry = {
+                path: rel,
+                scope,
+                size: stat.size,
+                mtimeMs: stat.mtimeMs,
+                maxBytes: this.maxWorkspaceDocBytes,
+                mode: "skipped",
+              };
+              skippedOversized.push(entry);
+              pendingWarnings.push(entry);
+              if (prevRows) {
+                for (const row of prevRows) remove.run(row.rowid);
+                removeMeta.run(rel);
+                known.delete(rel);
+              }
+              continue;
+            }
+            const unchanged = prev
+              && prev.mtime_ms === stat.mtimeMs
+              && prev.size === stat.size
+              && (isOversized ? prevRows.length > 1 : prevRows.length === 1);
+            if (!unchanged) {
               const raw = fs.readFileSync(file, "utf8");
               const meta = parseMemoryFrontmatter(raw);
-              if (prev) remove.run(prev.rowid);
-              insert.run(rel, scope, stat.mtimeMs, stat.size, raw, tokenize(raw), tokenize(rel));
+              if (prevRows) {
+                for (const row of prevRows) remove.run(row.rowid);
+              }
+              if (isOversized && this.chunkOversized) {
+                const chunks = splitTextIntoByteChunks(raw, this.maxWorkspaceDocBytes);
+                for (const chunk of chunks) {
+                  insert.run(rel, scope, stat.mtimeMs, stat.size, chunk, tokenize(chunk), tokenize(rel));
+                }
+                const entry = {
+                  path: rel,
+                  scope,
+                  size: stat.size,
+                  mtimeMs: stat.mtimeMs,
+                  maxBytes: this.maxWorkspaceDocBytes,
+                  chunks: chunks.length,
+                  mode: "chunked",
+                };
+                chunkedOversized.push(entry);
+                pendingWarnings.push(entry);
+              } else {
+                insert.run(rel, scope, stat.mtimeMs, stat.size, raw, tokenize(raw), tokenize(rel));
+              }
               upsertMeta.run(rel, meta.importance, meta.status, meta.supersededBy);
               metaPaths.add(rel);
-            } else if (!metaPaths.has(rel)) {
-              const meta = parseMemoryFrontmatter(prev.raw_content);
-              upsertMeta.run(rel, meta.importance, meta.status, meta.supersededBy);
-              metaPaths.add(rel);
+            } else {
+              if (isOversized && this.chunkOversized) {
+                chunkedOversized.push({
+                  path: rel,
+                  scope,
+                  size: stat.size,
+                  mtimeMs: stat.mtimeMs,
+                  maxBytes: this.maxWorkspaceDocBytes,
+                  chunks: prevRows.length,
+                  mode: "chunked",
+                });
+              }
+              if (!metaPaths.has(rel)) {
+                const meta = parseMemoryFrontmatter(prev.raw_content);
+                upsertMeta.run(rel, meta.importance, meta.status, meta.supersededBy);
+                metaPaths.add(rel);
+              }
             }
             known.delete(rel);
           } catch (err) {
@@ -326,15 +530,20 @@ export class MemoryStore {
           }
         }
       }
-      for (const row of known.values()) {
-        remove.run(row.rowid);
-        removeMeta.run(row.path);
+      for (const rows of known.values()) {
+        for (const row of rows) {
+          remove.run(row.rowid);
+          removeMeta.run(row.path);
+        }
       }
       db.exec("COMMIT");
     } catch (err) {
-      db.exec("ROLLBACK");
+      try { db.exec("ROLLBACK"); } catch {}
       throw err;
     }
+    this.indexedSkippedOversized = skippedOversized;
+    this.indexedChunkedOversized = chunkedOversized;
+    for (const entry of pendingWarnings) this._emitOversizedWarning(entry);
     return db;
   }
 
@@ -355,7 +564,7 @@ export class MemoryStore {
     }
   }
 
-  search(query, { limit = 10, scope = "all", includeArchive = false, now = null } = {}) {
+  search(query, { limit = 10, scope = "all", includeArchive = false, now = null, noTrack = false } = {}) {
     const q = String(query ?? "").replaceAll("\0", " ").trim();
     if (!q) throw Object.assign(new Error("搜索词不能为空"), { status: 400 });
     if (scope !== "all" && !scopes.includes(scope)) throw Object.assign(new Error("无效的记忆检索范围"), { status: 400 });
@@ -381,11 +590,15 @@ export class MemoryStore {
       ORDER BY f.rank ASC, f.path ASC
       LIMIT ?`).all(filters, marker, marker, match, candidateLimit);
 
-    const scoredHits = ftsRows.map((row) => {
+    const bestByPath = new Map();
+    for (const row of ftsRows) {
       const bm25 = Math.max(1e-6, Number(row.bm25_relevance || 0));
       const score = bm25 * computeCompositeMultiplier(row, nowMs);
-      return searchHit(row, terms, score);
-    });
+      const hit = searchHit(row, terms, score);
+      const prev = bestByPath.get(hit.path);
+      if (!prev || hit.score > prev.score) bestByPath.set(hit.path, hit);
+    }
+    const scoredHits = [...bestByPath.values()];
     scoredHits.sort((a, b) => (b.score - a.score) || a.path.localeCompare(b.path));
     const results = scoredHits.slice(0, limit);
 
@@ -401,14 +614,17 @@ export class MemoryStore {
         WHERE ${scopeFilter}
           AND (instr(lower(f.path), $term) OR instr(lower(f.raw_content), $term))`)
         .all({ ...filters, term: terms[0] });
-      const scoredPartials = [];
+      const bestPartialByPath = new Map();
       for (const row of partialRows) {
         if (seen.has(row.path)) continue;
         const lower = (row.path + "\n" + row.raw_content).toLowerCase();
         if (!terms.every(term => lower.includes(term))) continue;
         const score = PARTIAL_BASE_RELEVANCE * computeCompositeMultiplier(row, nowMs);
-        scoredPartials.push(searchHit(row, terms, score));
+        const hit = searchHit(row, terms, score);
+        const prev = bestPartialByPath.get(hit.path);
+        if (!prev || hit.score > prev.score) bestPartialByPath.set(hit.path, hit);
       }
+      const scoredPartials = [...bestPartialByPath.values()];
       scoredPartials.sort((a, b) => (b.score - a.score) || a.path.localeCompare(b.path));
       for (const hit of scoredPartials) {
         results.push(hit);
@@ -416,8 +632,335 @@ export class MemoryStore {
       }
     }
 
-    this._recordSearchAccesses(db, results.map((hit) => hit.path), nowMs);
+    if (!noTrack) {
+      this._recordSearchAccesses(db, results.map((hit) => hit.path), nowMs);
+    }
     return results;
+  }
+
+  _decideFactActionLocked(db, input = {}) {
+    const topic = String(input.topic ?? "").trim();
+    const subject = String(input.subject ?? "").trim();
+    const factKey = String(input.factKey ?? input.fact_key ?? "").trim();
+    const content = String(input.content ?? "").trim();
+    const explicitAction = input.action ? String(input.action).trim().toUpperCase() : null;
+    if (explicitAction && !VALID_FACT_ACTIONS.has(explicitAction)) {
+      throw Object.assign(new Error(`无效的事实动作: ${explicitAction}`), { status: 400 });
+    }
+    if (!factKey) {
+      throw Object.assign(new Error("factKey 不能为空"), { status: 400 });
+    }
+    const rawTopK = input.topK ?? this.companyConfig?.memory?.dedupTopK;
+    const topK = Number.isFinite(Number(rawTopK)) && Number(rawTopK) > 0 ? Math.floor(Number(rawTopK)) : null;
+
+    let candidates;
+    if (Array.isArray(input.existingFacts)) {
+      candidates = input.existingFacts.filter((f) =>
+        f && f.status === "active"
+        && String(f.topic ?? "").trim() === topic
+        && String(f.subject ?? "").trim() === subject
+        && String(f.fact_key ?? f.factKey ?? "").trim() === factKey
+      );
+      if (topK) candidates = candidates.slice(0, topK);
+    } else {
+      const sql = `SELECT * FROM memory_facts
+        WHERE status = 'active' AND topic = ? AND subject = ? AND fact_key = ?
+        ORDER BY valid_at DESC, created_at DESC` + (topK ? " LIMIT ?" : "");
+      candidates = topK
+        ? db.prepare(sql).all(topic, subject, factKey, topK)
+        : db.prepare(sql).all(topic, subject, factKey);
+    }
+    const target = candidates[0] || null;
+
+    if (explicitAction) {
+      if (explicitAction === "INVALIDATE" && !target) {
+        return { action: "NOOP", target: null, candidates, reason: "no_active_fact" };
+      }
+      if (explicitAction === "UPDATE" && !target) {
+        return { action: "ADD", target: null, candidates, reason: "no_active_fact_to_update" };
+      }
+      return { action: explicitAction, target, candidates, reason: "explicit" };
+    }
+    if (input.invalidate === true || String(input.status || "").trim().toLowerCase() === "invalidated") {
+      return target
+        ? { action: "INVALIDATE", target, candidates, reason: "explicit_invalidate" }
+        : { action: "NOOP", target: null, candidates, reason: "no_active_fact" };
+    }
+    if (!target) {
+      return { action: "ADD", target: null, candidates, reason: "new_fact" };
+    }
+    if (String(target.content ?? "").trim() === content) {
+      return { action: "NOOP", target, candidates, reason: "identical_content" };
+    }
+    return { action: "UPDATE", target, candidates, reason: "content_changed" };
+  }
+
+  decideFactAction(input = {}) {
+    const db = this._openDb();
+    return this._decideFactActionLocked(db, input);
+  }
+
+  upsertFact(input = {}) {
+    const db = this._openDb();
+    const topic = String(input.topic ?? "").trim();
+    const subject = String(input.subject ?? "").trim();
+    const factKey = String(input.factKey ?? input.fact_key ?? "").trim();
+    const content = String(input.content ?? "").trim();
+    const sourceRef = String(input.sourceRef ?? input.source_ref ?? "").trim();
+    const nowMs = input.now != null && Number.isFinite(Number(input.now)) ? Number(input.now) : Date.now();
+    const validAt = input.validAt != null && Number.isFinite(Number(input.validAt))
+      ? Number(input.validAt)
+      : input.valid_at != null && Number.isFinite(Number(input.valid_at))
+        ? Number(input.valid_at)
+        : nowMs;
+
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const decision = this._decideFactActionLocked(db, { ...input, topic, subject, factKey, content });
+      if (decision.action === "NOOP") {
+        db.exec("COMMIT");
+        return { action: "NOOP", reason: decision.reason, fact: decision.target, supersededId: null };
+      }
+
+      if (decision.action === "INVALIDATE") {
+        const ids = decision.candidates.map((c) => c.id);
+        const stmt = db.prepare(`UPDATE memory_facts
+          SET status = 'invalidated', invalid_at = ?, updated_at = ?
+          WHERE id = ?`);
+        for (const id of ids) stmt.run(nowMs, nowMs, id);
+        const updated = db.prepare("SELECT * FROM memory_facts WHERE id = ?").get(decision.target.id);
+        db.exec("COMMIT");
+        return { action: "INVALIDATE", reason: decision.reason, fact: updated, invalidatedIds: ids, supersededId: decision.target.id };
+      }
+
+      const newId = String(input.id || `fact-${crypto.randomUUID()}`);
+      let supersededIds = [];
+      if (decision.action === "UPDATE") {
+        supersededIds = decision.candidates.map((c) => c.id);
+        const supersedeStmt = db.prepare(`UPDATE memory_facts
+          SET status = 'superseded', invalid_at = ?, superseded_by = ?, updated_at = ?
+          WHERE id = ?`);
+        for (const oldId of supersededIds) {
+          supersedeStmt.run(nowMs, newId, nowMs, oldId);
+        }
+      }
+      db.prepare(`INSERT INTO memory_facts
+        (id, topic, subject, fact_key, content, source_ref, status, valid_at, invalid_at, superseded_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'active', ?, NULL, NULL, ?, ?)`).run(
+        newId, topic, subject, factKey, content, sourceRef, validAt, nowMs, nowMs
+      );
+      const inserted = db.prepare("SELECT * FROM memory_facts WHERE id = ?").get(newId);
+      db.exec("COMMIT");
+      return {
+        action: decision.action,
+        reason: decision.reason,
+        fact: inserted,
+        supersededId: supersededIds[0] || null,
+        supersededIds,
+      };
+    } catch (err) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw err;
+    }
+  }
+
+  listFacts({ topic, subject, factKey, fact_key, status = "active", includeHistory = false } = {}) {
+    const db = this._openDb();
+    const where = [];
+    const params = [];
+    if (topic !== undefined && topic !== null) {
+      where.push("topic = ?");
+      params.push(String(topic).trim());
+    }
+    if (subject !== undefined && subject !== null) {
+      where.push("subject = ?");
+      params.push(String(subject).trim());
+    }
+    const fk = factKey ?? fact_key;
+    if (fk !== undefined && fk !== null) {
+      where.push("fact_key = ?");
+      params.push(String(fk).trim());
+    }
+    if (!includeHistory && status) {
+      where.push("status = ?");
+      params.push(String(status).trim());
+    }
+    const sql = `SELECT * FROM memory_facts${where.length ? " WHERE " + where.join(" AND ") : ""} ORDER BY valid_at DESC, created_at DESC`;
+    return db.prepare(sql).all(...params);
+  }
+
+  recordRuleMount({
+    id,
+    ruleId,
+    rule_id,
+    runId,
+    run_id,
+    roleId,
+    role_id,
+    projectSlug,
+    project_slug,
+    mountedAt,
+    mounted_at,
+    outcome = "mounted",
+    feedbackEventId = null,
+    feedback_event_id = null,
+  } = {}) {
+    const db = this._openDb();
+    const resolvedRuleId = String(ruleId ?? rule_id ?? "").trim();
+    if (!resolvedRuleId) throw Object.assign(new Error("ruleId 不能为空"), { status: 400 });
+    const rowId = String(id || `rt-${crypto.randomUUID()}`);
+    const ts = mountedAt ?? mounted_at;
+    const resolvedMountedAt = ts != null && Number.isFinite(Number(ts)) ? Number(ts) : Date.now();
+    const resolvedRunId = String(runId ?? run_id ?? "").trim();
+    const resolvedRoleId = String(roleId ?? role_id ?? "").trim();
+    const resolvedProjectSlug = String(projectSlug ?? project_slug ?? "").trim();
+    const resolvedOutcome = String(outcome || "mounted").trim();
+    const resolvedFeedbackId = feedbackEventId ?? feedback_event_id ?? null;
+
+    db.prepare(`INSERT INTO rule_telemetry
+      (id, rule_id, run_id, role_id, project_slug, mounted_at, outcome, feedback_event_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      rowId, resolvedRuleId, resolvedRunId, resolvedRoleId, resolvedProjectSlug, resolvedMountedAt, resolvedOutcome, resolvedFeedbackId
+    );
+    return db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(rowId);
+  }
+
+  recordRuleFeedback({
+    id,
+    ruleId,
+    rule_id,
+    runId,
+    run_id,
+    roleId,
+    role_id,
+    projectSlug,
+    project_slug,
+    mountedAt,
+    mounted_at,
+    outcome,
+    feedbackEventId = null,
+    feedback_event_id = null,
+  } = {}) {
+    const db = this._openDb();
+    const resolvedOutcome = String(outcome ?? "").trim();
+    if (!resolvedOutcome) throw Object.assign(new Error("outcome 不能为空"), { status: 400 });
+    const resolvedFeedbackId = feedbackEventId ?? feedback_event_id ?? null;
+    const resolvedRuleId = String(ruleId ?? rule_id ?? "").trim();
+    const resolvedRunId = String(runId ?? run_id ?? "").trim();
+
+    if (id) {
+      const existing = db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(String(id));
+      if (existing) {
+        db.prepare("UPDATE rule_telemetry SET outcome = ?, feedback_event_id = ? WHERE id = ?").run(
+          resolvedOutcome, resolvedFeedbackId ?? existing.feedback_event_id, existing.id
+        );
+        return db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(existing.id);
+      }
+    }
+    if (resolvedRunId && resolvedRuleId) {
+      const existing = db.prepare(
+        "SELECT * FROM rule_telemetry WHERE run_id = ? AND rule_id = ? ORDER BY mounted_at DESC LIMIT 1"
+      ).get(resolvedRunId, resolvedRuleId);
+      if (existing) {
+        db.prepare("UPDATE rule_telemetry SET outcome = ?, feedback_event_id = ? WHERE id = ?").run(
+          resolvedOutcome, resolvedFeedbackId ?? existing.feedback_event_id, existing.id
+        );
+        return db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(existing.id);
+      }
+    }
+    return this.recordRuleMount({
+      id,
+      ruleId: resolvedRuleId,
+      runId: resolvedRunId,
+      roleId: roleId ?? role_id,
+      projectSlug: projectSlug ?? project_slug,
+      mountedAt: mountedAt ?? mounted_at,
+      outcome: resolvedOutcome,
+      feedbackEventId: resolvedFeedbackId,
+    });
+  }
+
+  getRuleTelemetry({
+    ruleId,
+    rule_id,
+    projectSlug,
+    project_slug,
+    roleId,
+    role_id,
+    sinceMs = null,
+    relapseOutcomes = DEFAULT_RELAPSE_OUTCOMES,
+  } = {}) {
+    const db = this._openDb();
+    const where = [];
+    const params = [];
+    const fk = ruleId ?? rule_id;
+    if (fk !== undefined && fk !== null && String(fk).trim()) {
+      where.push("rule_id = ?");
+      params.push(String(fk).trim());
+    }
+    const proj = projectSlug ?? project_slug;
+    if (proj !== undefined && proj !== null && String(proj).trim()) {
+      where.push("project_slug = ?");
+      params.push(String(proj).trim());
+    }
+    const role = roleId ?? role_id;
+    if (role !== undefined && role !== null && String(role).trim()) {
+      where.push("role_id = ?");
+      params.push(String(role).trim());
+    }
+    if (sinceMs !== null && sinceMs !== undefined && Number.isFinite(Number(sinceMs))) {
+      where.push("mounted_at >= ?");
+      params.push(Number(sinceMs));
+    }
+    const sql = `SELECT * FROM rule_telemetry${where.length ? " WHERE " + where.join(" AND ") : ""} ORDER BY mounted_at DESC`;
+    const events = db.prepare(sql).all(...params);
+    const relapseSet = new Set((Array.isArray(relapseOutcomes) ? relapseOutcomes : DEFAULT_RELAPSE_OUTCOMES).map((x) => String(x).toLowerCase()));
+    const byRule = new Map();
+    let totalFeedback = 0;
+    let totalRelapses = 0;
+
+    for (const ev of events) {
+      const outcomeLower = String(ev.outcome || "").toLowerCase();
+      const hasFeedback = Boolean(ev.feedback_event_id) || outcomeLower !== "mounted";
+      const isRelapse = relapseSet.has(outcomeLower);
+      if (hasFeedback) totalFeedback++;
+      if (isRelapse) totalRelapses++;
+
+      let agg = byRule.get(ev.rule_id);
+      if (!agg) {
+        agg = {
+          ruleId: ev.rule_id,
+          mounts: 0,
+          feedbackCount: 0,
+          relapseCount: 0,
+          relapseRate: 0,
+          lastMountedAt: ev.mounted_at,
+          outcomes: {},
+        };
+        byRule.set(ev.rule_id, agg);
+      }
+      agg.mounts++;
+      if (hasFeedback) agg.feedbackCount++;
+      if (isRelapse) agg.relapseCount++;
+      if (ev.mounted_at > agg.lastMountedAt) agg.lastMountedAt = ev.mounted_at;
+      agg.outcomes[ev.outcome] = (agg.outcomes[ev.outcome] || 0) + 1;
+    }
+
+    const rules = [...byRule.values()]
+      .map((agg) => ({
+        ...agg,
+        relapseRate: agg.mounts > 0 ? agg.relapseCount / agg.mounts : 0,
+      }))
+      .sort((a, b) => a.ruleId.localeCompare(b.ruleId));
+
+    return {
+      totalMounts: events.length,
+      totalFeedback,
+      relapseCount: totalRelapses,
+      relapseRate: events.length > 0 ? totalRelapses / events.length : 0,
+      rules,
+      events,
+    };
   }
 
   getJournalFingerprint() {

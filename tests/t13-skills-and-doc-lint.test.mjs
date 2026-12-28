@@ -301,7 +301,11 @@ console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_messag
   assert.match(turn5, /SENTINEL_CLUSTER_RULE_ONLY_ON_DEMAND/);
   assert.doesNotMatch(turn5, /SENTINEL_HUMAN_DOCS_RULE_ONLY_ON_DEMAND/);
 
-  assert.deepEqual(loadOnDemandSkillContext(dir, { text: "修一个普通的拼写错误" }), { matched: [], promptSection: "" });
+  assert.deepEqual(loadOnDemandSkillContext(dir, { text: "修一个普通的拼写错误" }), {
+    matched: [],
+    mountedSkills: [],
+    promptSection: "",
+  });
 });
 
 test("T13-3. Generic doc linter blocks bloat, internal IDs, local paths, and telegraphic jargon, and loads company overlay rules", (t) => {

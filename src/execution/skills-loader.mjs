@@ -4,8 +4,124 @@ import { StringDecoder } from "node:string_decoder";
 import { companyFiles } from "../shared/company-files.mjs";
 
 const TRIGGER_KEYS = new Set(["triggers", "keywords", "tags"]);
+const SCOPE_LIST_KEYS = new Set(["projects", "globs"]);
 const ASCII_KEYWORD_RE = /^[a-z0-9._ -]+$/i;
 const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/;
+
+function splitTopLevelItems(value, delimiters) {
+  const out = [];
+  let buf = "";
+  let braceDepth = 0;
+  let quote = "";
+  for (const ch of String(value ?? "")) {
+    if (quote) {
+      buf += ch;
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      buf += ch;
+      continue;
+    }
+    if (ch === "{") braceDepth++;
+    else if (ch === "}" && braceDepth > 0) braceDepth--;
+    if (braceDepth === 0 && delimiters.test(ch)) {
+      out.push(buf);
+      buf = "";
+      continue;
+    }
+    buf += ch;
+  }
+  if (buf) out.push(buf);
+  return out;
+}
+
+function pushUniqueStrings(out, seen, rawItems) {
+  for (const item of rawItems) {
+    const clean = unquote(item);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+}
+
+function parseScopeInline(key, value, out, seen) {
+  const trimmed = String(value ?? "").trim();
+  if (!trimmed) return;
+  const inner = trimmed.startsWith("[") && trimmed.endsWith("]")
+    ? trimmed.slice(1, -1)
+    : trimmed;
+  const delim = key === "globs" ? /[,，;；]/ : /[,，、;；|]/;
+  pushUniqueStrings(out, seen, splitTopLevelItems(inner, delim));
+}
+
+function globToRegExp(pattern) {
+  const norm = String(pattern || "").replace(/\\/g, "/").replace(/^\.\//, "");
+  let regex = "";
+  let braceDepth = 0;
+  for (let i = 0; i < norm.length; i++) {
+    const ch = norm[i];
+    if (ch === "*") {
+      if (norm[i + 1] === "*") {
+        if (norm[i + 2] === "/") {
+          regex += "(?:.*/)?";
+          i += 2;
+        } else {
+          regex += ".*";
+          i += 1;
+        }
+      } else {
+        regex += "[^/]*";
+      }
+    } else if (ch === "?") {
+      regex += "[^/]";
+    } else if (ch === "{") {
+      braceDepth++;
+      regex += "(?:";
+    } else if (ch === "}" && braceDepth > 0) {
+      braceDepth--;
+      regex += ")";
+    } else if (ch === "," && braceDepth > 0) {
+      regex += "|";
+    } else {
+      regex += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  const anchored = norm.startsWith("/") ? `^${regex}$` : `(?:^|/)${regex}$`;
+  return new RegExp(anchored);
+}
+
+export function matchesSkillScope(skill, { projectSlug = "", filePaths = [], cwd = "" } = {}) {
+  const projects = Array.isArray(skill?.projects) ? skill.projects.filter(Boolean) : [];
+  const globs = Array.isArray(skill?.globs) ? skill.globs.filter(Boolean) : [];
+  if (!projects.length && !globs.length) return true;
+
+  if (projects.length > 0) {
+    const current = String(projectSlug || "").trim().toLowerCase();
+    if (!current) return false;
+    const matchedProject = projects.some((p) => {
+      const target = String(p).trim().toLowerCase();
+      return target === "*" || target === current;
+    });
+    if (!matchedProject) return false;
+  }
+
+  if (globs.length > 0) {
+    const rawPaths = Array.isArray(filePaths) ? filePaths : (filePaths ? [filePaths] : []);
+    const candidates = [...rawPaths, ...(cwd ? [cwd] : [])]
+      .map((p) => String(p || "").replace(/\\/g, "/").replace(/\/+$/, ""))
+      .filter(Boolean);
+    if (!candidates.length) return false;
+    const compiled = globs.map(globToRegExp);
+    const matchedGlob = candidates.some((candidate) => compiled.some((re) => re.test(candidate)));
+    if (!matchedGlob) return false;
+  }
+
+  return true;
+}
 
 function* skillLines(file) {
   const fd = fs.openSync(file, "r");
@@ -73,8 +189,9 @@ function extractFallbackTriggers(triggerText) {
 
 export function readSkillMetadata(file) {
   const defaultName = path.basename(path.dirname(file));
-  const fields = { name: defaultName, description: "", trigger: "", triggers: [] };
+  const fields = { name: defaultName, description: "", trigger: "", triggers: [], projects: [], globs: [] };
   const seenTriggers = new Set();
+  const seenScope = { projects: new Set(), globs: new Set() };
   let header = false;
   let inListKey = null;
 
@@ -95,7 +212,11 @@ export function readSkillMetadata(file) {
 
     const listMatch = inListKey ? raw.match(/^[ \t]+-\s*(.+)$/) : null;
     if (listMatch) {
-      parseTriggerInline(listMatch[1], fields.triggers, seenTriggers);
+      if (SCOPE_LIST_KEYS.has(inListKey)) {
+        pushUniqueStrings(fields[inListKey], seenScope[inListKey], [listMatch[1]]);
+      } else {
+        parseTriggerInline(listMatch[1], fields.triggers, seenTriggers);
+      }
       continue;
     }
 
@@ -115,13 +236,22 @@ export function readSkillMetadata(file) {
       }
       continue;
     }
+    if (SCOPE_LIST_KEYS.has(key)) {
+      if (!val) {
+        inListKey = key;
+      } else {
+        inListKey = null;
+        parseScopeInline(key, val, fields[key], seenScope[key]);
+      }
+      continue;
+    }
     inListKey = null;
     if (key === "name" || key === "description" || key === "trigger") {
       const cleanVal = unquote(val);
       if (cleanVal) fields[key] = cleanVal;
     }
   }
-  return { name: defaultName, description: "", trigger: "", triggers: [] };
+  return { name: defaultName, description: "", trigger: "", triggers: [], projects: [], globs: [] };
 }
 
 export function loadSkillCatalog(companyDir) {
@@ -217,7 +347,11 @@ function matchesKeyword(haystackLower, kw) {
   return haystackLower.includes(k);
 }
 
-export function matchSkillsForText(companyDir, text = "", { actionTags = [], maxSkills } = {}) {
+export function matchSkillsForText(
+  companyDir,
+  text = "",
+  { actionTags = [], maxSkills, projectSlug = "", filePaths = [], cwd = "" } = {}
+) {
   const tags = Array.isArray(actionTags) ? actionTags : [actionTags];
   const haystack = [text, ...tags].map((s) => String(s ?? "").trim()).filter(Boolean).join("\n");
   if (!haystack) return [];
@@ -226,6 +360,7 @@ export function matchSkillsForText(companyDir, text = "", { actionTags = [], max
 
   const matches = [];
   for (const skill of loadSkillCatalog(companyDir)) {
+    if (!matchesSkillScope(skill, { projectSlug, filePaths, cwd })) continue;
     let score = 0;
     const matchedTriggers = [];
     const seenMatched = new Set();
@@ -263,11 +398,14 @@ export function loadOnDemandSkillContext(
     maxChars,
     maxCharsPerSkill,
     maxTotalChars,
+    projectSlug = "",
+    filePaths = [],
+    cwd = "",
   } = {}
 ) {
-  const matched = matchSkillsForText(companyDir, text, { actionTags, maxSkills });
+  const matched = matchSkillsForText(companyDir, text, { actionTags, maxSkills, projectSlug, filePaths, cwd });
   if (!matched.length) {
-    return { matched: [], promptSection: "" };
+    return { matched: [], mountedSkills: [], promptSection: "" };
   }
   const perSkillCap = positiveLimit(maxCharsPerSkill ?? maxChars);
   const totalCap = positiveLimit(maxTotalChars);
@@ -309,10 +447,17 @@ export function loadOnDemandSkillContext(
   }
 
   if (!sections.length) {
-    return { matched: [], promptSection: "" };
+    return { matched: [], mountedSkills: [], promptSection: "" };
   }
   return {
     matched: mounted,
+    mountedSkills: mounted.map((s) => ({
+      name: s.name,
+      file: s.file,
+      projects: Array.isArray(s.projects) ? s.projects : [],
+      globs: Array.isArray(s.globs) ? s.globs : [],
+      matchedTriggers: Array.isArray(s.matchedTriggers) ? s.matchedTriggers : [],
+    })),
     promptSection: `${header}\n\n${sections.join("\n\n")}`,
   };
 }

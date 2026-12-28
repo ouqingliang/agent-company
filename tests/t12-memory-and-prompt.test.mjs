@@ -109,7 +109,7 @@ test("T12-2. FTS5 migrates and ranks all six scopes, with Chinese and English hi
       assert.equal(hit.line, 3);
       assert.match(hit.snippet, /第三行池化 PP 和 café/);
     }
-    assert.equal(store.fts.prepare("PRAGMA user_version").get().user_version, 3);
+    assert.equal(store.fts.prepare("PRAGMA user_version").get().user_version, 4);
     for (const q of ['"文档"', '(-:*)', 'OR NEAR "foo*', 'x\u0000" : NOT']) assert.equal((await get(q)).status, 200, q);
 
     const sources = { topics: "memory/INDEX.md", journal: `memory/journal/${new Date().toISOString().slice(0, 10)}.md`,

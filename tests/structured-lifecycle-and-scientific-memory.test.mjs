@@ -476,7 +476,7 @@ test("5. Scientific continuous-decay memory retrieval: no 14d cutoff, monotonic 
   fs.utimesSync(oldWsFile, sixtyDaysAgo, sixtyDaysAgo);
 
   const oldHits = store.search("ancientSixtyDayNeedle", { now: nowMs });
-  assert.equal(store.fts.prepare("PRAGMA user_version").get().user_version, 3);
+  assert.equal(store.fts.prepare("PRAGMA user_version").get().user_version, 4);
   assert.equal(oldHits.length, 1);
   assert.equal(oldHits[0].path, "workspaces/ceo/ancient-rca/SUMMARY.md");
   assert.equal(oldHits[0].scope, "workspaces");

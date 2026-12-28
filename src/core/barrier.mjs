@@ -416,7 +416,11 @@ export async function wakeBarrierEachDone(orch, { barrier, settledTaskId, struct
       id: orch._uid("task"),
       parentId: settled.taskId,
       title: `[流式审阅 ${settledCount}/${totalCount}] ${barrier.title} · ${settled.roleId}`,
-      description: String(settled.summary || settled.error || "").slice(0, 800),
+      description: formatSummaryPreview(
+        settled.summary || settled.error || "",
+        resolveBarrierTextLimit(orch.configStore?.loadConfig?.(), "eachDoneDescriptionMaxChars", 800),
+        { taskId: settled.taskId, barrierId: barrier.id }
+      ),
       createdBy: "barrier",
       assignedTo: callerRoleId,
       targetSessionId: barrier.caller_session_id || null,
@@ -475,20 +479,69 @@ ${siblingLines}
   }
 }
 
+export const DEFAULT_SUMMARY_PREVIEW_CHARS = 1200;
 const BARRIER_DETAIL_MAX_CHARS = 8000;
 const BARRIER_DETAIL_HEAD_CHARS = 5500;
 const BARRIER_DETAIL_TAIL_CHARS = 2000;
 const BARRIER_COMPACT_ERROR_MAX_CHARS = 1200;
 const BARRIER_COMPACT_SUMMARY_MAX_CHARS = 1500;
 
-export function clipBarrierText(text, maxChars, { headChars, tailChars, taskId } = {}) {
+export function resolveSummaryPreviewMaxChars(companyConfig = null, override = undefined) {
+  const raw = override !== undefined
+    ? override
+    : companyConfig?.limits?.summaryPreviewMaxChars ?? companyConfig?.summaryPreviewMaxChars;
+  if (raw === null || raw === 0 || raw === Infinity) return Infinity;
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? Math.floor(num) : DEFAULT_SUMMARY_PREVIEW_CHARS;
+}
+
+function resolveBarrierTextLimit(companyConfig, key, fallback) {
+  const raw = companyConfig?.limits?.[key] ?? companyConfig?.barrier?.[key];
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? Math.floor(num) : fallback;
+}
+
+function formatRefPointers({ taskId = null, messageId = null, runId = null, barrierId = null, ref = null } = {}) {
+  return [
+    ref,
+    taskId ? `taskId=${taskId}` : null,
+    messageId ? `messageId=${messageId}` : null,
+    runId ? `runId=${runId}` : null,
+    barrierId ? `barrierId=${barrierId}` : null,
+  ].filter(Boolean);
+}
+
+export function formatSummaryPreview(
+  text,
+  maxChars = DEFAULT_SUMMARY_PREVIEW_CHARS,
+  refs = {}
+) {
   const s = String(text ?? "");
-  if (s.length <= maxChars) return s;
-  const h = headChars ?? Math.floor(maxChars * 0.7);
-  const t = tailChars ?? Math.max(0, maxChars - h - 60);
+  const limit = Number(maxChars);
+  if (!Number.isFinite(limit) || limit <= 0 || s.length <= limit) return s;
+  const pointers = formatRefPointers(refs);
+  const ptr = pointers.length ? `，全文见 ${pointers.join("/")}` : "";
+  const marker = `\n…[truncated fullLength=${s.length}${ptr}]`;
+  const keep = Math.max(0, limit - marker.length);
+  return keep > 0 ? `${s.slice(0, keep)}${marker}` : `[truncated fullLength=${s.length}${ptr}]`;
+}
+
+export function clipBarrierText(text, maxChars, { headChars, tailChars, taskId, messageId, runId, barrierId, ref } = {}) {
+  const s = String(text ?? "");
+  const limit = Number(maxChars);
+  if (!Number.isFinite(limit) || limit <= 0 || s.length <= limit) return s;
+  const h = headChars ?? Math.floor(limit * 0.7);
+  const t = tailChars ?? Math.max(0, limit - h - 60);
   const omitted = Math.max(0, s.length - h - t);
-  const ptr = taskId ? `，完整输出见任务 ${taskId}` : "";
-  return `${s.slice(0, h)}\n…（已省略 ${omitted} 字${ptr}）…\n${t > 0 ? s.slice(-t) : ""}`;
+  const extraRefs = [
+    messageId ? `messageId=${messageId}` : null,
+    runId ? `runId=${runId}` : null,
+    barrierId ? `barrierId=${barrierId}` : null,
+    ref,
+  ].filter(Boolean);
+  const refParts = [taskId ? `任务 ${taskId}` : null, ...extraRefs].filter(Boolean);
+  const ptr = refParts.length ? `，完整输出见${refParts.join("/")}` : "";
+  return `${s.slice(0, h)}\n…（已省略 ${omitted} 字${ptr}，fullLength=${s.length}）…\n${t > 0 ? s.slice(-t) : ""}`;
 }
 
 export async function wakeBarrierCaller(orch, { barrier, triggerReason, structuredResults }) {
@@ -524,22 +577,40 @@ export async function wakeBarrierCaller(orch, { barrier, triggerReason, structur
         ? "存在下属任务失败（早停触发）"
         : "批次全部结束（含失败项）";
 
-    const compactResults = structuredResults.map((r) => ({
-      taskId: r.taskId,
-      roleId: r.roleId,
-      title: r.title,
-      status: r.status,
-      ok: r.ok,
-      durationMs: r.durationMs,
-      urgent: r.urgent,
-      urgentTitle: r.urgentTitle || undefined,
-      error: r.error
-        ? clipBarrierText(r.error, BARRIER_COMPACT_ERROR_MAX_CHARS, { headChars: 400, tailChars: 700, taskId: r.taskId })
-        : undefined,
-      summary: r.summary
-        ? clipBarrierText(r.summary, BARRIER_COMPACT_SUMMARY_MAX_CHARS, { headChars: 1000, tailChars: 400, taskId: r.taskId })
-        : "",
-    }));
+    const liveCfg = orch.configStore?.loadConfig?.();
+    const compactErrorMaxChars = resolveBarrierTextLimit(liveCfg, "compactErrorMaxChars", BARRIER_COMPACT_ERROR_MAX_CHARS);
+    const compactSummaryMaxChars = resolveBarrierTextLimit(liveCfg, "compactSummaryMaxChars", BARRIER_COMPACT_SUMMARY_MAX_CHARS);
+    const detailMaxChars = resolveBarrierTextLimit(liveCfg, "detailMaxChars", BARRIER_DETAIL_MAX_CHARS);
+    const compactResults = structuredResults.map((r) => {
+      const errorTruncated = Boolean(r.error && r.error.length > compactErrorMaxChars);
+      const summaryTruncated = Boolean(r.summary && r.summary.length > compactSummaryMaxChars);
+      return {
+        taskId: r.taskId,
+        roleId: r.roleId,
+        title: r.title,
+        status: r.status,
+        ok: r.ok,
+        durationMs: r.durationMs,
+        urgent: r.urgent,
+        urgentTitle: r.urgentTitle || undefined,
+        error: r.error
+          ? clipBarrierText(r.error, compactErrorMaxChars, {
+              ...(compactErrorMaxChars >= 1160 ? { headChars: 400, tailChars: 700 } : {}),
+              taskId: r.taskId,
+              barrierId: barrier.id,
+            })
+          : undefined,
+        ...(errorTruncated ? { errorTruncated: true, errorFullLength: r.error.length } : {}),
+        summary: r.summary
+          ? clipBarrierText(r.summary, compactSummaryMaxChars, {
+              ...(compactSummaryMaxChars >= 1460 ? { headChars: 1000, tailChars: 400 } : {}),
+              taskId: r.taskId,
+              barrierId: barrier.id,
+            })
+          : "",
+        ...(summaryTruncated ? { summaryTruncated: true, summaryFullLength: r.summary.length } : {}),
+      };
+    });
 
     const detailLines = structuredResults
       .map((r) => {
@@ -550,10 +621,12 @@ export async function wakeBarrierCaller(orch, { barrier, triggerReason, structur
             : r.status === TASK_STATUS.DONE
             ? `${r.urgent ? `[紧急升级: ${r.urgentTitle}] ` : ""}${r.summary || "(无文本输出)"}`
             : "仍在执行中（因同批次其他任务失败已提前触发聚合）";
-        return `- [${badge}] \`${r.roleId}\` (${r.taskId}) · ${r.title}\n  ${clipBarrierText(body, BARRIER_DETAIL_MAX_CHARS, {
-          headChars: BARRIER_DETAIL_HEAD_CHARS,
-          tailChars: BARRIER_DETAIL_TAIL_CHARS,
+        return `- [${badge}] \`${r.roleId}\` (${r.taskId}) · ${r.title}\n  ${clipBarrierText(body, detailMaxChars, {
+          ...(detailMaxChars >= BARRIER_DETAIL_HEAD_CHARS + BARRIER_DETAIL_TAIL_CHARS
+            ? { headChars: BARRIER_DETAIL_HEAD_CHARS, tailChars: BARRIER_DETAIL_TAIL_CHARS }
+            : {}),
           taskId: r.taskId,
+          barrierId: barrier.id,
         })}`;
       })
       .join("\n\n");
@@ -651,7 +724,11 @@ ${detailLines}
     const completedBarrier = orch.db.updateBarrier(barrier.id, {
       status: BARRIER_STATUS.COMPLETED,
       reviewTaskId: reviewTask.id,
-      summary: (res.text || "").slice(0, 1200),
+      summary: formatSummaryPreview(
+        res.text || "",
+        resolveSummaryPreviewMaxChars(orch.configStore?.loadConfig?.()),
+        { taskId: reviewTask.id, runId: res.runId, barrierId: barrier.id }
+      ),
       results: structuredResults,
       completedAt: orch.db.now(),
     });
