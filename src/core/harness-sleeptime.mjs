@@ -337,14 +337,16 @@ export class SessionIdleConsolidator {
       const sinceMs = nowMs - lookbackMs;
       const sinceIso = new Date(sinceMs).toISOString();
       const runIds = this._listRecentSessionRunIds(roleId, sessionId, sinceIso);
-      const recentRules = this.memoryStore.listRecentMountedRules({
-        roleId,
-        projectSlug,
-        runIds,
-        sinceMs,
-        limit: cfg.maxRulesPerFeedback,
-      });
       for (const msg of correctionMsgs) {
+        const msgMs = msg.created_at ? Date.parse(msg.created_at) : NaN;
+        const recentRules = this.memoryStore.listRecentMountedRules({
+          roleId,
+          projectSlug,
+          runIds,
+          sinceMs,
+          beforeMs: Number.isFinite(msgMs) ? msgMs : null,
+          limit: cfg.maxRulesPerFeedback,
+        });
         const feedbackEventId = `owner_msg:db:${msg.id}`;
         for (const rule of recentRules) {
           this.memoryStore.recordRuleFeedback({
@@ -354,7 +356,7 @@ export class SessionIdleConsolidator {
             projectSlug: rule.project_slug || projectSlug,
             outcome: "relapse",
             feedbackEventId,
-            mountedAt: nowMs,
+            mountedAt: Number.isFinite(Number(rule.mounted_at)) ? Number(rule.mounted_at) : nowMs,
           });
           relapsesRecorded++;
         }

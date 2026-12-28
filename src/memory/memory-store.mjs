@@ -972,14 +972,18 @@ export class MemoryStore {
     role_id = "",
     projectSlug = "",
     project_slug = "",
-    runIds = [],
+    runIds = undefined,
     sinceMs = null,
+    beforeMs = null,
     limit = null,
   } = {}) {
     const db = this._openDb();
     const resolvedRole = String(roleId || role_id || "").trim();
     const resolvedProject = String(projectSlug || project_slug || "").trim();
-    const cleanRunIds = [...new Set((Array.isArray(runIds) ? runIds : []).map((x) => String(x || "").trim()).filter(Boolean))];
+    const hasRunIdsScope = Array.isArray(runIds);
+    const cleanRunIds = hasRunIdsScope
+      ? [...new Set(runIds.map((x) => String(x || "").trim()).filter(Boolean))]
+      : [];
     const cap = limit !== null && limit !== undefined && Number.isFinite(Number(limit)) && Number(limit) > 0
       ? Math.floor(Number(limit))
       : null;
@@ -997,12 +1001,14 @@ export class MemoryStore {
     };
 
     const hasSince = sinceMs !== null && sinceMs !== undefined && Number.isFinite(Number(sinceMs));
+    const hasBefore = beforeMs !== null && beforeMs !== undefined && Number.isFinite(Number(beforeMs));
     const orderBy = "ORDER BY CASE WHEN feedback_event_id IS NULL THEN 0 ELSE 1 END, mounted_at DESC";
     const queryPrioritized = (whereParts, params) => {
       const sql = `SELECT * FROM rule_telemetry${whereParts.length ? " WHERE " + whereParts.join(" AND ") : ""} ${orderBy}`;
       return db.prepare(sql).all(...params);
     };
-    if (cleanRunIds.length > 0) {
+    if (hasRunIdsScope) {
+      if (cleanRunIds.length === 0) return [];
       const placeholders = cleanRunIds.map(() => "?").join(", ");
       const where = [`run_id IN (${placeholders})`];
       const params = [...cleanRunIds];
@@ -1010,8 +1016,11 @@ export class MemoryStore {
         where.push("mounted_at >= ?");
         params.push(Number(sinceMs));
       }
-      const matched = dedupeByRule(queryPrioritized(where, params));
-      if (matched.length > 0) return matched;
+      if (hasBefore) {
+        where.push("mounted_at <= ?");
+        params.push(Number(beforeMs));
+      }
+      return dedupeByRule(queryPrioritized(where, params));
     }
 
     const where = [];
@@ -1027,6 +1036,10 @@ export class MemoryStore {
     if (hasSince) {
       where.push("mounted_at >= ?");
       params.push(Number(sinceMs));
+    }
+    if (hasBefore) {
+      where.push("mounted_at <= ?");
+      params.push(Number(beforeMs));
     }
     return dedupeByRule(queryPrioritized(where, params));
   }

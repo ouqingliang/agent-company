@@ -532,3 +532,61 @@ test("HT-12. _listRecentSessionRunIds error propagates and does NOT advance mono
   assert.equal(ok.skipped, false);
   assert.ok(ok.cursorTo > 0);
 });
+
+test("HT-13. cross-session and pre-mount corrections never falsely blame unrelated mounted rules", async (t) => {
+  const nowMs = Date.parse("2026-12-28T10:00:00.000Z");
+  const mountMs = nowMs - 60_000;
+  const beforeMountMs = nowMs - 120_000;
+  const harness = {
+    enabled: true,
+    idleDebounceMinutes: 1,
+    minNewMessages: 1,
+    relapseMinFeedback: 1,
+    relapseRateThreshold: 0.4,
+    telemetryLookbackDays: 7,
+    maxRulesPerFeedback: 5,
+    relapseOutcomes: ["relapse"],
+  };
+  const { db, memoryStore } = makeStores(t, harness);
+
+  db.createRun({
+    id: "run-alpha-1",
+    roleId: "ceo",
+    sessionId: "sess-alpha",
+    triggerType: "owner_chat",
+    runtime: "mock",
+    model: "mock",
+    promptPreview: "p",
+  });
+  db.db.prepare("UPDATE runs SET started_at = ? WHERE id = ?").run(new Date(mountMs).toISOString(), "run-alpha-1");
+  memoryStore.recordRuleMount({ ruleId: "skill-alpha", runId: "run-alpha-1", roleId: "ceo", projectSlug: "alpha", mountedAt: mountMs });
+
+  const consolidator = new SessionIdleConsolidator({
+    db,
+    memoryStore,
+    getConfig: () => harness,
+    now: () => nowMs,
+  });
+  t.after(() => consolidator.destroy());
+
+  // 1) Cross-session correction in sess-beta (same role & project) must NOT blame skill-alpha.
+  db.addMessage({ channel: "ceo", sender: "owner", recipient: "ceo", sessionId: "sess-beta", content: "不对，怎么又出错了" });
+  const rBeta = await consolidator.flushSession("ceo", "sess-beta", { roleId: "ceo", projectSlug: "alpha" });
+  assert.equal(rBeta.relapsesRecorded, 0);
+
+  // 2) Pre-mount correction in sess-alpha must NOT blame skill-alpha.
+  const preMsg = db.addMessage({ channel: "ceo", sender: "owner", recipient: "ceo", sessionId: "sess-alpha", content: "为什么又慢了" });
+  db.db.prepare("UPDATE messages SET created_at = ? WHERE id = ?").run(new Date(beforeMountMs).toISOString(), preMsg.id);
+  const rPre = await consolidator.flushSession("ceo", "sess-alpha", { roleId: "ceo", projectSlug: "alpha" });
+  assert.equal(rPre.relapsesRecorded, 0);
+
+  // Explicit empty runIds scope must return [] instead of falling back to role/project.
+  assert.deepEqual(memoryStore.listRecentMountedRules({ roleId: "ceo", projectSlug: "alpha", runIds: [], sinceMs: nowMs - 86_400_000 }), []);
+
+  // Verify skill-alpha stayed cleanly 'mounted' with 0 relapses.
+  const tel = memoryStore.getRuleTelemetry({ ruleId: "skill-alpha", relapseMinFeedback: 1, relapseRateThreshold: 0.4 });
+  assert.equal(tel.totalMounts, 1);
+  assert.equal(tel.totalFeedback, 0);
+  assert.equal(tel.relapseCount, 0);
+  assert.equal(tel.retirementCandidates.length, 0);
+});
