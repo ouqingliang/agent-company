@@ -265,12 +265,28 @@ test "$PID2" != "$PID1"
 docker exec "$NAME" sh -c "! kill -0 $PID1 2>/dev/null || grep -q ' Z ' /proc/$PID1/stat"
 echo "PASS: QR login spawn & clean replacement verified"
 
-echo "=== 7. Verify co CLI (org, mem log/search, doc-lint) inside container ==="
+echo "=== 7. Verify co, claude, lark-cli & .claude dir inside container ==="
 docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" -e "AGENT_COMPANY_WORKER_TOKEN=" "$NAME" co org
 docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" -e "AGENT_COMPANY_WORKER_TOKEN=" "$NAME" co mem log "$MARKER"
 docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" -e "AGENT_COMPANY_WORKER_TOKEN=" "$NAME" co mem search "$MARKER" | grep -q "$MARKER"
 docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" -e "AGENT_COMPANY_WORKER_TOKEN=" "$NAME" co doc-lint /workspace/agent-hq/workspaces/ceo/lint-smoke.md
-echo "PASS: co CLI & mounted volume read/write verified"
+docker exec "$NAME" sh -c '
+set -eu
+test "$(stat -c "%a" /home/agent/.claude)" = "700"
+test -z "$(ls -A /home/agent/.claude)"
+CLAUDE_VER="$(claude --version)"
+LARK_VER="$(lark-cli --version)"
+echo "claude=$CLAUDE_VER"
+echo "lark-cli=$LARK_VER"
+test -n "$LARK_VER"
+node -e "
+const m = process.argv[1].match(/(\\d+)\\.(\\d+)\\.(\\d+)/);
+if (!m) process.exit(1);
+const cur = m.slice(1).map(Number), min = [2, 1, 321];
+for (let i = 0; i < 3; i++) { if (cur[i] > min[i]) process.exit(0); if (cur[i] < min[i]) process.exit(1); }
+" "$CLAUDE_VER"
+'
+echo "PASS: co CLI, claude, lark-cli, empty 0700 .claude & mounted volume read/write verified"
 
 echo "=== 8. Verify zero zombies & clean persistence across docker restart ==="
 echo "--- ps before restart ---"

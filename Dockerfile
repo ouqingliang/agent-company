@@ -6,6 +6,8 @@ FROM node:24-bookworm-slim AS app
 
 ARG PUID=2020
 ARG PGID=2020
+ARG CLAUDE_CODE_VERSION=2.1.358
+ARG LARK_CLI_VERSION=1.0.102
 
 LABEL org.opencontainers.image.title="agent-company" \
       org.opencontainers.image.description="Containerized Agent Company control plane (external brain & credentials mounted at runtime)"
@@ -65,9 +67,18 @@ RUN if getent group "${PGID}" >/dev/null; then \
       /home/agent/.kube \
       /home/agent/.gemini \
       /home/agent/.codex \
+      /home/agent/.claude \
       /home/agent/.baas \
       /home/agent/.lark-cli \
     && install -d -m 0755 -o "${PUID}" -g "${PGID}" /app /workspace
+
+# Install global CLI runtimes before app COPY so code changes reuse this layer.
+# Never run these with runtime credentials or write anything under /home/agent/.claude or .lark-cli.
+RUN npm install -g --no-audit --no-fund \
+      "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+      "@larksuite/cli@${LARK_CLI_VERSION}" \
+    && npm cache clean --force \
+    && rm -rf /root/.npm /tmp/lark-cli*
 
 WORKDIR /app
 

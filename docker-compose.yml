@@ -44,6 +44,7 @@ services:
       # External credentials & CLI state (keep 0700/0600 on host; NEVER bake into image)
       - "${HOST_GEMINI_DIR:-./data/empty-gemini}:/home/agent/.gemini"
       - "${HOST_CODEX_DIR:-./data/empty-codex}:/home/agent/.codex"
+      # - "${HOST_CLAUDE_DIR}:/home/agent/.claude"
       # - "${HOST_SSH_DIR}:/home/agent/.ssh:ro"
       # - "${HOST_KUBE_DIR}:/home/agent/.kube:ro"
       # - "${HOST_GH_DIR}:/home/agent/.config/gh:ro"

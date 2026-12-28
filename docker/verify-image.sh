@@ -8,7 +8,7 @@ docker images --format 'HumanSize={{.Size}}' "$IMAGE" | head -n 1
 
 echo "=== Config Env Leak Check ==="
 ENV_DUMP="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE")"
-if echo "$ENV_DUMP" | grep -Eqi '^(AGENT_COMPANY_AUTH_TOKEN|AGENT_COMPANY_WORKER_TOKEN|SGLANG_LICENSE_KEY|GH_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY)=.+'; then
+if echo "$ENV_DUMP" | grep -Eqi '^(AGENT_COMPANY_AUTH_TOKEN|AGENT_COMPANY_WORKER_TOKEN|SGLANG_LICENSE_KEY|GH_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|LARK_APP_SECRET|FEISHU_APP_SECRET)=.+'; then
   echo "FAIL: secret env var baked into image Config.Env!"
   exit 1
 fi
@@ -32,12 +32,17 @@ if [ "$UID_NOW" -eq 0 ]; then
   echo "FAIL: container defaults to root (uid=0)"
   FAIL=1
 fi
-for d in /home/agent/.local /home/agent/.local/share /home/agent/.config; do
+for d in /home/agent/.local /home/agent/.local/share /home/agent/.config /home/agent/.claude; do
   if [ ! -w "$d" ]; then
     echo "FAIL: directory not writable by runtime user: $d"
     FAIL=1
   fi
 done
+CLAUDE_MODE="$(stat -c '%a' /home/agent/.claude)"
+if [ "$CLAUDE_MODE" != "700" ]; then
+  echo "FAIL: /home/agent/.claude mode expected 700, got $CLAUDE_MODE"
+  FAIL=1
+fi
 FORBIDDEN=$(find /app /home /workspace -path /app/node_modules -prune -o -type f \( \
   -name ".env" -o -name ".env.local" -o -name "company.local.json" -o -name "services.local.json" \
   -o -name "paths.json" -o -name "*.db" -o -name "*.db-wal" -o -name "*.db-shm" \
@@ -50,7 +55,7 @@ if [ -n "$FORBIDDEN" ]; then
   echo "$FORBIDDEN"
   FAIL=1
 fi
-for d in /home/agent/.ssh /home/agent/.kube /home/agent/.gemini /home/agent/.codex /home/agent/.config/mihomo /home/agent/.config/gh /home/agent/.config/bu-manage /home/agent/.baas /home/agent/.lark-cli /home/agent/.local/share/tailscale; do
+for d in /home/agent/.ssh /home/agent/.kube /home/agent/.gemini /home/agent/.codex /home/agent/.claude /home/agent/.config/mihomo /home/agent/.config/gh /home/agent/.config/bu-manage /home/agent/.baas /home/agent/.lark-cli /home/agent/.local/share/tailscale; do
   if [ -d "$d" ] && [ -n "$(ls -A "$d" 2>/dev/null)" ]; then
     echo "FAIL: non-empty credential dir in image: $d"
     FAIL=1
@@ -92,6 +97,24 @@ echo "tini: $(/usr/bin/tini --version)"
 echo "co: $(which co) -> $(co --help | head -n 2 | tr "\n" " ")"
 echo "pi: $(which pi) ($(pi --version 2>/dev/null || echo present))"
 echo "codex: $(which codex) ($(codex --version 2>/dev/null || echo present))"
+CLAUDE_BIN="$(command -v claude)"
+CLAUDE_VER_RAW="$(claude --version)"
+echo "claude: $CLAUDE_BIN ($CLAUDE_VER_RAW)"
+node -e "
+const raw = process.argv[1];
+const m = raw.match(/(\\d+)\\.(\\d+)\\.(\\d+)/);
+if (!m) { console.error(\"FAIL: unparseable claude version:\", raw); process.exit(1); }
+const cur = m.slice(1).map(Number);
+const min = [2, 1, 321];
+for (let i = 0; i < 3; i++) {
+  if (cur[i] > min[i]) process.exit(0);
+  if (cur[i] < min[i]) { console.error(\"FAIL: claude \" + cur.join(\".\") + \" < \" + min.join(\".\")); process.exit(1); }
+}
+" "$CLAUDE_VER_RAW"
+LARK_BIN="$(command -v lark-cli)"
+LARK_VER_RAW="$(lark-cli --version)"
+echo "lark-cli: $LARK_BIN ($LARK_VER_RAW)"
+test -n "$LARK_VER_RAW"
 for b in mihomo tailscaled agy; do
   if command -v "$b" >/dev/null 2>&1; then
     case "$b" in
