@@ -156,6 +156,7 @@ export class SessionIdleConsolidator {
     this.onComplete = typeof onComplete === "function" ? onComplete : null;
     this.timers = new Map();
     this.inFlight = new Map();
+    this.pendingReflush = new Set();
     this.disposed = false;
   }
 
@@ -212,18 +213,14 @@ export class SessionIdleConsolidator {
 
   _listRecentSessionRunIds(roleId, sessionId, sinceIso) {
     if (!this.db?.db || !roleId) return [];
-    try {
-      const rows = sessionId
-        ? this.db.db
-            .prepare("SELECT id FROM runs WHERE role_id = ? AND session_id = ? AND started_at >= ? ORDER BY started_at DESC")
-            .all(roleId, sessionId, sinceIso)
-        : this.db.db
-            .prepare("SELECT id FROM runs WHERE role_id = ? AND started_at >= ? ORDER BY started_at DESC")
-            .all(roleId, sinceIso);
-      return rows.map((r) => r.id).filter(Boolean);
-    } catch {
-      return [];
-    }
+    const rows = sessionId
+      ? this.db.db
+          .prepare("SELECT id FROM runs WHERE role_id = ? AND session_id = ? AND started_at >= ? ORDER BY started_at DESC")
+          .all(roleId, sessionId, sinceIso)
+      : this.db.db
+          .prepare("SELECT id FROM runs WHERE role_id = ? AND started_at >= ? ORDER BY started_at DESC")
+          .all(roleId, sinceIso);
+    return rows.map((r) => r.id).filter(Boolean);
   }
 
   schedule(channel, sessionId, { roleId = channel, projectSlug = "" } = {}) {
@@ -256,14 +253,42 @@ export class SessionIdleConsolidator {
   async flushSession(channel, sessionId, { roleId = channel, projectSlug = "" } = {}) {
     if (this.disposed) return { skipped: true, reason: "disposed" };
     const key = sessionMapKey(channel, sessionId);
-    if (this.inFlight.has(key)) return this.inFlight.get(key);
+    if (this.inFlight.has(key)) {
+      this.pendingReflush.add(key);
+      return this.inFlight.get(key);
+    }
 
-    const task = this._runFlush(channel, sessionId, { roleId, projectSlug })
-      .finally(() => {
-        this.inFlight.delete(key);
-      });
-    this.inFlight.set(key, task);
-    return task;
+    const runner = (async () => {
+      let lastResult = null;
+      let firstError = null;
+      let hasError = false;
+      try {
+        lastResult = await this._runFlush(channel, sessionId, { roleId, projectSlug });
+      } catch (err) {
+        hasError = true;
+        firstError = err;
+      }
+      // Drain follow-up triggers that arrived while the previous flush was in flight
+      // (both success and error paths) so newly arrived messages are never stranded.
+      while (!this.disposed && this.pendingReflush.has(key)) {
+        this.pendingReflush.delete(key);
+        try {
+          lastResult = await this._runFlush(channel, sessionId, { roleId, projectSlug });
+        } catch (followErr) {
+          if (this.onError) this.onError(followErr, { channel, sessionId, roleId, projectSlug });
+          else if (!hasError) {
+            hasError = true;
+            firstError = followErr;
+          }
+        }
+      }
+      if (hasError) throw firstError;
+      return lastResult;
+    })().finally(() => {
+      this.inFlight.delete(key);
+    });
+    this.inFlight.set(key, runner);
+    return runner;
   }
 
   async _runFlush(channel, sessionId, { roleId = channel, projectSlug = "" } = {}) {
@@ -282,10 +307,15 @@ export class SessionIdleConsolidator {
       ? await this.extractFactsFn({ channel, roleId, sessionId, projectSlug, messages: rows, cfg, nowMs })
       : defaultExtractFacts(rows, { channel, roleId, sessionId, projectSlug });
 
+    if (this.disposed) return { skipped: true, reason: "disposed" };
+
+    const validFacts = Array.isArray(extracted) ? extracted.filter((f) => f && f.factKey) : [];
     const factResults = [];
-    if (Array.isArray(extracted) && extracted.length > 0 && typeof this.memoryStore?.upsertFact === "function") {
-      for (const fact of extracted) {
-        if (!fact || !fact.factKey) continue;
+    if (validFacts.length > 0) {
+      if (typeof this.memoryStore?.upsertFact !== "function") {
+        throw new Error("memoryStore.upsertFact is required to persist extracted facts");
+      }
+      for (const fact of validFacts) {
         const res = this.memoryStore.upsertFact({
           ...fact,
           sourceRef: fact.sourceRef || `session:${sessionId || channel}#msg:${maxMsgId}`,
@@ -297,35 +327,36 @@ export class SessionIdleConsolidator {
 
     let corrections = 0;
     let relapsesRecorded = 0;
-    if (typeof this.memoryStore?.recordRuleFeedback === "function" && typeof this.memoryStore?.listRecentMountedRules === "function") {
+    const correctionMsgs = rows.filter((m) => isCorrectionSignal(m.content));
+    corrections = correctionMsgs.length;
+    if (correctionMsgs.length > 0) {
+      if (typeof this.memoryStore?.recordRuleFeedback !== "function" || typeof this.memoryStore?.listRecentMountedRules !== "function") {
+        throw new Error("memoryStore.recordRuleFeedback and listRecentMountedRules are required for correction feedback");
+      }
       const lookbackMs = cfg.telemetryLookbackDays * 86_400_000;
       const sinceMs = nowMs - lookbackMs;
       const sinceIso = new Date(sinceMs).toISOString();
-      const correctionMsgs = rows.filter((m) => isCorrectionSignal(m.content));
-      corrections = correctionMsgs.length;
-      if (correctionMsgs.length > 0) {
-        const runIds = this._listRecentSessionRunIds(roleId, sessionId, sinceIso);
-        const recentRules = this.memoryStore.listRecentMountedRules({
-          roleId,
-          projectSlug,
-          runIds,
-          sinceMs,
-          limit: cfg.maxRulesPerFeedback,
-        });
-        for (const msg of correctionMsgs) {
-          const feedbackEventId = `owner_msg:db:${msg.id}`;
-          for (const rule of recentRules) {
-            this.memoryStore.recordRuleFeedback({
-              ruleId: rule.rule_id,
-              runId: rule.run_id,
-              roleId: rule.role_id || roleId,
-              projectSlug: rule.project_slug || projectSlug,
-              outcome: "relapse",
-              feedbackEventId,
-              mountedAt: nowMs,
-            });
-            relapsesRecorded++;
-          }
+      const runIds = this._listRecentSessionRunIds(roleId, sessionId, sinceIso);
+      const recentRules = this.memoryStore.listRecentMountedRules({
+        roleId,
+        projectSlug,
+        runIds,
+        sinceMs,
+        limit: cfg.maxRulesPerFeedback,
+      });
+      for (const msg of correctionMsgs) {
+        const feedbackEventId = `owner_msg:db:${msg.id}`;
+        for (const rule of recentRules) {
+          this.memoryStore.recordRuleFeedback({
+            ruleId: rule.rule_id,
+            runId: rule.run_id,
+            roleId: rule.role_id || roleId,
+            projectSlug: rule.project_slug || projectSlug,
+            outcome: "relapse",
+            feedbackEventId,
+            mountedAt: nowMs,
+          });
+          relapsesRecorded++;
         }
       }
     }
@@ -363,6 +394,7 @@ export class SessionIdleConsolidator {
   clearAll() {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
+    this.pendingReflush.clear();
   }
 
   destroy() {

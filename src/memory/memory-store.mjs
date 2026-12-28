@@ -370,6 +370,13 @@ export class MemoryStore {
         ON rule_telemetry(run_id, rule_id);
       PRAGMA user_version = ${MEMORY_SCHEMA_VERSION}`);
     }
+    try {
+      db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_rule_telemetry_rule_feedback
+        ON rule_telemetry(rule_id, feedback_event_id)
+        WHERE feedback_event_id IS NOT NULL`);
+    } catch (err) {
+      console.warn(`[memory-store] could not ensure unique rule_telemetry feedback index: ${err?.message || err}`);
+    }
   }
 
   _openDb() {
@@ -845,61 +852,115 @@ export class MemoryStore {
     const resolvedOutcome = String(outcome ?? "").trim();
     if (!resolvedOutcome) throw Object.assign(new Error("outcome 不能为空"), { status: 400 });
     const resolvedFeedbackId = feedbackEventId ?? feedback_event_id ?? null;
+    const resolvedFeedbackKey = resolvedFeedbackId !== null && resolvedFeedbackId !== undefined ? String(resolvedFeedbackId) : null;
     const resolvedRuleId = String(ruleId ?? rule_id ?? "").trim();
     const resolvedRunId = String(runId ?? run_id ?? "").trim();
+    const resolvedRoleId = String(roleId ?? role_id ?? "").trim();
+    const resolvedProjectSlug = String(projectSlug ?? project_slug ?? "").trim();
+    const ts = mountedAt ?? mounted_at;
+    const resolvedMountedAt = ts != null && Number.isFinite(Number(ts)) ? Number(ts) : Date.now();
 
-    // Idempotency guard: never double-record the same feedbackEventId for the same rule.
-    if (resolvedFeedbackId && resolvedRuleId) {
-      const dup = db.prepare(
-        "SELECT * FROM rule_telemetry WHERE rule_id = ? AND feedback_event_id = ? LIMIT 1"
-      ).get(resolvedRuleId, String(resolvedFeedbackId));
-      if (dup) return dup;
-    }
-
-    if (id) {
-      const existing = db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(String(id));
-      if (existing) {
-        if (resolvedFeedbackId && existing.feedback_event_id === String(resolvedFeedbackId)) {
-          return existing;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      // Idempotency guard: never double-record the same feedbackEventId for the same rule.
+      if (resolvedFeedbackKey && resolvedRuleId) {
+        const dup = db.prepare(
+          "SELECT * FROM rule_telemetry WHERE rule_id = ? AND feedback_event_id = ? LIMIT 1"
+        ).get(resolvedRuleId, resolvedFeedbackKey);
+        if (dup) {
+          db.exec("COMMIT");
+          return dup;
         }
-        db.prepare("UPDATE rule_telemetry SET outcome = ?, feedback_event_id = ? WHERE id = ?").run(
-          resolvedOutcome, resolvedFeedbackId ?? existing.feedback_event_id, existing.id
-        );
-        return db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(existing.id);
       }
-    }
-    if (resolvedRunId && resolvedRuleId) {
-      const unannotated = db.prepare(
-        "SELECT * FROM rule_telemetry WHERE run_id = ? AND rule_id = ? AND feedback_event_id IS NULL ORDER BY mounted_at DESC LIMIT 1"
-      ).get(resolvedRunId, resolvedRuleId);
-      if (unannotated) {
-        db.prepare("UPDATE rule_telemetry SET outcome = ?, feedback_event_id = ? WHERE id = ?").run(
-          resolvedOutcome, resolvedFeedbackId ?? unannotated.feedback_event_id, unannotated.id
-        );
-        return db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(unannotated.id);
+
+      if (id) {
+        const existing = db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(String(id));
+        if (existing) {
+          const targetRuleId = resolvedRuleId || existing.rule_id;
+          if (resolvedFeedbackKey) {
+            const dup = db.prepare(
+              "SELECT * FROM rule_telemetry WHERE rule_id = ? AND feedback_event_id = ? LIMIT 1"
+            ).get(targetRuleId, resolvedFeedbackKey);
+            if (dup) {
+              db.exec("COMMIT");
+              return dup;
+            }
+          }
+          // Never overwrite an existing row that already carries a different feedback_event_id.
+          if (existing.feedback_event_id === null || !resolvedFeedbackKey) {
+            db.prepare("UPDATE rule_telemetry SET outcome = ?, feedback_event_id = ? WHERE id = ?").run(
+              resolvedOutcome, resolvedFeedbackKey ?? existing.feedback_event_id, existing.id
+            );
+            const updated = db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(existing.id);
+            db.exec("COMMIT");
+            return updated;
+          }
+          const newId = `rt-${crypto.randomUUID()}`;
+          db.prepare(`INSERT INTO rule_telemetry
+            (id, rule_id, run_id, role_id, project_slug, mounted_at, outcome, feedback_event_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+            newId,
+            targetRuleId,
+            resolvedRunId || existing.run_id || "",
+            resolvedRoleId || existing.role_id || "",
+            resolvedProjectSlug || existing.project_slug || "",
+            resolvedMountedAt,
+            resolvedOutcome,
+            resolvedFeedbackKey
+          );
+          const inserted = db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(newId);
+          db.exec("COMMIT");
+          return inserted;
+        }
       }
-      // If all rows for this run+rule already have a different feedbackEventId, insert a separate feedback record
-      // so distinct owner corrections aren't overwritten.
-      if (!resolvedFeedbackId) {
-        const latest = db.prepare(
-          "SELECT * FROM rule_telemetry WHERE run_id = ? AND rule_id = ? ORDER BY mounted_at DESC LIMIT 1"
+
+      if (resolvedRunId && resolvedRuleId) {
+        const unannotated = db.prepare(
+          "SELECT * FROM rule_telemetry WHERE run_id = ? AND rule_id = ? AND feedback_event_id IS NULL ORDER BY mounted_at DESC LIMIT 1"
         ).get(resolvedRunId, resolvedRuleId);
-        if (latest) {
-          db.prepare("UPDATE rule_telemetry SET outcome = ? WHERE id = ?").run(resolvedOutcome, latest.id);
-          return db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(latest.id);
+        if (unannotated) {
+          db.prepare("UPDATE rule_telemetry SET outcome = ?, feedback_event_id = ? WHERE id = ?").run(
+            resolvedOutcome, resolvedFeedbackKey ?? unannotated.feedback_event_id, unannotated.id
+          );
+          const updated = db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(unannotated.id);
+          db.exec("COMMIT");
+          return updated;
+        }
+        // If all rows for this run+rule already have a different feedbackEventId, insert a separate feedback record
+        // so distinct owner corrections aren't overwritten.
+        if (!resolvedFeedbackKey) {
+          const latest = db.prepare(
+            "SELECT * FROM rule_telemetry WHERE run_id = ? AND rule_id = ? ORDER BY mounted_at DESC LIMIT 1"
+          ).get(resolvedRunId, resolvedRuleId);
+          if (latest) {
+            db.prepare("UPDATE rule_telemetry SET outcome = ? WHERE id = ?").run(resolvedOutcome, latest.id);
+            const updated = db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(latest.id);
+            db.exec("COMMIT");
+            return updated;
+          }
         }
       }
+
+      if (!resolvedRuleId) throw Object.assign(new Error("ruleId 不能为空"), { status: 400 });
+      const rowId = String(id || `rt-${crypto.randomUUID()}`);
+      db.prepare(`INSERT INTO rule_telemetry
+        (id, rule_id, run_id, role_id, project_slug, mounted_at, outcome, feedback_event_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        rowId, resolvedRuleId, resolvedRunId, resolvedRoleId, resolvedProjectSlug, resolvedMountedAt, resolvedOutcome, resolvedFeedbackKey
+      );
+      const inserted = db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(rowId);
+      db.exec("COMMIT");
+      return inserted;
+    } catch (err) {
+      try { db.exec("ROLLBACK"); } catch {}
+      if (resolvedFeedbackKey && resolvedRuleId && /UNIQUE constraint failed/i.test(String(err?.message || ""))) {
+        const dup = db.prepare(
+          "SELECT * FROM rule_telemetry WHERE rule_id = ? AND feedback_event_id = ? LIMIT 1"
+        ).get(resolvedRuleId, resolvedFeedbackKey);
+        if (dup) return dup;
+      }
+      throw err;
     }
-    return this.recordRuleMount({
-      id,
-      ruleId: resolvedRuleId,
-      runId: resolvedRunId,
-      roleId: roleId ?? role_id,
-      projectSlug: projectSlug ?? project_slug,
-      mountedAt: mountedAt ?? mounted_at,
-      outcome: resolvedOutcome,
-      feedbackEventId: resolvedFeedbackId,
-    });
   }
 
   listRecentMountedRules({

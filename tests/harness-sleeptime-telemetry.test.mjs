@@ -405,3 +405,115 @@ test("HT-9. single-mount rule still accumulates repeated owner corrections acros
   assert.equal(report.retirementCandidates.length, 1);
   assert.equal(report.retirementCandidates[0].ruleId, "sticky-weak-rule");
 });
+
+test("HT-10. in-flight flush drains follow-up triggers on both success and failure paths", async (t) => {
+  const nowMs = Date.parse("2026-12-28T09:00:00.000Z");
+  const harness = { enabled: true, idleDebounceMinutes: 1, minNewMessages: 1 };
+  const { db, memoryStore } = makeStores(t, harness);
+
+  let releaseFirst;
+  let calls = 0;
+  let failFirst = false;
+  const seenMsgCounts = [];
+  const errors = [];
+  const consolidator = new SessionIdleConsolidator({
+    db,
+    memoryStore,
+    getConfig: () => harness,
+    now: () => nowMs,
+    onError: (err) => errors.push(err),
+    extractFactsFn: async ({ messages }) => {
+      calls++;
+      seenMsgCounts.push(messages.length);
+      if (calls === 1) {
+        await new Promise((resolve) => { releaseFirst = resolve; });
+        if (failFirst) throw new Error("first flush failed");
+      }
+      return [];
+    },
+  });
+  t.after(() => consolidator.destroy());
+
+  // Success path: msg A starts flush; while in flight, msg B arrives and triggers flush -> drained after A.
+  db.addMessage({ channel: "ceo", sender: "owner", recipient: "ceo", sessionId: "sess-f", content: "消息 A" });
+  const pA = consolidator.flushSession("ceo", "sess-f");
+  const mB = db.addMessage({ channel: "ceo", sender: "owner", recipient: "ceo", sessionId: "sess-f", content: "消息 B" });
+  const pB = consolidator.flushSession("ceo", "sess-f");
+  assert.equal(pB, pA);
+  await new Promise((r) => setTimeout(r, 10));
+  releaseFirst();
+  const res = await pA;
+  assert.equal(calls, 2);
+  assert.deepEqual(seenMsgCounts, [1, 1], "follow-up flush must read only msg B after A advances cursor");
+  assert.equal(res.cursorTo, mB.id);
+  assert.equal(consolidator.getSessionCursor("ceo", "sess-f"), mB.id);
+
+  // Failure path: msg C fails; while in flight, msg D arrives and triggers flush -> D still runs after C fails.
+  calls = 0;
+  failFirst = true;
+  db.addMessage({ channel: "ceo", sender: "owner", recipient: "ceo", sessionId: "sess-f", content: "消息 C" });
+  const pC = consolidator.flushSession("ceo", "sess-f");
+  const mD = db.addMessage({ channel: "ceo", sender: "owner", recipient: "ceo", sessionId: "sess-f", content: "消息 D" });
+  consolidator.flushSession("ceo", "sess-f");
+  await new Promise((r) => setTimeout(r, 10));
+  releaseFirst();
+  await assert.rejects(() => pC, /first flush failed/);
+  assert.equal(calls, 2);
+  assert.equal(consolidator.getSessionCursor("ceo", "sess-f"), mD.id);
+  assert.equal(errors.length, 0);
+});
+
+test("HT-11. dual-connection recordRuleFeedback atomicity & explicit id preserves A, B, deduplicates second A", async (t) => {
+  const dir = makeTempDir(t, "harness-dual-");
+  const memoryDir = path.join(dir, "memory");
+  fs.mkdirSync(memoryDir, { recursive: true });
+  const ftsDbPath = path.join(dir, "memory-fts.sqlite");
+  const s1 = new MemoryStore(memoryDir, { companyDir: dir, ftsDbPath });
+  const s2 = new MemoryStore(memoryDir, { companyDir: dir, ftsDbPath });
+  t.after(() => { s1.close(); s2.close(); });
+
+  const mount = s1.recordRuleMount({ ruleId: "rule-atomic", runId: "run-a", roleId: "ceo", projectSlug: "p", mountedAt: 1000 });
+
+  // Explicit id path: A -> B -> A must preserve both A and B and deduplicate second A.
+  const rA1 = s1.recordRuleFeedback({ id: mount.id, ruleId: "rule-atomic", runId: "run-a", outcome: "relapse", feedbackEventId: "owner_msg:db:10", mountedAt: 1001 });
+  const rB = s2.recordRuleFeedback({ id: mount.id, ruleId: "rule-atomic", runId: "run-a", outcome: "relapse", feedbackEventId: "owner_msg:db:11", mountedAt: 1002 });
+  const rA2 = s2.recordRuleFeedback({ id: mount.id, ruleId: "rule-atomic", runId: "run-a", outcome: "relapse", feedbackEventId: "owner_msg:db:10", mountedAt: 1003 });
+  assert.notEqual(rA1.id, rB.id, "distinct feedback events must not overwrite each other");
+  assert.equal(rA2.id, rA1.id, "duplicate feedbackEventId must return existing row");
+
+  // Same event on dual connections must produce strictly 1 row.
+  const c1 = s1.recordRuleFeedback({ ruleId: "rule-atomic", runId: "run-b", outcome: "relapse", feedbackEventId: "owner_msg:db:12", mountedAt: 1004 });
+  const c2 = s2.recordRuleFeedback({ ruleId: "rule-atomic", runId: "run-b", outcome: "relapse", feedbackEventId: "owner_msg:db:12", mountedAt: 1005 });
+  assert.equal(c1.id, c2.id);
+
+  const report = s1.getRuleTelemetry({ ruleId: "rule-atomic", relapseMinFeedback: 3, relapseRateThreshold: 0.5 });
+  assert.equal(report.totalFeedback, 3);
+  assert.equal(report.relapseCount, 3);
+  assert.equal(report.retirementCandidates.length, 1);
+});
+
+test("HT-12. _listRecentSessionRunIds error propagates and does NOT advance monotonic cursor", async (t) => {
+  const nowMs = Date.parse("2026-12-28T09:00:00.000Z");
+  const harness = { enabled: true, idleDebounceMinutes: 1, minNewMessages: 1 };
+  const { db, memoryStore } = makeStores(t, harness);
+
+  db.addMessage({ channel: "ceo", sender: "owner", recipient: "ceo", sessionId: "sess-err", content: "不对，又漏检了" });
+  const consolidator = new SessionIdleConsolidator({
+    db,
+    memoryStore,
+    getConfig: () => harness,
+    now: () => nowMs,
+  });
+  t.after(() => consolidator.destroy());
+
+  const orig = consolidator._listRecentSessionRunIds.bind(consolidator);
+  consolidator._listRecentSessionRunIds = () => { throw new Error("SQLITE_BUSY: database is locked"); };
+  await assert.rejects(() => consolidator.flushSession("ceo", "sess-err"), /SQLITE_BUSY/);
+  assert.equal(consolidator.getSessionCursor("ceo", "sess-err"), 0, "cursor must not advance when run lookup fails");
+
+  // Recovery succeeds and advances cursor cleanly.
+  consolidator._listRecentSessionRunIds = orig;
+  const ok = await consolidator.flushSession("ceo", "sess-err");
+  assert.equal(ok.skipped, false);
+  assert.ok(ok.cursorTo > 0);
+});
