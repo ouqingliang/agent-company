@@ -121,6 +121,14 @@ export class CompanyConfigStore {
         ...(base.runtimeDefaults && typeof base.runtimeDefaults === "object" ? base.runtimeDefaults : {}),
         ...(local.runtimeDefaults && typeof local.runtimeDefaults === "object" ? local.runtimeDefaults : {}),
       },
+      ...(base.harness || local.harness
+        ? {
+            harness: {
+              ...(base.harness && typeof base.harness === "object" ? base.harness : {}),
+              ...(local.harness && typeof local.harness === "object" ? local.harness : {}),
+            },
+          }
+        : {}),
     };
   }
 
@@ -135,6 +143,11 @@ export class CompanyConfigStore {
         patch && patch.runtimeDefaults && typeof patch.runtimeDefaults === "object"
           ? { ...(effective.runtimeDefaults || {}), ...patch.runtimeDefaults }
           : effective.runtimeDefaults,
+      ...(patch && patch.harness && typeof patch.harness === "object"
+        ? { harness: { ...(effective.harness || {}), ...patch.harness } }
+        : effective.harness !== undefined
+          ? { harness: effective.harness }
+          : {}),
     };
 
     if (!Object.keys(local).length) {
@@ -145,18 +158,18 @@ export class CompanyConfigStore {
     const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     const nextBase = { ...base, ...nextEffective };
     for (const [k, localVal] of Object.entries(local)) {
-      if (k === "runtimeDefaults" && localVal && typeof localVal === "object") {
-        const mergedRt = { ...(base.runtimeDefaults || {}), ...(nextEffective.runtimeDefaults || {}) };
+      if ((k === "runtimeDefaults" || k === "harness") && localVal && typeof localVal === "object") {
+        const mergedObj = { ...(base[k] || {}), ...(nextEffective[k] || {}) };
         for (const [rk, rv] of Object.entries(localVal)) {
-          if (eq(mergedRt[rk], rv)) {
-            if (base.runtimeDefaults && Object.prototype.hasOwnProperty.call(base.runtimeDefaults, rk)) {
-              mergedRt[rk] = base.runtimeDefaults[rk];
+          if (eq(mergedObj[rk], rv)) {
+            if (base[k] && Object.prototype.hasOwnProperty.call(base[k], rk)) {
+              mergedObj[rk] = base[k][rk];
             } else {
-              delete mergedRt[rk];
+              delete mergedObj[rk];
             }
           }
         }
-        nextBase.runtimeDefaults = mergedRt;
+        nextBase[k] = mergedObj;
       } else if (eq(nextEffective[k], localVal)) {
         if (Object.prototype.hasOwnProperty.call(base, k)) {
           nextBase[k] = base[k];

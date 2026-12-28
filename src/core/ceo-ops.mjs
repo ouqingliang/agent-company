@@ -201,6 +201,10 @@ export async function sendOwnerMessageToRole(orch, roleId, text, { sessionId = n
     content: ownerText,
   });
   publishRoleMessage(orch, roleId, ownerMsg);
+  orch.idleConsolidator?.schedule(roleId, platformSessionId, {
+    roleId,
+    projectSlug: resolvedSession?.project_slug || "",
+  });
 
   const task = orch.db.createTask({
     id: orch._uid("task"),

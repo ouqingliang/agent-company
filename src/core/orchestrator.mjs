@@ -51,6 +51,7 @@ import {
 } from "./delegation.mjs";
 export { isCallbackReviewTask };
 import { runAutonomousTask, runCeoDailyBriefing, sendOwnerMessageToCeo, triageCeoUrgentItem } from "./ceo-ops.mjs";
+import { SessionIdleConsolidator } from "./harness-sleeptime.mjs";
 
 export function uid(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
@@ -152,7 +153,7 @@ function cwdKey(cwd, requireDirectory = false) {
 }
 
 export class CompanyOrchestrator extends EventEmitter {
-  constructor({ db, stateStore, registry, configStore, memoryStore, circuitBreaker, paths }) {
+  constructor({ db, stateStore, registry, configStore, memoryStore, circuitBreaker, paths, idleConsolidatorOptions = null }) {
     super();
     this.db = db;
     this.stateStore = stateStore;
@@ -193,6 +194,12 @@ export class CompanyOrchestrator extends EventEmitter {
     this.drainWaiters = [];
     this.pendingUpgrade = null;
     this.lastPendingUpgradeError = null;
+    this.idleConsolidator = new SessionIdleConsolidator({
+      db: this.db,
+      memoryStore: this.memoryStore,
+      getConfig: () => this.configStore.loadConfig()?.harness,
+      ...(idleConsolidatorOptions && typeof idleConsolidatorOptions === "object" ? idleConsolidatorOptions : {}),
+    });
 
     this.db.backfillRoleSessionModels(this.registry.list(), (role, row) => {
       const pinnedRuntime = String(row?.model_runtime || "").trim();
@@ -2365,6 +2372,7 @@ export class CompanyOrchestrator extends EventEmitter {
   dispose() {
     this.disposed = true;
     this.pendingUpgrade = null;
+    this.idleConsolidator?.destroy();
     for (const id of this.activeMeetingControllers.keys()) this.abortMeeting(id, { reason: "服务正在关闭" });
     for (const { controller } of this.activeReviewControllers.values()) controller.abort("服务正在关闭");
     this.activeReviewControllers.clear();

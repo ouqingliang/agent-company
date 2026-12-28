@@ -29,7 +29,7 @@ const STATUS_WEIGHTS = Object.freeze({
 });
 const VALID_STATUSES = new Set(Object.keys(STATUS_WEIGHTS));
 const VALID_FACT_ACTIONS = new Set(["ADD", "UPDATE", "INVALIDATE", "NOOP"]);
-const DEFAULT_RELAPSE_OUTCOMES = Object.freeze(["relapsed", "corrected", "failed", "regression"]);
+const DEFAULT_RELAPSE_OUTCOMES = Object.freeze(["relapse", "relapsed", "corrected", "failed", "regression"]);
 const JOURNAL_DATE_RE = /(?:^|\/)(\d{4}-\d{2}-\d{2})\.md$/;
 const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const allCjk = new RegExp(cjk, "gu");
@@ -848,9 +848,20 @@ export class MemoryStore {
     const resolvedRuleId = String(ruleId ?? rule_id ?? "").trim();
     const resolvedRunId = String(runId ?? run_id ?? "").trim();
 
+    // Idempotency guard: never double-record the same feedbackEventId for the same rule.
+    if (resolvedFeedbackId && resolvedRuleId) {
+      const dup = db.prepare(
+        "SELECT * FROM rule_telemetry WHERE rule_id = ? AND feedback_event_id = ? LIMIT 1"
+      ).get(resolvedRuleId, String(resolvedFeedbackId));
+      if (dup) return dup;
+    }
+
     if (id) {
       const existing = db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(String(id));
       if (existing) {
+        if (resolvedFeedbackId && existing.feedback_event_id === String(resolvedFeedbackId)) {
+          return existing;
+        }
         db.prepare("UPDATE rule_telemetry SET outcome = ?, feedback_event_id = ? WHERE id = ?").run(
           resolvedOutcome, resolvedFeedbackId ?? existing.feedback_event_id, existing.id
         );
@@ -858,14 +869,25 @@ export class MemoryStore {
       }
     }
     if (resolvedRunId && resolvedRuleId) {
-      const existing = db.prepare(
-        "SELECT * FROM rule_telemetry WHERE run_id = ? AND rule_id = ? ORDER BY mounted_at DESC LIMIT 1"
+      const unannotated = db.prepare(
+        "SELECT * FROM rule_telemetry WHERE run_id = ? AND rule_id = ? AND feedback_event_id IS NULL ORDER BY mounted_at DESC LIMIT 1"
       ).get(resolvedRunId, resolvedRuleId);
-      if (existing) {
+      if (unannotated) {
         db.prepare("UPDATE rule_telemetry SET outcome = ?, feedback_event_id = ? WHERE id = ?").run(
-          resolvedOutcome, resolvedFeedbackId ?? existing.feedback_event_id, existing.id
+          resolvedOutcome, resolvedFeedbackId ?? unannotated.feedback_event_id, unannotated.id
         );
-        return db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(existing.id);
+        return db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(unannotated.id);
+      }
+      // If all rows for this run+rule already have a different feedbackEventId, insert a separate feedback record
+      // so distinct owner corrections aren't overwritten.
+      if (!resolvedFeedbackId) {
+        const latest = db.prepare(
+          "SELECT * FROM rule_telemetry WHERE run_id = ? AND rule_id = ? ORDER BY mounted_at DESC LIMIT 1"
+        ).get(resolvedRunId, resolvedRuleId);
+        if (latest) {
+          db.prepare("UPDATE rule_telemetry SET outcome = ? WHERE id = ?").run(resolvedOutcome, latest.id);
+          return db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(latest.id);
+        }
       }
     }
     return this.recordRuleMount({
@@ -880,6 +902,70 @@ export class MemoryStore {
     });
   }
 
+  listRecentMountedRules({
+    roleId = "",
+    role_id = "",
+    projectSlug = "",
+    project_slug = "",
+    runIds = [],
+    sinceMs = null,
+    limit = null,
+  } = {}) {
+    const db = this._openDb();
+    const resolvedRole = String(roleId || role_id || "").trim();
+    const resolvedProject = String(projectSlug || project_slug || "").trim();
+    const cleanRunIds = [...new Set((Array.isArray(runIds) ? runIds : []).map((x) => String(x || "").trim()).filter(Boolean))];
+    const cap = limit !== null && limit !== undefined && Number.isFinite(Number(limit)) && Number(limit) > 0
+      ? Math.floor(Number(limit))
+      : null;
+
+    const queryRows = (whereParts, params) => {
+      const sql = `SELECT * FROM rule_telemetry${whereParts.length ? " WHERE " + whereParts.join(" AND ") : ""} ORDER BY mounted_at DESC`;
+      return db.prepare(sql).all(...params);
+    };
+
+    const dedupeByRule = (rows) => {
+      const out = [];
+      const seen = new Set();
+      for (const row of rows) {
+        if (!row?.rule_id || seen.has(row.rule_id)) continue;
+        seen.add(row.rule_id);
+        out.push(row);
+        if (cap && out.length >= cap) break;
+      }
+      return out;
+    };
+
+    const hasSince = sinceMs !== null && sinceMs !== undefined && Number.isFinite(Number(sinceMs));
+    if (cleanRunIds.length > 0) {
+      const placeholders = cleanRunIds.map(() => "?").join(", ");
+      const where = [`run_id IN (${placeholders})`, "feedback_event_id IS NULL"];
+      const params = [...cleanRunIds];
+      if (hasSince) {
+        where.push("mounted_at >= ?");
+        params.push(Number(sinceMs));
+      }
+      const matched = dedupeByRule(queryRows(where, params));
+      if (matched.length > 0) return matched;
+    }
+
+    const where = ["feedback_event_id IS NULL"];
+    const params = [];
+    if (resolvedRole) {
+      where.push("role_id = ?");
+      params.push(resolvedRole);
+    }
+    if (resolvedProject) {
+      where.push("(project_slug = ? OR project_slug = '')");
+      params.push(resolvedProject);
+    }
+    if (hasSince) {
+      where.push("mounted_at >= ?");
+      params.push(Number(sinceMs));
+    }
+    return dedupeByRule(queryRows(where, params));
+  }
+
   getRuleTelemetry({
     ruleId,
     rule_id,
@@ -888,7 +974,9 @@ export class MemoryStore {
     roleId,
     role_id,
     sinceMs = null,
-    relapseOutcomes = DEFAULT_RELAPSE_OUTCOMES,
+    relapseOutcomes = null,
+    relapseMinFeedback = null,
+    relapseRateThreshold = null,
   } = {}) {
     const db = this._openDb();
     const where = [];
@@ -914,7 +1002,13 @@ export class MemoryStore {
     }
     const sql = `SELECT * FROM rule_telemetry${where.length ? " WHERE " + where.join(" AND ") : ""} ORDER BY mounted_at DESC`;
     const events = db.prepare(sql).all(...params);
-    const relapseSet = new Set((Array.isArray(relapseOutcomes) ? relapseOutcomes : DEFAULT_RELAPSE_OUTCOMES).map((x) => String(x).toLowerCase()));
+    const harnessCfg = this.companyConfig?.harness;
+    const rawOutcomes = Array.isArray(relapseOutcomes) && relapseOutcomes.length
+      ? relapseOutcomes
+      : Array.isArray(harnessCfg?.relapseOutcomes) && harnessCfg.relapseOutcomes.length
+        ? harnessCfg.relapseOutcomes
+        : DEFAULT_RELAPSE_OUTCOMES;
+    const relapseSet = new Set(rawOutcomes.map((x) => String(x).toLowerCase()));
     const byRule = new Map();
     let totalFeedback = 0;
     let totalRelapses = 0;
@@ -934,6 +1028,7 @@ export class MemoryStore {
           feedbackCount: 0,
           relapseCount: 0,
           relapseRate: 0,
+          feedbackRelapseRate: 0,
           lastMountedAt: ev.mounted_at,
           outcomes: {},
         };
@@ -950,15 +1045,45 @@ export class MemoryStore {
       .map((agg) => ({
         ...agg,
         relapseRate: agg.mounts > 0 ? agg.relapseCount / agg.mounts : 0,
+        feedbackRelapseRate: agg.feedbackCount > 0 ? agg.relapseCount / agg.feedbackCount : 0,
       }))
       .sort((a, b) => a.ruleId.localeCompare(b.ruleId));
+
+    const resolvedMinFbRaw = relapseMinFeedback ?? harnessCfg?.relapseMinFeedback;
+    const resolvedRateRaw = relapseRateThreshold ?? harnessCfg?.relapseRateThreshold;
+    const hasMinFb = resolvedMinFbRaw !== null && resolvedMinFbRaw !== undefined && Number.isFinite(Number(resolvedMinFbRaw)) && Number(resolvedMinFbRaw) > 0;
+    const hasRate = resolvedRateRaw !== null && resolvedRateRaw !== undefined && Number.isFinite(Number(resolvedRateRaw)) && Number(resolvedRateRaw) >= 0 && Number(resolvedRateRaw) <= 1;
+    const minFb = hasMinFb ? Math.floor(Number(resolvedMinFbRaw)) : null;
+    const rateTh = hasRate ? Number(resolvedRateRaw) : null;
+
+    const retirementCandidates = (minFb !== null && rateTh !== null)
+      ? rules
+          .filter((agg) => agg.feedbackCount >= minFb && agg.feedbackRelapseRate >= rateTh)
+          .map((agg) => ({
+            ruleId: agg.ruleId,
+            mounts: agg.mounts,
+            feedbackCount: agg.feedbackCount,
+            relapseCount: agg.relapseCount,
+            relapseRate: agg.relapseRate,
+            feedbackRelapseRate: agg.feedbackRelapseRate,
+            lastMountedAt: agg.lastMountedAt,
+            thresholdBasis: {
+              relapseMinFeedback: minFb,
+              relapseRateThreshold: rateTh,
+              basis: "feedback",
+            },
+            recommendation: "低效文字补丁，建议淘汰并升格为代码硬门禁",
+          }))
+      : [];
 
     return {
       totalMounts: events.length,
       totalFeedback,
       relapseCount: totalRelapses,
       relapseRate: events.length > 0 ? totalRelapses / events.length : 0,
+      feedbackRelapseRate: totalFeedback > 0 ? totalRelapses / totalFeedback : 0,
       rules,
+      retirementCandidates,
       events,
     };
   }
