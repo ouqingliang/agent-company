@@ -885,10 +885,15 @@ export class MemoryStore {
             }
           }
           const hasExistingFeedback = existing.feedback_event_id !== null && String(existing.feedback_event_id).trim() !== "";
-          // Never overwrite an existing row that already carries a different non-empty feedback_event_id.
-          if (!hasExistingFeedback || !resolvedFeedbackKey) {
+          // Never overwrite an existing row that already carries a non-empty feedback_event_id
+          // when called with a blank/missing or different feedback_event_id.
+          if (hasExistingFeedback && !resolvedFeedbackKey) {
+            db.exec("COMMIT");
+            return existing;
+          }
+          if (!hasExistingFeedback) {
             db.prepare("UPDATE rule_telemetry SET outcome = ?, feedback_event_id = ? WHERE id = ?").run(
-              resolvedOutcome, resolvedFeedbackKey ?? (hasExistingFeedback ? existing.feedback_event_id : null), existing.id
+              resolvedOutcome, resolvedFeedbackKey, existing.id
             );
             const updated = db.prepare("SELECT * FROM rule_telemetry WHERE id = ?").get(existing.id);
             db.exec("COMMIT");

@@ -485,9 +485,10 @@ test("HT-11. dual-connection recordRuleFeedback atomicity & explicit id preserve
   const c1 = s1.recordRuleFeedback({ ruleId: "rule-atomic", runId: "run-b", outcome: "relapse", feedbackEventId: "owner_msg:db:12", mountedAt: 1004 });
   const c2 = s2.recordRuleFeedback({ ruleId: "rule-atomic", runId: "run-b", outcome: "relapse", feedbackEventId: "owner_msg:db:12", mountedAt: 1005 });
   assert.equal(c1.id, c2.id);
-  // Empty string feedbackEventId must not overwrite an existing non-empty feedback_event_id.
+  // Empty string feedbackEventId must not overwrite an existing non-empty feedback_event_id or its outcome.
   const afterEmpty = s2.recordRuleFeedback({ id: rA1.id, ruleId: "rule-atomic", runId: "run-a", outcome: "passed", feedbackEventId: "   ", mountedAt: 1006 });
   assert.equal(afterEmpty.feedback_event_id, "owner_msg:db:10");
+  assert.equal(afterEmpty.outcome, "relapse");
   assert.throws(
     () => s2._openDb().prepare(
       "INSERT INTO rule_telemetry (id, rule_id, run_id, role_id, project_slug, mounted_at, outcome, feedback_event_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
