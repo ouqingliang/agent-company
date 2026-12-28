@@ -32,17 +32,19 @@ if [ "$UID_NOW" -eq 0 ]; then
   echo "FAIL: container defaults to root (uid=0)"
   FAIL=1
 fi
-for d in /home/agent/.local /home/agent/.local/share /home/agent/.config /home/agent/.claude; do
+for d in /home/agent/.local /home/agent/.local/share /home/agent/.config /home/agent/.claude /home/agent/.pi /home/agent/.pi/agent /home/agent/.local/share/lark-cli; do
   if [ ! -w "$d" ]; then
     echo "FAIL: directory not writable by runtime user: $d"
     FAIL=1
   fi
 done
-CLAUDE_MODE="$(stat -c '%a' /home/agent/.claude)"
-if [ "$CLAUDE_MODE" != "700" ]; then
-  echo "FAIL: /home/agent/.claude mode expected 700, got $CLAUDE_MODE"
-  FAIL=1
-fi
+for d in /home/agent/.claude /home/agent/.pi /home/agent/.pi/agent /home/agent/.local/share/lark-cli; do
+  DMODE="$(stat -c '%a' "$d")"
+  if [ "$DMODE" != "700" ]; then
+    echo "FAIL: $d mode expected 700, got $DMODE"
+    FAIL=1
+  fi
+done
 FORBIDDEN=$(find /app /home /workspace -path /app/node_modules -prune -o -type f \( \
   -name ".env" -o -name ".env.local" -o -name "company.local.json" -o -name "services.local.json" \
   -o -name "paths.json" -o -name "*.db" -o -name "*.db-wal" -o -name "*.db-shm" \
@@ -55,7 +57,7 @@ if [ -n "$FORBIDDEN" ]; then
   echo "$FORBIDDEN"
   FAIL=1
 fi
-for d in /home/agent/.ssh /home/agent/.kube /home/agent/.gemini /home/agent/.codex /home/agent/.claude /home/agent/.config/mihomo /home/agent/.config/gh /home/agent/.config/bu-manage /home/agent/.baas /home/agent/.lark-cli /home/agent/.local/share/tailscale; do
+for d in /home/agent/.ssh /home/agent/.kube /home/agent/.gemini /home/agent/.codex /home/agent/.claude /home/agent/.pi/agent /home/agent/.config/mihomo /home/agent/.config/gh /home/agent/.config/bu-manage /home/agent/.baas /home/agent/.lark-cli /home/agent/.local/share/lark-cli /home/agent/.local/share/tailscale; do
   if [ -d "$d" ] && [ -n "$(ls -A "$d" 2>/dev/null)" ]; then
     echo "FAIL: non-empty credential dir in image: $d"
     FAIL=1

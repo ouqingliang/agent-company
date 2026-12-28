@@ -97,7 +97,11 @@ COPY --chmod=0755 --from=runtime-bins / /usr/local/bin/
 RUN chmod +x /app/bin/co /app/bin/co.mjs /app/docker/supervisor.mjs && \
     ln -sf /app/bin/co.mjs /usr/local/bin/co && \
     ln -sf /app/node_modules/.bin/pi /usr/local/bin/pi && \
-    ln -sf /app/node_modules/.bin/codex /usr/local/bin/codex
+    ln -sf /app/node_modules/.bin/codex /usr/local/bin/codex && \
+    install -d -m 0700 -o "${PUID}" -g "${PGID}" \
+      /home/agent/.pi \
+      /home/agent/.pi/agent \
+      /home/agent/.local/share/lark-cli
 
 ENV HOME=/home/agent \
     HOST=0.0.0.0 \

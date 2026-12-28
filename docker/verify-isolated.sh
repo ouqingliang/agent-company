@@ -272,8 +272,10 @@ docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_
 docker exec -e "AGENT_COMPANY_URL=http://127.0.0.1:${CONTAINER_PORT}" -e "AGENT_COMPANY_AUTH_TOKEN=$TOKEN" -e "AGENT_COMPANY_WORKER_TOKEN=" "$NAME" co doc-lint /workspace/agent-hq/workspaces/ceo/lint-smoke.md
 docker exec "$NAME" sh -c '
 set -eu
-test "$(stat -c "%a" /home/agent/.claude)" = "700"
-test -z "$(ls -A /home/agent/.claude)"
+for d in /home/agent/.claude /home/agent/.pi/agent /home/agent/.local/share/lark-cli; do
+  test "$(stat -c "%a" "$d")" = "700"
+  test -z "$(ls -A "$d")"
+done
 CLAUDE_VER="$(claude --version)"
 LARK_VER="$(lark-cli --version)"
 echo "claude=$CLAUDE_VER"

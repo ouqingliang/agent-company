@@ -5,6 +5,9 @@ services:
     image: ${AGENT_COMPANY_IMAGE:-agent-company:dev}
     container_name: ${CONTAINER_NAME:-agent-company}
     user: "${PUID:-2020}:${PGID:-2020}"
+    # Optional supplementary groups if mounted host dirs are group-shared (e.g. approachingai GID):
+    # group_add:
+    #   - "${HOST_EXTRA_GID}"
     restart: unless-stopped
     stop_grace_period: 15s
     ports:
@@ -45,12 +48,14 @@ services:
       - "${HOST_GEMINI_DIR:-./data/empty-gemini}:/home/agent/.gemini"
       - "${HOST_CODEX_DIR:-./data/empty-codex}:/home/agent/.codex"
       # - "${HOST_CLAUDE_DIR}:/home/agent/.claude"
+      # - "${HOST_PI_DIR}:/home/agent/.pi"  # writable required: pi writes trust.json.lock/auth.json/models-store.json
       # - "${HOST_SSH_DIR}:/home/agent/.ssh:ro"
       # - "${HOST_KUBE_DIR}:/home/agent/.kube:ro"
       # - "${HOST_GH_DIR}:/home/agent/.config/gh:ro"
       # - "${HOST_BU_MANAGE_DIR}:/home/agent/.config/bu-manage"
       # - "${HOST_BAAS_DIR}:/home/agent/.baas"
-      # - "${HOST_LARK_CLI_DIR}:/home/agent/.lark-cli"
+      # - "${HOST_LARK_DIR}:/home/agent/.lark-cli"  # writable for logs/locks/config
+      # - "${HOST_LARK_DATA_DIR}:/home/agent/.local/share/lark-cli"  # writable required: master.key & encrypted tokens/DPoP keys
       # - "${HOST_MIHOMO_DIR}:/home/agent/.config/mihomo:ro"
       # - "${HOST_TAILSCALE_STATE_DIR}:/home/agent/.local/share/tailscale"
 
