@@ -8,6 +8,7 @@ import { selectedModel } from "../shared/model-id.mjs";
 const builtins = ["deepseek", "openai", "anthropic", "google"];
 const reserved = new Set(["google-ai-ultra", "openai-codex", "gemini-cli-oauth", "google-vertex", "github-copilot", "radius"]);
 const protocols = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"];
+const thinkingLevelKeys = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const only = (value, fields) => object(value) && Object.keys(value).every(key => fields.includes(key));
 const validProvider = id => typeof id === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(id) && !(id in Object.prototype) && id !== "prototype";
@@ -89,13 +90,31 @@ function endpoint(raw) {
   return url.href.replace(/\/+$/, "");
 }
 
+function normalizeThinkingLevelMap(raw) {
+  if (raw === undefined) return undefined;
+  requireValue(object(raw), "thinkingLevelMap 必须是对象");
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    requireValue(thinkingLevelKeys.includes(key), `thinkingLevelMap 不支持档位 "${key}"`);
+    requireValue(
+      value === null || (typeof value === "string" && value.length > 0 && value.length <= 32 && !/[\x00-\x1f<>]/.test(value)),
+      `thinkingLevelMap.${key} 必须是短字符串或 null`,
+    );
+    out[key] = value;
+  }
+  return out;
+}
+
 function model(m) {
-  requireValue(only(m, ["id", "name", "reasoning", "contextWindow", "maxTokens"]) && modelId(m.id) &&
+  requireValue(only(m, ["id", "name", "reasoning", "contextWindow", "maxTokens", "thinkingLevelMap"]) && modelId(m.id) &&
     label(m.name ?? "") && typeof (m.reasoning ?? false) === "boolean", "请检查模型 ID、显示名和推理选项");
   const { contextWindow = 128000, maxTokens = 16384 } = m;
   requireValue(Number.isSafeInteger(contextWindow) && Number.isSafeInteger(maxTokens) &&
     contextWindow <= 100000000 && maxTokens > 0 && maxTokens <= contextWindow, "请填写正整数，输出上限不能超过上下文");
-  return { id: m.id, name: m.name?.trim() || m.id, reasoning: m.reasoning ?? false, contextWindow, maxTokens };
+  const out = { id: m.id, name: m.name?.trim() || m.id, reasoning: m.reasoning ?? false, contextWindow, maxTokens };
+  const thinkingLevelMap = normalizeThinkingLevelMap(m.thinkingLevelMap);
+  if (thinkingLevelMap) out.thinkingLevelMap = thinkingLevelMap;
+  return out;
 }
 
 function custom(spec) {
@@ -109,7 +128,9 @@ function custom(spec) {
 }
 
 function containsKey({ baseUrl, models }, key) {
-  return baseUrl.includes(key) || models.some(m => m.id.includes(key) || m.name.includes(key));
+  return baseUrl.includes(key) || models.some(m =>
+    m.id.includes(key) || m.name.includes(key) ||
+    Object.values(m.thinkingLevelMap || {}).some(v => typeof v === "string" && v.includes(key)));
 }
 
 // Existing OAuth, command-backed credentials and advanced configurations belong to Pi.
@@ -224,6 +245,22 @@ export function savePiProvider(env, body) {
       requireValue(!prior || !describe(provider, null, prior).readonly, "已有高级配置，请换用其他 ID");
       if (action === "delete") { delete specs[provider]; return; }
       const fields = custom(body);
+      // Preserve existing thinkingLevelMap when an edit omits it so UI saves do not silently strip xhigh/max.
+      if (Array.isArray(prior?.models)) {
+        const priorMaps = new Map(prior.models
+          .filter(pm => modelId(pm?.id) && pm.thinkingLevelMap !== undefined)
+          .map(pm => [pm.id, pm.thinkingLevelMap]));
+        fields.models = fields.models.map(m => {
+          if (m.thinkingLevelMap !== undefined || !m.reasoning) return m;
+          const prev = priorMaps.get(m.id);
+          if (prev === undefined) return m;
+          try {
+            return { ...m, thinkingLevelMap: normalizeThinkingLevelMap(prev) };
+          } catch {
+            return m;
+          }
+        });
+      }
       requireValue(apiKey || fields.baseUrl === endpoint(prior?.baseUrl), "更改 Base URL 需重新输入 API Key");
       const key = apiKey || prior.apiKey;
       requireValue(!provider.includes(key) && !containsKey(fields, key), "请勿在公开字段中填写 API Key");
@@ -244,7 +281,13 @@ export function piCatalogModels(env) {
       for (const key of ["contextWindow", "maxTokens"]) if (Number.isSafeInteger(m[key])) entry[key] = m[key];
       const api = m.api || spec.api;
       if (protocols.includes(api)) entry.api = api;
-      if (!spec.apiKey || ![provider, entry.id, entry.label].some(s => s.includes(spec.apiKey))) out.push(entry);
+      if (m.thinkingLevelMap !== undefined) {
+        try {
+          entry.thinkingLevelMap = normalizeThinkingLevelMap(m.thinkingLevelMap);
+        } catch { /* Ignore invalid optional thinkingLevelMap in catalog projection. */ }
+      }
+      const leakedInMap = Object.values(entry.thinkingLevelMap || {}).some(v => typeof v === "string" && spec.apiKey && v.includes(spec.apiKey));
+      if (!leakedInMap && (!spec.apiKey || ![provider, entry.id, entry.label].some(s => s.includes(spec.apiKey)))) out.push(entry);
     }
   }
   return out;

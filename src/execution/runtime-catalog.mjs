@@ -214,9 +214,21 @@ function loadPiCatalog(codexModels, env) {
       reasoning: true, contextWindow: 1000000, maxTokens: 128000, supportedThinking: [...PI_THINKING, "max"] })),
   ];
   try { extra.push(...piCatalogModels(env)); } catch { /* Invalid private config must not block startup. */ }
+  const inferPiSupportedThinking = (model) => {
+    if (!model.reasoning) return ["off"];
+    const map = model.thinkingLevelMap;
+    if (!map || typeof map !== "object") return ["off", "low", "medium", "high"];
+    return ALL_THINKING_LEVELS.filter((level) => {
+      if (level === "ultra") return false;
+      const mapped = map[level];
+      if (mapped === null) return false;
+      if (level === "xhigh" || level === "max") return mapped !== undefined;
+      return true;
+    });
+  };
   for (const model of extra) {
     providers.add(model.provider);
-    const levels = model.reasoning ? ["off", "low", "medium", "high"] : ["off"];
+    const levels = inferPiSupportedThinking(model);
     models.set(key(model), { defaultThinking: "off", supportedThinking: levels, ...model });
   }
   const catalog = { providers: [...providers], models: [...models.values()] };

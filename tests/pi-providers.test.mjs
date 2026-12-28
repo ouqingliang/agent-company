@@ -376,3 +376,70 @@ test("Pi masks built-in and custom keys before session append, retry, cancellati
     }
   }
 });
+
+test("custom Pi reasoning models preserve thinkingLevelMap across save/catalog and expose xhigh/max", t => {
+  const { env, key, read } = fixture(t);
+  const thinkingLevelMap = { xhigh: "xhigh", max: "max", medium: null };
+  const base = {
+    action: "save",
+    provider: "acc-codex-pool",
+    api: "openai-responses",
+    baseUrl: "https://acc.example.org/v1",
+    apiKey: key,
+    models: [{
+      id: "gpt-6.3-astra",
+      name: "GPT-6.3 Astra",
+      reasoning: true,
+      contextWindow: 272000,
+      maxTokens: 128000,
+      thinkingLevelMap,
+    }],
+  };
+
+  // Reject invalid keys/values or secret leak in thinkingLevelMap.
+  for (const bad of [
+    "xhigh",
+    { ultra: "ultra" },
+    { max: "" },
+    { max: 123 },
+    { max: "a".repeat(33) },
+    { max: key },
+    { max: "bad\nval" },
+  ]) {
+    assert.throws(() => savePiProvider(env, { ...base, models: [{ ...base.models[0], thinkingLevelMap: bad }] }));
+  }
+
+  // Save with thinkingLevelMap and verify catalog + UI dropdown options.
+  savePiProvider(env, base);
+  assert.deepEqual(read("models").providers["acc-codex-pool"].models[0].thinkingLevelMap, thinkingLevelMap);
+  const cat1 = getRuntimeCatalog({}, env);
+  const [m1] = getModelOptions(cat1, "pi", "", "acc-codex-pool");
+  assert.deepEqual(m1.thinkingLevelMap, thinkingLevelMap);
+  assert.deepEqual(m1.supportedThinking, ["off", "low", "high", "xhigh", "max"]);
+  assert.deepEqual(
+    getThinkingOptions(cat1, "pi", "gpt-6.3-astra", "", "acc-codex-pool").map(o => o.value),
+    ["off", "low", "high", "xhigh", "max"],
+  );
+  assert.deepEqual(listPiProviders(env).providers.find(p => p.provider === "acc-codex-pool").models[0].thinkingLevelMap, thinkingLevelMap);
+
+  // Round-trip save omitting thinkingLevelMap preserves existing map.
+  const { thinkingLevelMap: _omitted, ...modelWithoutMap } = base.models[0];
+  savePiProvider(env, { ...base, apiKey: "", models: [modelWithoutMap] });
+  assert.deepEqual(read("models").providers["acc-codex-pool"].models[0].thinkingLevelMap, thinkingLevelMap);
+  const cat2 = getRuntimeCatalog({}, env);
+  assert.deepEqual(
+    getThinkingOptions(cat2, "pi", "gpt-6.3-astra", "", "acc-codex-pool").map(o => o.value),
+    ["off", "low", "high", "xhigh", "max"],
+  );
+
+  // Model without thinkingLevelMap keeps default ["off", "low", "medium", "high"].
+  savePiProvider(env, {
+    ...base,
+    models: [{ id: "plain-reasoner", name: "Plain", reasoning: true, contextWindow: 128000, maxTokens: 16384 }],
+  });
+  const cat3 = getRuntimeCatalog({}, env);
+  assert.deepEqual(
+    getThinkingOptions(cat3, "pi", "plain-reasoner", "", "acc-codex-pool").map(o => o.value),
+    ["off", "low", "medium", "high"],
+  );
+});
