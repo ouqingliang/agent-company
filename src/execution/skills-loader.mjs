@@ -108,7 +108,7 @@ function expandSingleBrace(pattern) {
   return out;
 }
 
-// Linear-time wildcard matcher for a single path segment (no RegExp, zero ReDoS risk).
+// Iterative wildcard matcher for a single path segment (zero RegExp, zero exponential ReDoS).
 function matchSegmentWildcard(pat, text) {
   let pi = 0;
   let ti = 0;
@@ -134,39 +134,35 @@ function matchSegmentWildcard(pat, text) {
   return pi === pat.length;
 }
 
-// Iterative segment matcher supporting `**`, `*`, `?` in O(P * S) time (zero backtracking).
+// Rolling-row iterative segment DP supporting `**`, `*`, `?` in O(P * S) time and O(S) space (zero RegExp/backtracking).
 function matchNormalizedSegments(patSegs, pathSegs, anchored) {
-  const m = patSegs.length;
   const n = pathSegs.length;
-  const dp = new Uint8Array((m + 1) * (n + 1));
-  const idx = (i, j) => i * (n + 1) + j;
-  if (anchored) {
-    dp[idx(0, 0)] = 1;
-  } else {
-    for (let j = 0; j <= n; j++) dp[idx(0, j)] = 1;
-  }
-  for (let i = 1; i <= m; i++) {
-    const p = patSegs[i - 1];
+  let prev = new Uint8Array(n + 1);
+  if (anchored) prev[0] = 1;
+  else prev.fill(1);
+  for (const p of patSegs) {
+    const cur = new Uint8Array(n + 1);
     if (p === "**") {
       for (let j = 0; j <= n; j++) {
-        dp[idx(i, j)] = dp[idx(i - 1, j)] || (j > 0 && dp[idx(i, j - 1)]) ? 1 : 0;
+        cur[j] = prev[j] || (j > 0 && cur[j - 1]) ? 1 : 0;
       }
     } else {
       for (let j = 1; j <= n; j++) {
-        dp[idx(i, j)] = dp[idx(i - 1, j - 1)] && matchSegmentWildcard(p, pathSegs[j - 1]) ? 1 : 0;
+        cur[j] = prev[j - 1] && matchSegmentWildcard(p, pathSegs[j - 1]) ? 1 : 0;
       }
     }
+    prev = cur;
   }
-  return dp[idx(m, n)] === 1;
+  return prev[n] === 1;
 }
 
 function normalizeScopeCandidate(raw) {
   const s = String(raw || "").replace(/\\/g, "/").trim();
   if (!s || s.includes("\0")) return null;
+  // Reject ANY raw `..` segment BEFORE normalization eliminates collapsible traversal.
+  if (s.split("/").includes("..")) return null;
   const norm = path.posix.normalize(s).replace(/\/+$/, "");
   if (!norm || norm === ".") return null;
-  const segs = norm.split("/");
-  if (segs.includes("..")) return null;
   return norm;
 }
 
