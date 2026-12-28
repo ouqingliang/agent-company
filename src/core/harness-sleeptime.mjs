@@ -250,8 +250,8 @@ export class SessionIdleConsolidator {
     return { scheduled: true, sessionKey: key, delayMs };
   }
 
-  async flushSession(channel, sessionId, { roleId = channel, projectSlug = "" } = {}) {
-    if (this.disposed) return { skipped: true, reason: "disposed" };
+  flushSession(channel, sessionId, { roleId = channel, projectSlug = "" } = {}) {
+    if (this.disposed) return Promise.resolve({ skipped: true, reason: "disposed" });
     const key = sessionMapKey(channel, sessionId);
     if (this.inFlight.has(key)) {
       this.pendingReflush.add(key);
