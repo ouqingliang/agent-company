@@ -211,15 +211,23 @@ export class SessionIdleConsolidator {
       .all(channel, sessionId, safeAfter);
   }
 
-  _listRecentSessionRunIds(roleId, sessionId, sinceIso) {
+  _listRecentSessionRunIds(roleId, sessionId, sinceIso, beforeIso = null) {
     if (!this.db?.db || !roleId) return [];
     const rows = sessionId
-      ? this.db.db
-          .prepare("SELECT id FROM runs WHERE role_id = ? AND session_id = ? AND started_at >= ? ORDER BY started_at DESC")
-          .all(roleId, sessionId, sinceIso)
-      : this.db.db
-          .prepare("SELECT id FROM runs WHERE role_id = ? AND started_at >= ? ORDER BY started_at DESC")
-          .all(roleId, sinceIso);
+      ? beforeIso
+        ? this.db.db
+            .prepare("SELECT id FROM runs WHERE role_id = ? AND session_id = ? AND started_at >= ? AND started_at <= ? ORDER BY started_at DESC LIMIT 1")
+            .all(roleId, sessionId, sinceIso, beforeIso)
+        : this.db.db
+            .prepare("SELECT id FROM runs WHERE role_id = ? AND session_id = ? AND started_at >= ? ORDER BY started_at DESC LIMIT 1")
+            .all(roleId, sessionId, sinceIso)
+      : beforeIso
+        ? this.db.db
+            .prepare("SELECT id FROM runs WHERE role_id = ? AND started_at >= ? AND started_at <= ? ORDER BY started_at DESC LIMIT 1")
+            .all(roleId, sinceIso, beforeIso)
+        : this.db.db
+            .prepare("SELECT id FROM runs WHERE role_id = ? AND started_at >= ? ORDER BY started_at DESC LIMIT 1")
+            .all(roleId, sinceIso);
     return rows.map((r) => r.id).filter(Boolean);
   }
 
@@ -336,9 +344,10 @@ export class SessionIdleConsolidator {
       const lookbackMs = cfg.telemetryLookbackDays * 86_400_000;
       const sinceMs = nowMs - lookbackMs;
       const sinceIso = new Date(sinceMs).toISOString();
-      const runIds = this._listRecentSessionRunIds(roleId, sessionId, sinceIso);
       for (const msg of correctionMsgs) {
         const msgMs = msg.created_at ? Date.parse(msg.created_at) : NaN;
+        const beforeIso = Number.isFinite(msgMs) ? new Date(msgMs).toISOString() : null;
+        const runIds = this._listRecentSessionRunIds(roleId, sessionId, sinceIso, beforeIso);
         const recentRules = this.memoryStore.listRecentMountedRules({
           roleId,
           projectSlug,

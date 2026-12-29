@@ -589,4 +589,26 @@ test("HT-13. cross-session and pre-mount corrections never falsely blame unrelat
   assert.equal(tel.totalFeedback, 0);
   assert.equal(tel.relapseCount, 0);
   assert.equal(tel.retirementCandidates.length, 0);
+
+  // 3) After a NEW unrelated run in the same session (which did NOT mount skill-alpha),
+  //    subsequent corrections must NOT blame the older mount in that session.
+  const newerRunMs = nowMs + 10_000;
+  db.createRun({
+    id: "run-alpha-2",
+    roleId: "ceo",
+    sessionId: "sess-alpha",
+    triggerType: "owner_chat",
+    runtime: "mock",
+    model: "mock",
+    promptPreview: "unrelated",
+  });
+  db.db.prepare("UPDATE runs SET started_at = ? WHERE id = ?").run(new Date(newerRunMs).toISOString(), "run-alpha-2");
+  const laterMsg = db.addMessage({ channel: "ceo", sender: "owner", recipient: "ceo", sessionId: "sess-alpha", content: "为什么又在另一件事上出错了" });
+  db.db.prepare("UPDATE messages SET created_at = ? WHERE id = ?").run(new Date(newerRunMs + 1000).toISOString(), laterMsg.id);
+  const rLater = await consolidator.flushSession("ceo", "sess-alpha", { roleId: "ceo", projectSlug: "alpha" });
+  assert.equal(rLater.relapsesRecorded, 0);
+  const telAfter = memoryStore.getRuleTelemetry({ ruleId: "skill-alpha", relapseMinFeedback: 1, relapseRateThreshold: 0.4 });
+  assert.equal(telAfter.totalMounts, 1);
+  assert.equal(telAfter.totalFeedback, 0);
+  assert.equal(telAfter.relapseCount, 0);
 });
