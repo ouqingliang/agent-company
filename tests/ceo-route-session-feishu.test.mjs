@@ -163,7 +163,7 @@ test("POST /api/ceo/route-session auth guards and validation", async () => {
     assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: leadSess.id, message: "x" } })).status, 404);
     assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: topic.id, message: "x", source: "feishu_cli" } })).status, 400);
     assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: topic.id, message: "x", source: "feishu_cli", replyChannel: "   " } })).status, 400);
-    assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: topic.id, message: "x", source: "feishu_cli", replyUserId: ["ou_e6212e919319a43c73ff8fdc0254e3c0"] } })).status, 400);
+    assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: topic.id, message: "x", source: "feishu_cli", replyUserId: ["ou_syntheticowner01"] } })).status, 400);
     assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: topic.id, message: "x", source: "feishu_cli", replyChatId: "bad" } })).status, 400);
 
     const blankCh = validateFeishuRouteMeta({ source: "feishu_cli", replyChannel: "   " });
@@ -188,7 +188,7 @@ test("route-session executes as owner_chat in target CEO topic and auto-replies 
       return {
         runId: "run-route-1",
         sessionId: "rt-s1",
-        text: "<think>内部推理不应外露</think>\n已完成清理，详情见 /home/oql/secret/log.txt 与 task-abc123-xyz，T2 已同步。",
+        text: "<think>内部推理不应外露</think>\n已完成清理，详情见 /home/alice/secret/log.txt 与 task-abc123-xyz，T2 已同步。",
       };
     };
 
@@ -198,9 +198,9 @@ test("route-session executes as owner_chat in target CEO topic and auto-replies 
         sessionId: topic.id,
         message: "1，旧日志清理一下",
         source: "feishu_cli",
-        replyChatId: "oc_16c3ed9413df2e36adf9e478fe693dcf",
-        replyUserId: "ou_e6212e919319a43c73ff8fdc0254e3c0",
-        sourceMessageId: "om_x100b7c7273585880b3c80e23e0dc27d",
+        replyChatId: "oc_syntheticchat0001",
+        replyUserId: "ou_syntheticowner01",
+        sourceMessageId: "om_syntheticmsg0001",
         wait: true,
       },
     });
@@ -216,10 +216,10 @@ test("route-session executes as owner_chat in target CEO topic and auto-replies 
 
     assert.equal(env.sent.length, 1);
     const out = env.sent[0];
-    assert.equal(out.chatId, "oc_16c3ed9413df2e36adf9e478fe693dcf");
+    assert.equal(out.chatId, "oc_syntheticchat0001");
     assert.ok(out.text.startsWith("[DeepSeek V4.1 Flash]\n"), out.text);
     assert.ok(!out.text.includes("内部推理"), "must strip think block");
-    assert.ok(!out.text.includes("/home/oql/"), "must redact local abs path");
+    assert.ok(!out.text.includes("/home/alice/"), "must redact local abs path");
     assert.ok(!out.text.includes("task-abc123-xyz"), "must redact internal task id");
     assert.ok(!out.text.includes("T2"), "must redact internal tier code");
 
@@ -281,7 +281,7 @@ test("async subtask aggregation waits until all subtasks settle before sending f
         sessionId: topic.id,
         message: "3，多部门 review",
         source: "feishu_cli",
-        replyChatId: "oc_16c3ed9413df2e36adf9e478fe693dcf",
+        replyChatId: "oc_syntheticchat0001",
         wait: true,
       },
     });
@@ -330,7 +330,7 @@ test("co report dedupes final Feishu reply and skips progress messages; failure 
       sessionId: topic.id,
       taskId: rootTask.id,
       replyChannel: "feishu_cli",
-      replyChatId: "oc_16c3ed9413df2e36adf9e478fe693dcf",
+      replyChatId: "oc_syntheticchat0001",
       topicTitle: "ACC 一期中转站",
     });
 
@@ -391,9 +391,9 @@ test("co route-ceo CLI command forwards flags and returns cleanly", async () => 
       "--source",
       "feishu_cli",
       "--reply-chat",
-      "oc_16c3ed9413df2e36adf9e478fe693dcf",
+      "oc_syntheticchat0001",
       "--reply-user",
-      "ou_e6212e919319a43c73ff8fdc0254e3c0",
+      "ou_syntheticowner01",
       "--source-msg-id",
       "om_x100test",
       "--wait",
