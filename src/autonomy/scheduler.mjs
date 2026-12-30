@@ -10,6 +10,9 @@ import { bindPrecheckDb, ensureCompanyChecksFresh, hasPendingLessonDelta, runPre
 
 const NO_PROGRESS_SUMMARY_RE = /(?:仍在运行|仍有在途|未空闲|等待空闲|暂无新进展|暂无进展|无新变化|无变化|继续等待|继续轮询|稍后重试|尚未完成|仍在进行|still running|no new changes|waiting for idle|no progress)/i;
 const SUBSTANTIVE_TOOL_RE = /(?:修改文件:|write_file|edit_file|co\s+report|co\s+decide)/i;
+const SELF_UPGRADE_POLL_RE = /(?:co\s+self-upgrade|waiting_for_idle|上线后回检)/i;
+const SELF_UPGRADE_DEFER_MS = 60 * 1000;
+const SELF_UPGRADE_MAX_DEFER_MS = 15 * 60 * 1000;
 
 export function buildSelfPollKey(job) {
   const role = String(job?.from_role || job?.to_role || "").trim();
@@ -490,6 +493,26 @@ export class AutonomyScheduler {
       this.firingJobIds.add(job.id);
 
       const isSelfPoll = job.from_role === job.to_role && !watchFile && job.schedule_type !== "daily";
+      if (isSelfPoll && SELF_UPGRADE_POLL_RE.test(`${job.title || ""}\n${job.description || ""}`)) {
+        const pendingUpgrade = this.orchestrator.getPendingUpgrade?.();
+        const queuedAtMs = pendingUpgrade?.queuedAt ? Date.parse(pendingUpgrade.queuedAt) : NaN;
+        const waitedMs = Number.isFinite(queuedAtMs) ? nowDate.getTime() - queuedAtMs : 0;
+        if (pendingUpgrade?.queued && waitedMs < SELF_UPGRADE_MAX_DEFER_MS) {
+          const deferredRunAt = new Date(nowDate.getTime() + SELF_UPGRADE_DEFER_MS).toISOString();
+          const updatedJob = this.db.updateScheduledJob(job.id, { runAt: deferredRunAt });
+          this.db.addTriggerLog(
+            job.to_role,
+            `schedule:${job.id}`,
+            "deferred_for_upgrade",
+            `等空闲升级队列仍处 ${pendingUpgrade.stage}（activeCount=${pendingUpgrade.activeCount}），已 0-Token 顺延至 ${deferredRunAt} 以免自轮询阻塞归零`,
+            0
+          );
+          if (updatedJob) this.orchestrator.broadcast("schedule_updated", updatedJob);
+          results.push({ jobId: job.id, outcome: "deferred_for_upgrade", runAt: deferredRunAt, job: updatedJob });
+          this.firingJobIds.delete(job.id);
+          continue;
+        }
+      }
       const pollKey = isSelfPoll ? buildSelfPollKey(job) : null;
       if (isSelfPoll && pollKey) {
         this._attachSseListener();

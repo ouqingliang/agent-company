@@ -7,6 +7,20 @@ import { supportsExplicitThinking } from "../../shared/model-id.mjs";
 import { providerFailure, assertValidWorkingDir, createAbortError, killProcessTree, spawnWorkerProcess, waitForChildClose, workerExitFailure, workerOutputText } from "./process-utils.mjs";
 
 const thinkingFields = new Set(["type", "state", "step_index", "text", "content", "usage"]);
+const DEFAULT_AGY_FIRST_EVENT_TIMEOUT_MS = 180_000;
+const AGY_DAEMON_DIAG_RE = /(?:server restart|reconnecting|connection reset|deadline exceeded|unavailable)/i;
+
+function resolveFirstEventTimeoutMs(explicitMs, env = {}, remainingMs = 0) {
+  let raw = explicitMs;
+  if (raw === undefined || raw === null || raw === "") {
+    const envVal = env?.AGENT_COMPANY_AGY_FIRST_EVENT_TIMEOUT_MS;
+    raw = envVal !== undefined && envVal !== "" ? Number(envVal) : DEFAULT_AGY_FIRST_EVENT_TIMEOUT_MS;
+  } else {
+    raw = Number(raw);
+  }
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  return Number.isFinite(remainingMs) && remainingMs > 0 ? Math.min(raw, remainingMs) : raw;
+}
 
 export function resolveAntigravityBinary(env = {}, binOverride = null) {
   if (binOverride && (process.platform === "win32" || !/\.exe$/i.test(binOverride))) {
@@ -88,11 +102,13 @@ export async function runAntigravityWorker({
   triggerType = "",
   env,
   timeoutSec,
+  firstEventTimeoutMs = undefined,
   signal = null,
   onEvent = () => {},
   onLiveChannel = null,
 }) {
   const remainingMs = timeoutSec * 1000;
+  const effectiveFirstEventMs = resolveFirstEventTimeoutMs(firstEventTimeoutMs, env, remainingMs);
   const workDir = assertValidWorkingDir(cwd, { role, runtime: "antigravity-cli", triggerType });
   const args = buildAntigravityArgs({ role, sessionId, extraDirs });
 
@@ -116,10 +132,39 @@ export async function runAntigravityWorker({
     let processSettled = false;
     let pendingFinalTurn = null;
     let lastSessionId = sessionId || null;
+    let firstEventTimer = null;
+    let daemonDiagReported = false;
     const lastResultTotals = { in: 0, out: 0, cacheRead: 0 };
     const usageByStep = new Map();
     const closed = waitForChildClose(child);
     const turnQueue = [{ resolve, reject, isPrimary: true, taskId: env?.AGENT_COMPANY_TASK_ID || null, startedAt: Date.now(), execStartedAt: null }];
+
+    const clearFirstEventTimer = () => {
+      if (firstEventTimer) {
+        clearTimeout(firstEventTimer);
+        firstEventTimer = null;
+      }
+    };
+
+    const armFirstEventTimer = () => {
+      clearFirstEventTimer();
+      if (!(effectiveFirstEventMs > 0) || processSettled || ending) return;
+      firstEventTimer = setTimeout(() => {
+        if (processSettled || ending || turnStarted || turnMayHaveActed) return;
+        const diag = stderr.trim().slice(-300);
+        const waitLabel = effectiveFirstEventMs >= 1000
+          ? `${Math.round(effectiveFirstEventMs / 1000)}s`
+          : `${Math.round(effectiveFirstEventMs)}ms`;
+        const err = Object.assign(
+          new Error(
+            `Antigravity CLI 首包超时 (${waitLabel} 内无任何事件输出)${diag ? `：${diag}` : ""}`
+          ),
+          { mayHaveActed: false, workerTransient: true, firstEventTimeout: true }
+        );
+        cleanupProcess(err);
+      }, effectiveFirstEventMs);
+      firstEventTimer.unref?.();
+    };
 
     const collectPartialStepUsage = () => {
       if (!usageByStep.size) return null;
@@ -140,6 +185,7 @@ export async function runAntigravityWorker({
       processSettled = true;
       ending = true;
       clearTimeout(timer);
+      clearFirstEventTimer();
       if (signal) signal.removeEventListener("abort", onAbort);
       const partialUsage = err ? collectPartialStepUsage() : null;
       if (err && partialUsage && !err.partialUsage) err.partialUsage = partialUsage;
@@ -182,6 +228,7 @@ export async function runAntigravityWorker({
       try {
         const event = JSON.parse(line);
         if (event.event === "result") {
+          clearFirstEventTimer();
           result = event.result;
           const turn = turnQueue.shift();
           if (!turn) return;
@@ -247,7 +294,9 @@ export async function runAntigravityWorker({
             if (turnQueue[0] && !turnQueue[0].startedAt) turnQueue[0].startedAt = Date.now();
             turnMayHaveActed = false;
             turnStarted = false;
+            daemonDiagReported = false;
             result = null;
+            armFirstEventTimer();
             return;
           }
           if (deniedEmpty) deniedEmptyError = buildTurnError();
@@ -260,6 +309,7 @@ export async function runAntigravityWorker({
         }
         const step = event.step_update;
         if (step) {
+          clearFirstEventTimer();
           turnStarted = true;
           if (turnQueue[0] && !turnQueue[0].execStartedAt) turnQueue[0].execStartedAt = Date.now();
           // A THINKING step can carry text and usage. Tool, command or unknown payloads keep replay blocked.
@@ -290,6 +340,11 @@ export async function runAntigravityWorker({
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
       stderr = (stderr + chunk).slice(-8000);
+      if (!turnStarted && !daemonDiagReported && AGY_DAEMON_DIAG_RE.test(chunk)) {
+        daemonDiagReported = true;
+        const snippet = String(chunk).replace(/\s+/g, " ").trim().slice(0, 180);
+        onEvent({ type: "status", summary: `Antigravity CLI 首包等待中捕获内部诊断：${snippet}` });
+      }
     });
     child.once("error", cleanupProcess);
     child.once("close", (code, exitSignal) => {
@@ -313,6 +368,7 @@ export async function runAntigravityWorker({
     });
     child.stdin.on("error", cleanupProcess);
     try {
+      armFirstEventTimer();
       child.stdin.write(JSON.stringify({ event: "user", message: { content: prompt } }) + "\n", "utf8");
     } catch (err) {
       cleanupProcess(err);

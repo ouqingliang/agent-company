@@ -169,6 +169,7 @@ async function dispatchWorker({
       extraDirs,
       sessionId: stateless ? null : sessionId,
       antigravityBin: companyConfig.runtimeDefaults?.antigravityBin || null,
+      firstEventTimeoutMs: companyConfig.runtimeDefaults?.antigravityFirstEventTimeoutMs,
       triggerType,
       env: workerEnv,
       timeoutSec,

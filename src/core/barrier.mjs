@@ -466,6 +466,7 @@ ${siblingLines}
     if (res?.skippedSuperseded || res?.skippedDeletedRole) {
       return;
     }
+    orch._markExecutionHandoff?.(execId);
 
     if (callerRoleId === "ceo") {
       const processedCount = orch.db.markCeoInboxProcessedByTaskIds([settledTaskId]);
@@ -685,6 +686,7 @@ ${detailLines}
     if (res?.skippedSuperseded || res?.skippedDeletedRole) {
       return;
     }
+    orch._markExecutionHandoff?.(barrierExecId);
 
     const settledTaskIds = structuredResults
       .filter((r) => r.status === TASK_STATUS.DONE || r.status === TASK_STATUS.FAILED)
@@ -784,6 +786,7 @@ ${detailLines}
     orch.broadcast("stats_updated", orch.getCombinedStats());
 
     if (hasUpstreamOrigin) {
+      orch._markExecutionHandoff?.(barrierExecId);
       await deliverUnifiedReply(orch, {
         originTask,
         currentTaskId: reviewTask?.id || null,

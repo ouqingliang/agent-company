@@ -633,6 +633,7 @@ export function startAsyncDelegation(
 
       if (hasPendingChildren) {
         // Still waiting on nested subtasks/batches; defer final reply until they settle.
+        orch._markExecutionHandoff?.(asyncExecId);
         if (hasUrgent && inboxItem && !orch.isDraining()) {
           await orch.triageCeoUrgentItem(inboxItem);
         }
@@ -642,6 +643,7 @@ export function startAsyncDelegation(
       if (!shouldWake || wakeTarget !== fromRole) {
         recordReply(orch, childTask, barrierId ? "batch_reply" : "reply", out.text);
       }
+      orch._markExecutionHandoff?.(asyncExecId);
       if (barrierId) {
         const evalRes = await orch._evaluateBarrier(barrierId, {
           settledTaskId: childTask.id,
@@ -718,6 +720,7 @@ export function startAsyncDelegation(
       if (selfCancelled || !willWake() || wakeTarget !== fromRole || err.code === "INVALID_CWD") {
         recordReply(orch, childTask, "failed", err.message);
       }
+      orch._markExecutionHandoff?.(asyncExecId);
       if (barrierId) {
         await orch._evaluateBarrier(barrierId, { settledTaskId: selfCancelled ? null : childTask.id });
       } else if (!selfCancelled && willWake()) {

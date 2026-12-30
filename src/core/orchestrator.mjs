@@ -824,15 +824,25 @@ export class CompanyOrchestrator extends EventEmitter {
       }));
   }
 
-  _computeRequiredLocks(role, { cwd = null, resourceLocks = [], roleSession = null, meetingSignal = null } = {}) {
+  _computeRequiredLocks(role, { cwd = null, resourceLocks = [], roleSession = null, meetingSignal = null, triggerType = "" } = {}) {
     const locks = new Set();
     for (const raw of [...(roleSession?.resourceLocks || []), ...(Array.isArray(resourceLocks) ? resourceLocks : [])]) {
       const tag = String(raw || "").trim();
       if (tag) locks.add(tag);
     }
     const permMode = meetingSignal ? "read-only" : role?.guardrails?.permissionMode || "full";
-    if (permMode !== "read-only" && cwd) {
-      const targetKey = cwdKey(cwd);
+    const targetKey = cwd ? cwdKey(cwd) : null;
+    const codeDirKey = this.paths?.codeDir ? cwdKey(this.paths.codeDir) : null;
+    const isTextRewriteTurn =
+      triggerType === "ceo_report_gate_rewrite" || triggerType === "ceo_no_ask_retry";
+    const isCeoCoordTurn =
+      role?.id === "ceo" &&
+      ["owner_chat", "barrier_callback", "barrier_each_done", "async_delegate_callback"].includes(triggerType);
+    const skipAutoCwdLock =
+      permMode === "read-only" ||
+      isTextRewriteTurn ||
+      (isCeoCoordTurn && Boolean(codeDirKey) && targetKey === codeDirKey);
+    if (!skipAutoCwdLock && cwd) {
       const defaultRoleKey = role?.defaultDir ? cwdKey(role.defaultDir) : null;
       const companyDefaultDir = resolveCompanyWorkDir(this.paths?.companyDir, this.configStore.loadConfig().defaultCwd);
       const defaultCompanyKey = companyDefaultDir ? cwdKey(companyDefaultDir) : null;
@@ -2390,6 +2400,18 @@ export class CompanyOrchestrator extends EventEmitter {
     this._checkDrainResolved();
   }
 
+  _markExecutionHandoff(execId) {
+    if (!execId) return;
+    const ex = this.activeExecutions.get(execId);
+    if (!ex || ex.phase === "handoff") return;
+    ex.phase = "handoff";
+    ex.previousRoleId = ex.roleId || null;
+    ex.previousTaskId = ex.taskId || null;
+    ex.roleId = null;
+    ex.taskId = null;
+    this._checkDrainResolved();
+  }
+
   hasActiveAutoTrigger(roleId) {
     const isAuto = ex => String(ex.triggerType || "").startsWith("auto:");
     for (const ex of this.activeExecutions.values()) {
@@ -2402,9 +2424,25 @@ export class CompanyOrchestrator extends EventEmitter {
     const roles = new Set();
     const taskIds = new Set();
     let untaskedExecutions = 0;
+    let handoffCount = 0;
+    const liveTaskIds = new Set();
+    for (const run of this.activeAbortControllers.values()) {
+      if (run?.taskId) liveTaskIds.add(run.taskId);
+    }
     for (const ex of this.activeExecutions.values()) {
-      if (ex.roleId) roles.add(ex.roleId);
+      if (ex.phase === "handoff") {
+        handoffCount += 1;
+        continue;
+      }
       const taskId = ex.taskId || (ex.triggerType === "unbiased_review" ? ex.id : null);
+      if (taskId && !liveTaskIds.has(taskId) && ex.triggerType !== "unbiased_review") {
+        const taskRow = this.db.getTask(taskId);
+        if (taskRow && (taskRow.status === TASK_STATUS.DONE || taskRow.status === TASK_STATUS.FAILED)) {
+          handoffCount += 1;
+          continue;
+        }
+      }
+      if (ex.roleId) roles.add(ex.roleId);
       if (taskId) taskIds.add(taskId);
       else untaskedExecutions += 1;
     }
@@ -2414,10 +2452,12 @@ export class CompanyOrchestrator extends EventEmitter {
         if (st.activeTaskId) taskIds.add(st.activeTaskId);
       }
     }
-    const count = Math.max(taskIds.size + untaskedExecutions, roles.size);
+    const realCount = Math.max(taskIds.size + untaskedExecutions, roles.size);
+    const count = realCount > 0 ? realCount : handoffCount;
     return {
       count,
       executionCount: this.activeExecutions.size,
+      handoffCount,
       roles: [...roles],
       taskIds: [...taskIds],
     };
@@ -2437,6 +2477,7 @@ export class CompanyOrchestrator extends EventEmitter {
       commitMessage: this.pendingUpgrade.commitMessage,
       queuedAt: this.pendingUpgrade.queuedAt,
       activeCount: active.count,
+      handoffCount: active.handoffCount || 0,
       activeRoles: active.roles,
       activeTaskIds: active.taskIds,
     };
@@ -2504,6 +2545,7 @@ export class CompanyOrchestrator extends EventEmitter {
       requestedBy: this.drainingState.requestedBy,
       reason: this.drainingState.reason,
       activeCount: active.count,
+      handoffCount: active.handoffCount || 0,
       activeRoles: active.roles,
       activeTaskIds: active.taskIds,
       activeReviews: Array.from(this.activeReviewControllers.values(), ({ execId, callerRole, title }) => ({ taskId: execId, callerRole, title })),
@@ -2552,7 +2594,17 @@ export class CompanyOrchestrator extends EventEmitter {
   }
 
   _inheritedSessionCwd(session, stateless) {
-    if (stateless || !session?.cwd) return null;
+    if (stateless || !session) return null;
+    if (!session.cwd) {
+      if (session.kind === "topic" && session.project_slug && this.paths?.companyDir) {
+        try {
+          const slug = normalizeProjectSlug(session.project_slug);
+          const projDir = slug ? path.join(this.paths.companyDir, "projects", slug) : "";
+          if (projDir && fs.statSync(projDir).isDirectory()) return projDir;
+        } catch {}
+      }
+      return null;
+    }
     if (session.kind !== "default") return session.cwd;
     try {
       if (fs.statSync(session.cwd).isDirectory()) return session.cwd;
@@ -2948,6 +3000,7 @@ export class CompanyOrchestrator extends EventEmitter {
           resourceLocks: runOpts.resourceLocks || [],
           roleSession,
           meetingSignal: runOpts.meetingSignal,
+          triggerType,
         })
       : [];
 
