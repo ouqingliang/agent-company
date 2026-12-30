@@ -162,7 +162,14 @@ test("POST /api/ceo/route-session auth guards and validation", async () => {
     assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: archived.id, message: "x" } })).status, 403);
     assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: leadSess.id, message: "x" } })).status, 404);
     assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: topic.id, message: "x", source: "feishu_cli" } })).status, 400);
+    assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: topic.id, message: "x", source: "feishu_cli", replyChannel: "   " } })).status, 400);
+    assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: topic.id, message: "x", source: "feishu_cli", replyUserId: ["ou_e6212e919319a43c73ff8fdc0254e3c0"] } })).status, 400);
     assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: topic.id, message: "x", source: "feishu_cli", replyChatId: "bad" } })).status, 400);
+
+    const blankCh = validateFeishuRouteMeta({ source: "feishu_cli", replyChannel: "   " });
+    assert.equal(blankCh.ok, false);
+    const arrUser = validateFeishuRouteMeta({ source: "feishu_cli", replyUserId: ["ou_abc"] });
+    assert.equal(arrUser.ok, false);
 
     const check = validateFeishuRouteMeta({ source: "feishu_cli", replyChatId: "oc_abc123", replyUserId: "ou_xyz789", sourceMessageId: "om_123abc" });
     assert.equal(check.ok, true);
@@ -404,6 +411,9 @@ test("co route-ceo CLI command forwards flags and returns cleanly", async () => 
 
     const sanitizedSilent = sanitizeForFeishuReply("[SILENT] skip", { topicTitle: "X" });
     assert.equal(sanitizedSilent.skip, true);
+    const sanitizedArrow = sanitizeForFeishuReply("旧参数 a/b -> c/d", { topicTitle: "X" });
+    assert.equal(sanitizedArrow.docLintOk, true);
+    assert.ok(sanitizedArrow.text.includes("a/b 改为 c/d"));
     assert.equal(getFeishuReplyTarget(env.db, { taskId: "nonexistent", sessionId: defaultRoleSessionId("ceo") }), null);
     assert.ok(typeof resolveNativeLarkCliBin("lark-cli") === "string");
   } finally {

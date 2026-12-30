@@ -826,15 +826,13 @@ export async function handleCollabRoutes({
     }
     const defCeoId = defaultRoleSessionId("ceo");
     const existingSess = db.getRoleSession(sessionId);
-    if (sessionId !== defCeoId) {
-      if (!existingSess || existingSess.role_id !== "ceo") {
-        sendJson(res, 404, { error: `CEO 会话不存在: ${sessionId}` });
-        return true;
-      }
-      if (existingSess.status === "archived") {
-        sendJson(res, 403, { error: "已归档话题为只读状态，请先重新激活后再路由消息" });
-        return true;
-      }
+    if (sessionId !== defCeoId && (!existingSess || existingSess.role_id !== "ceo")) {
+      sendJson(res, 404, { error: `CEO 会话不存在: ${sessionId}` });
+      return true;
+    }
+    if (existingSess?.status === "archived") {
+      sendJson(res, 403, { error: "已归档话题为只读状态，请先重新激活后再路由消息" });
+      return true;
     }
     const routeCheck = validateFeishuRouteMeta({
       source: body?.source,

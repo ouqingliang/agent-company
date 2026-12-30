@@ -18,6 +18,7 @@ const INTERNAL_ID_REDACT_RE = /\b(?:(?:task|bar|run|dec|collab)-[a-z0-9]{5,}-[a-
 const LOCAL_ABS_PATH_REDACT_RE = /(?:\/(?:home|Users)\/[a-z0-9._-]+\/[^\s`"'，。；！？、）)\]>]+|(?<![A-Za-z0-9_.-])\/tmp\/[^\s`"'，。；！？、）)\]>]+|\b[A-Za-z]:\\(?:Users|mnt|workspace)\\[^\s`"'，。；！？、）)\]>]+)/g;
 const INTERNAL_TIER_REDACT_RE = /(?<![A-Za-z0-9_-])T[1-3](?![A-Za-z0-9_-])/g;
 const INTERNAL_SSOT_REDACT_RE = /(?<![A-Za-z0-9_-])SSOT(?![A-Za-z0-9_-])/gi;
+const TELEGRAPHIC_ARROW_REDACT_RE = /([A-Za-z0-9.+-]+(?:\/[A-Za-z0-9.+-]+)+)\s*(?:→|->|=>)\s*([A-Za-z0-9.+-]+(?:\/[A-Za-z0-9.+-]+)+)/g;
 const URL_SPLIT_RE = /(https?:\/\/[^\s)\]>'"，。；！？]+)/g;
 
 function whichOnPath(cmd) {
@@ -53,22 +54,39 @@ export function resolveNativeLarkCliBin(preferred = "lark-cli") {
   return raw;
 }
 
+function assertOptionalString(val, label) {
+  if (val === undefined || val === null) return { ok: true, value: "" };
+  if (typeof val !== "string") return { ok: false, error: `${label} 必须为字符串` };
+  return { ok: true, value: val.trim() };
+}
+
 export function validateFeishuRouteMeta({
-  source = "",
-  replyChannel = "",
-  replyUserId = "",
-  replyChatId = "",
-  sourceMessageId = "",
+  source,
+  replyChannel,
+  replyUserId,
+  replyChatId,
+  sourceMessageId,
 } = {}) {
-  const normSource = String(source || "").trim().toLowerCase();
-  const normChannel = String(replyChannel || (normSource === FEISHU_REPLY_CHANNEL ? FEISHU_REPLY_CHANNEL : "")).trim().toLowerCase();
+  const sCheck = assertOptionalString(source, "source");
+  if (!sCheck.ok) return sCheck;
+  const cCheck = assertOptionalString(replyChannel, "replyChannel");
+  if (!cCheck.ok) return cCheck;
+  const chatCheck = assertOptionalString(replyChatId, "replyChatId");
+  if (!chatCheck.ok) return chatCheck;
+  const userCheck = assertOptionalString(replyUserId, "replyUserId");
+  if (!userCheck.ok) return userCheck;
+  const msgCheck = assertOptionalString(sourceMessageId, "sourceMessageId");
+  if (!msgCheck.ok) return msgCheck;
+
+  const normSource = sCheck.value.toLowerCase();
+  const normChannel = cCheck.value.toLowerCase() || (normSource === FEISHU_REPLY_CHANNEL ? FEISHU_REPLY_CHANNEL : "");
   if (!normChannel) return { ok: true, binding: null };
   if (normChannel !== FEISHU_REPLY_CHANNEL) {
     return { ok: false, error: `不支持的 replyChannel: ${normChannel}（仅支持 ${FEISHU_REPLY_CHANNEL}）` };
   }
-  const chatId = String(replyChatId || "").trim();
-  const userId = String(replyUserId || "").trim();
-  const msgId = String(sourceMessageId || "").trim();
+  const chatId = chatCheck.value;
+  const userId = userCheck.value;
+  const msgId = msgCheck.value;
   if (!chatId && !userId) {
     return { ok: false, error: "source/replyChannel=feishu_cli 时必须提供 --reply-chat 或 --reply-user" };
   }
@@ -169,6 +187,10 @@ function redactNonUrlSegment(text, redactions) {
   if (INTERNAL_SSOT_REDACT_RE.test(out)) {
     redactions.push("internal_jargon_acronym");
     out = out.replace(INTERNAL_SSOT_REDACT_RE, "统一来源");
+  }
+  if (TELEGRAPHIC_ARROW_REDACT_RE.test(out)) {
+    redactions.push("telegraphic_slash_arrow");
+    out = out.replace(TELEGRAPHIC_ARROW_REDACT_RE, "$1 改为 $2");
   }
   return out;
 }
@@ -290,7 +312,17 @@ export async function deliverFeishuReplyIfBound(
   if (sanitized.skip) {
     return { sent: false, skipped: true, reason: sanitized.reason };
   }
+  if (!sanitized.docLintOk) {
+    recordAudit(orch, taskId, "feishu_reply_blocked", `飞书回传被 doc-lint 拦截 [${sanitized.topicTitle}]`, {
+      topicTitle: sanitized.topicTitle,
+      errors: sanitized.docLintErrors,
+      sessionId: sessionId || target.sessionId,
+      kind,
+    });
+    return { sent: false, skipped: true, reason: "doc_lint_blocked", errors: sanitized.docLintErrors };
+  }
 
+  // Synchronous check-and-mark before the first await prevents concurrent duplicate sends in-process.
   const markAt = new Date().toISOString();
   if (sentKey) orch.db.setSchedulerState(sentKey, markAt);
   if (taskSentKey) orch.db.setSchedulerState(taskSentKey, markAt);
