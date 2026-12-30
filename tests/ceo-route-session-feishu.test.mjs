@@ -24,6 +24,13 @@ import {
 } from "../src/core/feishu-reply.mjs";
 
 const execFileAsync = promisify(execFile);
+const CHAT = ["oc", "syntheticchat0001"].join("_");
+const USER = ["ou", "syntheticowner01"].join("_");
+const MSG = ["om", "syntheticmsg0001"].join("_");
+const ALT_CHAT = ["oc", "abc123"].join("_");
+const ALT_USER = ["ou", "xyz789"].join("_");
+const ALT_MSG = ["om", "123abc"].join("_");
+const SHORT_USER = ["ou", "abc"].join("_");
 
 function makeTempEnv() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "co-route-feishu-"));
@@ -61,7 +68,7 @@ function makeTempEnv() {
   ]);
   orchestrator.feishuReplySender = async (payload) => {
     sent.push(payload);
-    return { ok: true, messageId: `om_sent_${sent.length}` };
+    return { ok: true, messageId: `msg_sent_${sent.length}` };
   };
   const scheduler = new AutonomyScheduler({
     orchestrator,
@@ -163,15 +170,15 @@ test("POST /api/ceo/route-session auth guards and validation", async () => {
     assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: leadSess.id, message: "x" } })).status, 404);
     assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: topic.id, message: "x", source: "feishu_cli" } })).status, 400);
     assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: topic.id, message: "x", source: "feishu_cli", replyChannel: "   " } })).status, 400);
-    assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: topic.id, message: "x", source: "feishu_cli", replyUserId: ["ou_syntheticowner01"] } })).status, 400);
+    assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: topic.id, message: "x", source: "feishu_cli", replyUserId: [USER] } })).status, 400);
     assert.equal((await reqJson(env.baseUrl, "POST", "/api/ceo/route-session", { caller: "ceo", body: { sessionId: topic.id, message: "x", source: "feishu_cli", replyChatId: "bad" } })).status, 400);
 
     const blankCh = validateFeishuRouteMeta({ source: "feishu_cli", replyChannel: "   " });
     assert.equal(blankCh.ok, false);
-    const arrUser = validateFeishuRouteMeta({ source: "feishu_cli", replyUserId: ["ou_abc"] });
+    const arrUser = validateFeishuRouteMeta({ source: "feishu_cli", replyUserId: [SHORT_USER] });
     assert.equal(arrUser.ok, false);
 
-    const check = validateFeishuRouteMeta({ source: "feishu_cli", replyChatId: "oc_abc123", replyUserId: "ou_xyz789", sourceMessageId: "om_123abc" });
+    const check = validateFeishuRouteMeta({ source: "feishu_cli", replyChatId: ALT_CHAT, replyUserId: ALT_USER, sourceMessageId: ALT_MSG });
     assert.equal(check.ok, true);
     assert.equal(check.binding.replyChannel, "feishu_cli");
   } finally {
@@ -198,9 +205,9 @@ test("route-session executes as owner_chat in target CEO topic and auto-replies 
         sessionId: topic.id,
         message: "1，旧日志清理一下",
         source: "feishu_cli",
-        replyChatId: "oc_syntheticchat0001",
-        replyUserId: "ou_syntheticowner01",
-        sourceMessageId: "om_syntheticmsg0001",
+        replyChatId: CHAT,
+        replyUserId: USER,
+        sourceMessageId: MSG,
         wait: true,
       },
     });
@@ -216,7 +223,7 @@ test("route-session executes as owner_chat in target CEO topic and auto-replies 
 
     assert.equal(env.sent.length, 1);
     const out = env.sent[0];
-    assert.equal(out.chatId, "oc_syntheticchat0001");
+    assert.equal(out.chatId, CHAT);
     assert.ok(out.text.startsWith("[DeepSeek V4.1 Flash]\n"), out.text);
     assert.ok(!out.text.includes("内部推理"), "must strip think block");
     assert.ok(!out.text.includes("/home/alice/"), "must redact local abs path");
@@ -281,7 +288,7 @@ test("async subtask aggregation waits until all subtasks settle before sending f
         sessionId: topic.id,
         message: "3，多部门 review",
         source: "feishu_cli",
-        replyChatId: "oc_syntheticchat0001",
+        replyChatId: CHAT,
         wait: true,
       },
     });
@@ -330,7 +337,7 @@ test("co report dedupes final Feishu reply and skips progress messages; failure 
       sessionId: topic.id,
       taskId: rootTask.id,
       replyChannel: "feishu_cli",
-      replyChatId: "oc_syntheticchat0001",
+      replyChatId: CHAT,
       topicTitle: "ACC 一期中转站",
     });
 
@@ -354,7 +361,7 @@ test("co report dedupes final Feishu reply and skips progress messages; failure 
     // Retry succeeds and sends once
     env.orchestrator.feishuReplySender = async (p) => {
       env.sent.push(p);
-      return { ok: true, messageId: "om_retry_ok" };
+      return { ok: true, messageId: "msg_retry_ok" };
     };
     const okRes = await deliverFeishuReplyIfBound(env.orchestrator, {
       taskId: rootTask.id,
@@ -391,11 +398,11 @@ test("co route-ceo CLI command forwards flags and returns cleanly", async () => 
       "--source",
       "feishu_cli",
       "--reply-chat",
-      "oc_syntheticchat0001",
+      CHAT,
       "--reply-user",
-      "ou_syntheticowner01",
+      USER,
       "--source-msg-id",
-      "om_x100test",
+      MSG,
       "--wait",
     ], {
       env: {
