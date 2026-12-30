@@ -252,18 +252,8 @@ export async function sendOwnerMessageToRole(orch, roleId, text, { sessionId = n
     ? `\n\n（本条消息由老板从飞书 CLI 1v1 私聊转入本话题「${feishuBinding.topicTitle}」；最终结论将自动带 [${feishuBinding.topicTitle}] 标签回传老板飞书私聊。请直接按正常老板对话干活收口，勿输出内部思考或中间态。）`
     : "";
 
-  try {
-    const result = await orch.executeRoleRun({
-      roleId,
-      sessionId: platformSessionId,
-      prompt: `老板消息/指令：\n${promptText}${inboxHint}${feishuHint}${ceo ? "" : "\n\n当前为老板直接对话，请直接答复老板并在本轮收口，结果自动回到本岗位直连窗口。禁止调用 co report 或 co decide。"}`,
-      skillText: promptText,
-      taskId: task.id,
-      triggerType: "owner_chat",
-      cwd,
-      depth: 0,
-    });
-
+  let primaryPublishState = null;
+  const finalizeAndPublish = async (result, { hasPendingInjects = false } = {}) => {
     let content = result.text || (ceo ? "(CEO 已完成处理)" : "(已完成处理)");
     const alreadyReported = ceo && Boolean(orch.db.getCeoReportByTask(task.id));
     if (ceo && result.text && !alreadyReported) {
@@ -275,55 +265,64 @@ export async function sendOwnerMessageToRole(orch, roleId, text, { sessionId = n
           channel: "owner_chat",
           matched: noAskCheck.matched,
         });
-        // Use a dedicated child task so a retry error never marks the completed parent failed or kills its children.
-        const retryTask = orch.db.createTask({
-          id: orch._uid("task"),
-          parentId: task.id,
-          title: "末尾反问自检回炉",
-          description: `命中：${noAskCheck.matched}`,
-          createdBy: "system",
-          assignedTo: "ceo",
-          targetSessionId: platformSessionId,
-          depth: 0,
-        });
-        orch.broadcast("task_updated", retryTask);
-        try {
-          const retryRes = await orch.executeRoleRun({
-            roleId: "ceo",
-            sessionId: platformSessionId,
-            prompt: `${CEO_NO_ASK_RETRY_PROMPT}\n\n上一条草稿：\n${result.text}`,
-            taskId: retryTask.id,
-            triggerType: "ceo_no_ask_retry",
-            ownerFacing: true,
-            newSession: false,
-            cwd,
+        if (hasPendingInjects) {
+          // Session lock is still held while draining soft-injected turns; skip inline retry to avoid deadlock and preserve FIFO reply order.
+          orch.db.addRunEvent(eventRunId, "ceo", "auto_chat_no_ask_passthrough", "存在在途追问，跳过末尾反问回炉以即时保序投递", {
+            taskId: task.id,
+            channel: "owner_chat",
+            matched: noAskCheck.matched,
+          });
+        } else {
+          // Use a dedicated child task so a retry error never marks the completed parent failed or kills its children.
+          const retryTask = orch.db.createTask({
+            id: orch._uid("task"),
+            parentId: task.id,
+            title: "末尾反问自检回炉",
+            description: `命中：${noAskCheck.matched}`,
+            createdBy: "system",
+            assignedTo: "ceo",
+            targetSessionId: platformSessionId,
             depth: 0,
           });
-          const retryText = String(retryRes?.text || "").trim();
-          if (retryText) {
-            const recheck = detectCeoTrailingAsk(retryText, { hasDecision: orch._hasRecentCeoDecision(task.id) });
-            content = retryText;
-            orch.db.addRunEvent(
-              retryRes.runId || eventRunId,
-              "ceo",
-              recheck.hit ? "auto_chat_no_ask_passthrough" : "auto_chat_no_ask_healed",
-              recheck.hit ? `二次自检仍命中(${recheck.matched})，已放行防死循环` : "回炉改写后已消除末尾反问",
-              { taskId: task.id, retryTaskId: retryTask.id, channel: "owner_chat", matched: recheck.matched || null }
-            );
-          } else {
-            orch.db.addRunEvent(eventRunId, "ceo", "auto_chat_no_ask_passthrough", "回炉结果为空，保留原稿放行", {
+          orch.broadcast("task_updated", retryTask);
+          try {
+            const retryRes = await orch.executeRoleRun({
+              roleId: "ceo",
+              sessionId: platformSessionId,
+              prompt: `${CEO_NO_ASK_RETRY_PROMPT}\n\n上一条草稿：\n${result.text}`,
+              taskId: retryTask.id,
+              triggerType: "ceo_no_ask_retry",
+              ownerFacing: true,
+              newSession: false,
+              cwd,
+              depth: 0,
+            });
+            const retryText = String(retryRes?.text || "").trim();
+            if (retryText) {
+              const recheck = detectCeoTrailingAsk(retryText, { hasDecision: orch._hasRecentCeoDecision(task.id) });
+              content = retryText;
+              orch.db.addRunEvent(
+                retryRes.runId || eventRunId,
+                "ceo",
+                recheck.hit ? "auto_chat_no_ask_passthrough" : "auto_chat_no_ask_healed",
+                recheck.hit ? `二次自检仍命中(${recheck.matched})，已放行防死循环` : "回炉改写后已消除末尾反问",
+                { taskId: task.id, retryTaskId: retryTask.id, channel: "owner_chat", matched: recheck.matched || null }
+              );
+            } else {
+              orch.db.addRunEvent(eventRunId, "ceo", "auto_chat_no_ask_passthrough", "回炉结果为空，保留原稿放行", {
+                taskId: task.id,
+                retryTaskId: retryTask.id,
+                channel: "owner_chat",
+              });
+            }
+          } catch (retryErr) {
+            if (retryErr?.code === "ABORTED") throw retryErr;
+            orch.db.addRunEvent(eventRunId, "ceo", "auto_chat_no_ask_passthrough", `回炉异常(${retryErr.message})，保留原稿放行`, {
               taskId: task.id,
               retryTaskId: retryTask.id,
               channel: "owner_chat",
             });
           }
-        } catch (retryErr) {
-          if (retryErr?.code === "ABORTED") throw retryErr;
-          orch.db.addRunEvent(eventRunId, "ceo", "auto_chat_no_ask_passthrough", `回炉异常(${retryErr.message})，保留原稿放行`, {
-            taskId: task.id,
-            retryTaskId: retryTask.id,
-            channel: "owner_chat",
-          });
         }
       }
     }
@@ -344,6 +343,31 @@ export async function sendOwnerMessageToRole(orch, roleId, text, { sessionId = n
         });
       }
     }
+    return replyMsg;
+  };
+
+  try {
+    const result = await orch.executeRoleRun({
+      roleId,
+      sessionId: platformSessionId,
+      prompt: `老板消息/指令：\n${promptText}${inboxHint}${feishuHint}${ceo ? "" : "\n\n当前为老板直接对话，请直接答复老板并在本轮收口，结果自动回到本岗位直连窗口。禁止调用 co report 或 co decide。"}`,
+      skillText: promptText,
+      taskId: task.id,
+      triggerType: "owner_chat",
+      cwd,
+      depth: 0,
+      onPrimaryResult: async (primaryResult, meta) => {
+        try {
+          const replyMsg = await finalizeAndPublish(primaryResult, meta);
+          primaryPublishState = { replyMsg };
+        } catch (pubErr) {
+          primaryPublishState = { error: pubErr };
+        }
+      },
+    });
+
+    if (primaryPublishState?.error) throw primaryPublishState.error;
+    const replyMsg = primaryPublishState?.replyMsg ?? await finalizeAndPublish(result, { hasPendingInjects: false });
     return { task, reply: replyMsg, sessionId: result.sessionId, roleSessionId: platformSessionId };
   } catch (err) {
     const isAborted = err?.code === "ABORTED";

@@ -3104,6 +3104,7 @@ export class CompanyOrchestrator extends EventEmitter {
     stuckRepeatThreshold = 4,
     notifyRole = null,
     skipMarkTaskDone = false,
+    onPrimaryResult = null,
     injectedFailure = null,
     meetingSignal = null,
     lockHolder = null,
@@ -3216,7 +3217,9 @@ export class CompanyOrchestrator extends EventEmitter {
     let hardTimedOut = false;
     let sessionClosed = false;
     let terminalEmployeeState = null;
+    let primaryFailed = false;
     let liveChannelClosed = null;
+    let liveChannelRef = null;
     let getLiveTurn;
     let workerToken;
     let providerSession, announcedSessionId;
@@ -3495,6 +3498,7 @@ export class CompanyOrchestrator extends EventEmitter {
         onLiveChannel: meetingSignal || (stateless && role.maxConcurrency > 1) ? null : (ch) => {
           if (ch && ch.supportsSoftInject) {
             liveChannelClosed = ch.closed;
+            liveChannelRef = ch;
             getLiveTurn = ch.getCurrentTurn;
             const channelEntry = {
               ...ch,
@@ -3524,6 +3528,7 @@ export class CompanyOrchestrator extends EventEmitter {
               }, () => {});
             }
           } else {
+            liveChannelRef = null;
             if (this.activeSessionChannels.get(platformSessionId)?.runId === runId) {
               this.activeSessionChannels.delete(platformSessionId);
             }
@@ -3615,8 +3620,27 @@ export class CompanyOrchestrator extends EventEmitter {
         consecutiveErrors: 0,
         lastError: "",
       };
-      return { runId, sessionId: res.sessionId, roleSessionId: platformSessionId, text: finalOutput, urgentActions, raw: res };
+      if (silenceTimer) {
+        clearInterval(silenceTimer);
+        silenceTimer = null;
+      }
+      if (softTimer) {
+        clearTimeout(softTimer);
+        softTimer = null;
+      }
+      clearSlowNotice();
+      const primaryResult = { runId, sessionId: res.sessionId, roleSessionId: platformSessionId, text: finalOutput, urgentActions, raw: res };
+      // Publish primary owner-facing reply immediately instead of holding it behind pending soft-injects in finally.
+      if (typeof onPrimaryResult === "function" && pendingInjects.size > 0) {
+        try {
+          await onPrimaryResult(primaryResult, { hasPendingInjects: true });
+        } catch (cbErr) {
+          console.error(`[onPrimaryResult ${roleId}/${runId} error]`, cbErr?.message || cbErr);
+        }
+      }
+      return primaryResult;
     } catch (err) {
+      primaryFailed = true;
       if (hardTimedOut || err?.code === "HARD_TIMEOUT") {
         hardTimedOut = true;
         const { conclusions, tail } = this.db.getTimeoutEvidence(runId, { includeOwnerDirect: directOwner });
@@ -3735,16 +3759,27 @@ export class CompanyOrchestrator extends EventEmitter {
       if (silenceTimer) clearInterval(silenceTimer);
       if (softTimer) clearTimeout(softTimer);
       clearSlowNotice();
-      if (this.activeSessionChannels.get(platformSessionId)?.runId === runId) {
-        this.activeSessionChannels.delete(platformSessionId);
-      }
-      if (this.activeLiveChannels.get(roleId)?.runId === runId) {
-        this.activeLiveChannels.delete(roleId);
-      }
-      if (pendingInjects.size > 0) {
-        this.setEmployeeState(roleId, { activeTaskId: null });
+      const dropLiveChannels = () => {
+        if (this.activeSessionChannels.get(platformSessionId)?.runId === runId) {
+          this.activeSessionChannels.delete(platformSessionId);
+        }
+        if (this.activeLiveChannels.get(roleId)?.runId === runId) {
+          this.activeLiveChannels.delete(roleId);
+        }
+      };
+      // Keep the warm live pipe registered while draining pending soft-injects so follow-up turns reuse it instead of cold-queuing behind a dead lock.
+      const keepChannelWhileDraining = !primaryFailed && !controller.signal.aborted && pendingInjects.size > 0;
+      if (!keepChannelWhileDraining) dropLiveChannels();
+      while (pendingInjects.size > 0) {
+        if (controller.signal.aborted) dropLiveChannels();
+        this.setEmployeeState(roleId, {
+          activeTaskId: keepChannelWhileDraining && !controller.signal.aborted
+            ? (liveChannelRef?.getCurrentTaskId?.() ?? null)
+            : null,
+        });
         await Promise.allSettled([...pendingInjects]);
       }
+      dropLiveChannels();
       if (liveChannelClosed) await liveChannelClosed.catch(() => {});
       if (workerToken) this.workerTokens.delete(workerToken);
       if (taskId && this.liveTurnResolvers.get(taskId)?.runId === runId) {
