@@ -69,10 +69,11 @@ function makeTempCompany(t, roles = null) {
   return { base, companyDir, codeDir, app };
 }
 
-function makeFakeAgy(t, scriptBody) {
+function makeFakeAgy(t, scriptBody, { shell = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fake-agy-"));
   const bin = path.join(dir, "agy");
-  fs.writeFileSync(bin, `#!/usr/bin/env node\n${scriptBody}\n`, { mode: 0o755 });
+  const shebang = shell ? "#!/bin/sh" : "#!/usr/bin/env node";
+  fs.writeFileSync(bin, `${shebang}\n${scriptBody}\n`, { mode: 0o755 });
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return { dir, bin };
 }
@@ -177,11 +178,8 @@ test("1b. scheduler defers self-upgrade poll while waiting_for_idle (<15m) and l
 test("2a. runAntigravityWorker triggers retryable firstEventTimeout with stderr diag when silent, and emits daemon restart status", async (t) => {
   const { dir, bin } = makeFakeAgy(
     t,
-    `
-    process.stdin.resume();
-    process.stderr.write("internal server restart detected, reconnecting...\\n");
-    setTimeout(() => {}, 10000);
-    `
+    `printf 'internal server restart detected, reconnecting...\\n' >&2\nsleep 10`,
+    { shell: true }
   );
   const events = [];
   await assert.rejects(
@@ -214,20 +212,18 @@ test("2b. runWorker retries after antigravity firstEventTimeout and succeeds on 
   const { dir, bin } = makeFakeAgy(
     t,
     `
-    const fs = require("node:fs");
-    const marker = ${JSON.stringify(marker)};
-    const attempt = fs.existsSync(marker) ? 2 : 1;
-    fs.writeFileSync(marker, String(attempt));
-    process.stdin.resume();
-    if (attempt === 1) {
-      setTimeout(() => {}, 10000);
-    } else {
-      process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_index: 1, type: "THINKING", state: "RUNNING" } }) + "\\n");
-      setTimeout(() => {
-        process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", conversation_id: "conv-ok", response: "recovered" } }) + "\\n");
-      }, 20);
-    }
-    `
+MARKER=${JSON.stringify(marker)}
+if [ ! -f "$MARKER" ]; then
+  echo 1 > "$MARKER"
+  sleep 10
+else
+  IFS= read -r _line
+  printf '%s\\n' '{"event":"step_update","step_update":{"step_index":1,"type":"THINKING","state":"RUNNING"}}'
+  printf '%s\\n' '{"event":"result","result":{"status":"SUCCESS","conversation_id":"conv-ok","response":"recovered"}}'
+  sleep 0.1
+fi
+    `,
+    { shell: true }
   );
   const events = [];
   const res = await runWorker({
