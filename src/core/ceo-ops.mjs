@@ -1,6 +1,8 @@
 import { EMPLOYEE_STATUS, INBOX_PRIORITY } from "../domain/types.mjs";
 import { OWNER_DIRECT_TITLE } from "../domain/task-view.mjs";
 import { CEO_NO_ASK_RETRY_PROMPT, detectCeoTrailingAsk } from "./report-gate.mjs";
+import { bindFeishuReplyTarget, deliverFeishuReplyIfBound } from "./feishu-reply.mjs";
+import { hasPendingSubtasksForOrigin } from "./delegation.mjs";
 
 function publishRoleMessage(orch, roleId, message) {
   if (roleId === "ceo") orch.broadcast("ceo_message", message);
@@ -179,7 +181,7 @@ export function sendOwnerMessageToCeo(orch, text, opts) {
   return sendOwnerMessageToRole(orch, "ceo", text, opts);
 }
 
-export async function sendOwnerMessageToRole(orch, roleId, text, { sessionId = null, displayText = null, images = [], cwd = null } = {}) {
+export async function sendOwnerMessageToRole(orch, roleId, text, { sessionId = null, displayText = null, images = [], cwd = null, feishuReply = null } = {}) {
   const ceo = roleId === "ceo";
   const resolvedSession = orch._resolvePlatformSession(roleId, sessionId);
   const platformSessionId = resolvedSession?.id || null;
@@ -217,6 +219,18 @@ export async function sendOwnerMessageToRole(orch, roleId, text, { sessionId = n
   });
   orch.broadcast("task_updated", task);
 
+  const feishuBinding = ceo && feishuReply?.replyChannel === "feishu_cli"
+    ? bindFeishuReplyTarget(orch.db, {
+        sessionId: platformSessionId,
+        taskId: task.id,
+        replyChannel: feishuReply.replyChannel,
+        replyChatId: feishuReply.replyChatId,
+        replyUserId: feishuReply.replyUserId,
+        sourceMessageId: feishuReply.sourceMessageId,
+        topicTitle: feishuReply.topicTitle || resolvedSession?.title || "CEO 话题",
+      })
+    : null;
+
   const outerExecId = orch._registerActiveExecution({
     roleId,
     sessionId: platformSessionId,
@@ -234,12 +248,15 @@ export async function sendOwnerMessageToRole(orch, roleId, text, { sessionId = n
   const inboxHint = unread.length
     ? `\n\n（当前 CEO 收件箱有 ${unread.length} 条未读下属记录：${unread.map((u) => `[${u.from_role}] ${u.title}`).join("；")}）`
     : "";
+  const feishuHint = feishuBinding
+    ? `\n\n（本条消息由老板从飞书 CLI 1v1 私聊转入本话题「${feishuBinding.topicTitle}」；最终结论将自动带 [${feishuBinding.topicTitle}] 标签回传老板飞书私聊。请直接按正常老板对话干活收口，勿输出内部思考或中间态。）`
+    : "";
 
   try {
     const result = await orch.executeRoleRun({
       roleId,
       sessionId: platformSessionId,
-      prompt: `老板消息/指令：\n${promptText}${inboxHint}${ceo ? "" : "\n\n当前为老板直接对话，请直接答复老板并在本轮收口，结果自动回到本岗位直连窗口。禁止调用 co report 或 co decide。"}`,
+      prompt: `老板消息/指令：\n${promptText}${inboxHint}${feishuHint}${ceo ? "" : "\n\n当前为老板直接对话，请直接答复老板并在本轮收口，结果自动回到本岗位直连窗口。禁止调用 co report 或 co decide。"}`,
       skillText: promptText,
       taskId: task.id,
       triggerType: "owner_chat",
@@ -313,6 +330,20 @@ export async function sendOwnerMessageToRole(orch, roleId, text, { sessionId = n
     const replyMsg = ceo ? publishCeoTaskReply(orch, { taskId: task.id, sessionId: platformSessionId, kind: "chat", content }) :
       publishRoleMessage(orch, roleId, orch.db.addMessage({ channel: roleId, sender: roleId, recipient: "owner",
         taskId: task.id, sessionId: platformSessionId, kind: "chat", content }));
+    if (ceo && feishuBinding) {
+      const hasPendingSubtasks = hasPendingSubtasksForOrigin(orch, task.id, { roleId: "ceo", excludeTaskIds: [task.id] });
+      if (!hasPendingSubtasks) {
+        await deliverFeishuReplyIfBound(orch, {
+          taskId: task.id,
+          sessionId: platformSessionId,
+          messageId: replyMsg?.id || null,
+          kind: "chat",
+          content: replyMsg?.content || content,
+          isFinal: true,
+          sender: "ceo",
+        });
+      }
+    }
     return { task, reply: replyMsg, sessionId: result.sessionId, roleSessionId: platformSessionId };
   } catch (err) {
     const isAborted = err?.code === "ABORTED";

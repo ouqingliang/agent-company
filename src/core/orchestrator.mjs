@@ -51,6 +51,7 @@ import {
 } from "./delegation.mjs";
 export { isCallbackReviewTask };
 import { runAutonomousTask, runCeoDailyBriefing, sendOwnerMessageToCeo, triageCeoUrgentItem } from "./ceo-ops.mjs";
+import { deliverFeishuReplyIfBound } from "./feishu-reply.mjs";
 import { SessionIdleConsolidator } from "./harness-sleeptime.mjs";
 
 export function uid(prefix) {
@@ -3938,6 +3939,20 @@ export class CompanyOrchestrator extends EventEmitter {
     const message = this._writeCeoReport(check.content, cleanTaskId, resolvedSessionId, progress ? "chat" : "report");
     this.broadcast("ceo_message", message);
     this.broadcast("stats_updated", this.getCombinedStats());
+    if (!progress) {
+      Promise.resolve(
+        deliverFeishuReplyIfBound(this, {
+          taskId: cleanTaskId,
+          sessionId: resolvedSessionId,
+          messageId: message.id,
+          kind: "report",
+          content: check.content,
+          isFinal: true,
+          progress: false,
+          sender: "ceo",
+        })
+      ).catch((err) => console.error("[feishu-reply] report hook error:", err.message));
+    }
     return { ok: true, message };
   }
 
@@ -4022,7 +4037,18 @@ export class CompanyOrchestrator extends EventEmitter {
       if (key) this.db.deleteSchedulerState(key);
       return { message, inserted: !existing, barrier, processedCount };
     });
-    if (inserted) this.broadcast("ceo_message", message);
+    if (inserted) {
+      this.broadcast("ceo_message", message);
+      await deliverFeishuReplyIfBound(this, {
+        taskId,
+        sessionId,
+        messageId: message.id,
+        kind: "callback_report",
+        content: final.content,
+        isFinal: true,
+        sender: "ceo",
+      });
+    }
     if (alertId) this.broadcast("ceo_inbox_updated", this.db.getCeoInboxItem(alertId));
     if (processedCount) this.broadcast("ceo_inbox_updated", { processedCount });
     if (barrier) this.broadcast("barrier_updated", barrier);

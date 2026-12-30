@@ -144,6 +144,11 @@ const VAL_FLAGS = new Set([
   "--max-chars",
   "--profile",
   "--text",
+  "--source",
+  "--reply-user",
+  "--reply-chat",
+  "--source-msg-id",
+  "--topic-title",
 ]);
 
 const ALL_KNOWN_FLAGS = new Set([...BOOL_FLAGS, ...VAL_FLAGS]);
@@ -164,6 +169,7 @@ const BUILTIN_COMMANDS = new Set([
   "org",
   "decide",
   "report",
+  "route-ceo",
   "delegate",
   "batch",
   "barrier",
@@ -296,6 +302,7 @@ const isCliEntry =
 const docLintUsage = 'co doc-lint [<文件>|-] [--file <文件>] [--text "<正文>"] [--external] [--allow-long] [--max-chars <N>] [--profile proposal|repo-doc] [--json]';
 const decideListUsage = "co decide list [--pending|--status pending|confirmed|dismissed] [--limit N] [--json]";
 const reportUsage = 'co report ("<正文>" | --file <path>) [--title "<标题>"] [--progress]';
+const routeCeoUsage = 'co route-ceo <sessionId> ("<msg>" | --file <path>) [--source feishu_cli] [--reply-user <openId>] [--reply-chat <chatId>] [--source-msg-id <om_...>] [--dir <p>] [--wait]';
 const delegateUsage = 'co delegate <roleId> ("<task>" | --file <path>) [--ref-file <原件，可重复>] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--barrier <id>] [--new] [--async|--sync] [--wake|--no-wake] [--soft-timeout <d>] [--verify "<cmd>"]';
 const scheduleAddUsage = 'co schedule add <roleId> ("<task>" | --file <path>) (--at ... | --in ... | --every ... | --daily HH:MM) [--when-file <path>] [--notify <roleId>] [--title ...] [--dir <p>] [--session <id>] [--new] [--silent|--no-silent]';
 const batchUsage = 'co batch (--file <tasks.json> | --json \'<json>\') [--title "<批次标题>"] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--ref-file <默认原件，可重复>] [--mode all_or_any_fail|all_settled|each_done|first_hit] [--soft-timeout <d>] [--verify "<cmd>"]';
@@ -308,6 +315,7 @@ function printUsage() {
   ${decideListUsage}
   co decide "<title>" --context "<人话写清前因后果、选项差异与风险，禁堆哈希/路径>" [--options "A|B"]   (CEO 向老板发起确认)
   ${reportUsage} (仅 CEO 向老板推送正式汇报或阶段短回执)
+  ${routeCeoUsage} (仅 CEO 将老板消息按 owner_chat 等价权限路由到目标 CEO 话题)
   ${delegateUsage}
   co review "<验收要求>" [--file <要求文件>] [--dir <目录>] [--diff <git范围>] [--ref-file <原件，可重复>] [--target-file <交付文件，可重复>] [--perspectives "视角1,视角2"] [--runtime <rt>] [--model <m>] [--timeout <秒>] [--tier fast|milestone]（取材时向标准错误输出任务 ID，放行退出 0，打回退出 2）
 ${meetingUsage}
@@ -466,6 +474,32 @@ try {
       sessionId: flags.session || CALLER_SESSION,
     });
     console.log(`已向老板发起待确认卡片 ${out.decision.id}: ${out.decision.title}`);
+    process.exit(0);
+  }
+
+  if (cmd === "route-ceo") {
+    const [sessionId, ...msgParts] = pos;
+    const message = resolveExclusiveContent(msgParts.join(" "), flags.file, { trim: true });
+    if (!sessionId || !message) {
+      throw new Error(`用法: ${routeCeoUsage}`);
+    }
+    const out = await req("POST", "/api/ceo/route-session", {
+      callerRole: CALLER,
+      sessionId: String(sessionId).trim(),
+      message,
+      ...(flags.source !== undefined ? { source: flags.source } : {}),
+      ...(flags["reply-user"] !== undefined ? { replyUserId: flags["reply-user"] } : {}),
+      ...(flags["reply-chat"] !== undefined ? { replyChatId: flags["reply-chat"] } : {}),
+      ...(flags["source-msg-id"] !== undefined ? { sourceMessageId: flags["source-msg-id"] } : {}),
+      ...(flags["topic-title"] !== undefined ? { topicTitle: flags["topic-title"] } : {}),
+      ...(flags.dir !== undefined ? { cwd: delegationCwd(flags.dir) } : {}),
+      wait: Boolean(flags.wait),
+    });
+    console.log(
+      `已路由老板消息至 CEO 会话 ${out.sessionId}（话题: ${out.topicTitle || "?"}${
+        out.replyChannel ? `, 回传: ${out.replyChannel}` : ""
+      }${out.task?.id ? `, task=${out.task.id}` : ""}）`
+    );
     process.exit(0);
   }
 

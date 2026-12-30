@@ -1,4 +1,5 @@
 import { recordActivity, recordRequest, recordReply } from "./chat-activity.mjs";
+import { deliverFeishuReplyIfBound, getFeishuReplyTarget } from "./feishu-reply.mjs";
 import { execFile } from "node:child_process";
 import { resolveCompanyWorkDir } from "../config/company-config.mjs";
 import { defaultRoleSessionId } from "../storage/database.mjs";
@@ -1090,6 +1091,24 @@ export async function wakeDelegationCaller(
         orch.broadcast("ceo_inbox_updated", { processedCount: 1 });
       }
       orch.broadcast("stats_updated", orch.getCombinedStats());
+      if (!orch.db.getCeoReportByTask(reviewTask.id) && String(res?.text || "").trim()) {
+        const feishuTarget = getFeishuReplyTarget(orch.db, { taskId: reviewTask.id, sessionId: callerSessionId });
+        if (feishuTarget) {
+          const checkRootId = feishuTarget.taskId || reviewTask.id;
+          const hasPending = hasPendingSubtasksForOrigin(orch, checkRootId, { roleId: "ceo", excludeTaskIds: [reviewTask.id] });
+          if (!hasPending) {
+            await deliverFeishuReplyIfBound(orch, {
+              taskId: reviewTask.id,
+              sessionId: callerSessionId,
+              messageId: null,
+              kind: "callback",
+              content: res.text,
+              isFinal: true,
+              sender: "ceo",
+            });
+          }
+        }
+      }
     }
 
     if (hasUpstreamCaller) {

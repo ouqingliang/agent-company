@@ -9,6 +9,7 @@ import { delegationSoftTimeout, validateDelegationCwd, validateNotifyRole } from
 import { dailyWindow } from "../execution/circuit-breaker.mjs";
 import { computeNextDailyRunAt, formatLocalDate, parseScheduleSpec } from "../autonomy/scheduler.mjs";
 import { archiveRoutineCeoInbox, sendOwnerMessageToRole } from "../core/ceo-ops.mjs";
+import { validateFeishuRouteMeta } from "../core/feishu-reply.mjs";
 import { parseDurationSec } from "../core/orchestrator.mjs";
 import { isOwnerDirectRun, visibleTask } from "../domain/task-view.mjs";
 import {
@@ -579,7 +580,7 @@ export async function handleCollabRoutes({
   const [, , directRole, chatAction, rawMessageId] = chatMatch || [];
   const messageId = rawMessageId ? decodeURIComponent(rawMessageId) : null;
   const chatRole = directRole || "ceo";
-  if (chatMatch && (directRole || req._authRole || chatAction === "messages") && getCallerRoleId(req, url) !== "owner") {
+  if (chatMatch && getCallerRoleId(req, url) !== "owner") {
     sendJson(res, 403, { error: "仅老板可以使用岗位直连" });
     return true;
   }
@@ -767,6 +768,10 @@ export async function handleCollabRoutes({
   if (req.method === "POST" && !messageId && (chatAction === "chat" || chatAction === "message")) {
     if (chatRole !== "ceo" && rejectIfDraining()) return true;
     const body = await readJsonBody(req);
+    if (getCallerRoleId(req, url, body) !== "owner") {
+      sendJson(res, 403, { error: "仅老板可以使用岗位直连" });
+      return true;
+    }
     const text = String(body?.message || "").trim();
     const images = body?.images === undefined ? [] : body.images;
     if (!Array.isArray(images) || images.length > 5 || images.some(p => typeof p !== "string")) {
@@ -799,6 +804,78 @@ export async function handleCollabRoutes({
     }
     promise.catch((err) => console.error(`[${chatRole === "ceo" ? "CEO" : chatRole} chat error]`, err.message));
     sendJson(res, 202, { accepted: true });
+    return true;
+  }
+  if (req.method === "POST" && pathname === "/api/ceo/route-session") {
+    if (rejectIfDraining()) return true;
+    const body = await readJsonBody(req);
+    const callerId = getCallerRoleId(req, url, body);
+    if (callerId !== "ceo") {
+      sendJson(res, 403, { error: `越权拦截：仅 CEO 可路由消息至目标 CEO 会话（当前调用方: ${callerId}）` });
+      return true;
+    }
+    const sessionId = typeof body?.sessionId === "string" ? body.sessionId.trim() : "";
+    const text = String(body?.message ?? body?.text ?? "").trim();
+    if (!sessionId) {
+      sendJson(res, 400, { error: "sessionId 为必填项" });
+      return true;
+    }
+    if (!text) {
+      sendJson(res, 400, { error: "message 不能为空" });
+      return true;
+    }
+    const defCeoId = defaultRoleSessionId("ceo");
+    const existingSess = db.getRoleSession(sessionId);
+    if (sessionId !== defCeoId) {
+      if (!existingSess || existingSess.role_id !== "ceo") {
+        sendJson(res, 404, { error: `CEO 会话不存在: ${sessionId}` });
+        return true;
+      }
+      if (existingSess.status === "archived") {
+        sendJson(res, 403, { error: "已归档话题为只读状态，请先重新激活后再路由消息" });
+        return true;
+      }
+    }
+    const routeCheck = validateFeishuRouteMeta({
+      source: body?.source,
+      replyChannel: body?.replyChannel,
+      replyUserId: body?.replyUserId ?? body?.replyUser,
+      replyChatId: body?.replyChatId ?? body?.replyChat,
+      sourceMessageId: body?.sourceMessageId ?? body?.sourceMsgId,
+    });
+    if (!routeCheck.ok) {
+      sendJson(res, 400, { error: routeCheck.error });
+      return true;
+    }
+    const resolvedSess = orchestrator._resolvePlatformSession("ceo", sessionId);
+    const topicTitle = String(body?.topicTitle || resolvedSess?.title || (sessionId === defCeoId ? "CEO 默认会话" : "CEO 话题")).trim();
+    const feishuReply = routeCheck.binding ? { ...routeCheck.binding, topicTitle } : null;
+    const cwd = validateDelegationCwd(body?.cwd, { role: orchestrator.registry.get("ceo"), triggerType: "owner_chat" });
+    const promise = sendOwnerMessageToRole(orchestrator, "ceo", text, {
+      sessionId: resolvedSess.id,
+      cwd,
+      feishuReply,
+    });
+    if (body?.wait === true) {
+      const out = await promise;
+      sendJson(res, 200, {
+        ...out,
+        ok: true,
+        runtimeSessionId: out.sessionId || null,
+        sessionId: resolvedSess.id,
+        topicTitle,
+        replyChannel: feishuReply?.replyChannel || "",
+      });
+      return true;
+    }
+    promise.catch((err) => console.error("[CEO route-session error]", err.message));
+    sendJson(res, 202, {
+      ok: true,
+      accepted: true,
+      sessionId: resolvedSess.id,
+      topicTitle,
+      replyChannel: feishuReply?.replyChannel || "",
+    });
     return true;
   }
   if (req.method === "POST" && pathname === "/api/ceo/report") {
