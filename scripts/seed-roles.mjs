@@ -141,7 +141,7 @@ const STARTER_ROLES = [
         precheck: "journal_needs_distillation",
         targetDir: "memory",
         params: {},
-        prompt: "0-token 预检发现 memory/journal/ 有新增流水。请阅读最新流水，把可复用的结论与踩坑提炼进 memory/topics/*.md，并保持 memory/INDEX.md 精炼（<= 1400 字）；用 3 行汇报提炼条目。",
+        prompt: "0-token 预检发现 memory/journal/ 有新增流水。请阅读最新流水，把可复用的结论与踩坑提炼进 memory/topics/*.md，并保持 memory/INDEX.md 精炼（纯导航指针，不设机械字数上限）；用 3 行汇报提炼条目。",
       },
     ],
     agentsMd: `# 知识与巡检专员岗位说明
