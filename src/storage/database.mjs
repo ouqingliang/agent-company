@@ -19,6 +19,7 @@ export function pruneRuntimeHistory(db, { apply = false, now = Date.now(), compa
     ["trigger_logs", "(outcome = 'skipped_0token' AND created_at < ?) OR (outcome IN ('triggered','failed') AND created_at < ?)", cutoff(7), cutoff(30)],
     ["scheduler_jobs", "status IN ('fired','cancelled') AND updated_at < ?", cutoff(14)],
   ];
+  const payloadTrimWhere = "created_at < ? AND event_type IN ('tool_start','tool_end') AND payload_json != '{}' AND payload_json != '' AND COALESCE(json_extract(payload_json, '$.ownerDirect'), 0) != 1 AND run_id IN (SELECT id FROM runs WHERE status IN ('completed','failed','aborted','interrupted'))";
   const rows = {};
   db.exec(apply ? "BEGIN IMMEDIATE" : "BEGIN");
   try {
@@ -26,6 +27,9 @@ export function pruneRuntimeHistory(db, { apply = false, now = Date.now(), compa
       rows[table] = apply ? db.prepare(`DELETE FROM ${table} WHERE ${where}`).run(...params).changes
         : db.prepare(`SELECT count(*) AS n FROM ${table} WHERE ${where}`).get(...params).n;
     }
+    rows.tool_payloads_trimmed = apply
+      ? db.prepare(`UPDATE run_events SET payload_json = '{}' WHERE ${payloadTrimWhere}`).run(cutoff(2)).changes
+      : db.prepare(`SELECT count(*) AS n FROM run_events WHERE ${payloadTrimWhere}`).get(cutoff(2)).n;
     db.exec("COMMIT");
   } catch (error) {
     db.exec("ROLLBACK");

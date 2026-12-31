@@ -33,10 +33,15 @@ test("dry run and apply respect terminal history, recent descendants, active tas
   }
   store.recordQuotaSwitch("ended", "dev", "额度切换", { taskId: "ended", reason: "quota",
     target: { runtime: "mock", model: "fallback" } });
+  store.addRunEvent("ended", "dev", "tool_end", "old tool", { output: "x".repeat(256) });
+  store.addRunEvent("ended", "dev", "tool_end", "owner direct tool", { ownerDirect: 1, output: "keep" });
+  store.addRunEvent("ended", "dev", "tool_end", "recent tool", { output: "recent" });
   const ordinary = store.addCeoInboxItem({ fromRole: "dev", taskId: "ended", title: "业务回执", summary: "done" });
   const briefingIds = () => store.listUnreadBriefingItems().map(row => row.id);
   assert.deepEqual(briefingIds(), [ordinary.id]);
   db.prepare("UPDATE run_events SET created_at=?").run(old);
+  db.prepare("UPDATE run_events SET created_at=? WHERE summary IN ('old tool','owner direct tool')").run("2026-12-08T08:00:00.000Z");
+  db.prepare("UPDATE run_events SET created_at=? WHERE summary='recent tool'").run("2026-12-10T12:00:00.000Z");
   for (let i = 0; i < 4; i++) store.addTriggerLog("dev", "trig", "skipped_0token", "quiet", 100);
   assert.equal(store.listTriggerLogs().length, 2);
   assert.equal(store.listTriggerLogs()[0].tokens_saved_estimate, 300);
@@ -72,7 +77,7 @@ test("dry run and apply respect terminal history, recent descendants, active tas
   for (const status of ["pending", "fired", "cancelled", "failed"]) job.run(status, blob("watch"), old, status, old, old);
   const run = apply => collectRuntime({ apply, companyDir: root, dbPath: file, now });
   const preview = run(false);
-  assert.deepEqual(preview.history, { run_events: 1, trigger_logs: 3, scheduler_jobs: 2 });
+  assert.deepEqual(preview.history, { run_events: 1, trigger_logs: 3, scheduler_jobs: 2, tool_payloads_trimmed: 1 });
   assert.equal(preview.archived.length, 2);
   assert.ok(fs.existsSync(blob("archive")));
   let projectScans = 0;
@@ -100,8 +105,11 @@ test("dry run and apply respect terminal history, recent descendants, active tas
   assert.ok(fs.existsSync(path.join(project("archive"), "summary.json")));
   assert.ok(db.prepare("SELECT 1 FROM run_events WHERE run_id='busy' AND event_type='status'").get());
   assert.ok(store.getTaskQuotaSwitch("ended"));
+  assert.equal(db.prepare("SELECT payload_json FROM run_events WHERE summary='old tool'").get().payload_json, "{}");
+  assert.equal(JSON.parse(db.prepare("SELECT payload_json FROM run_events WHERE summary='owner direct tool'").get().payload_json).ownerDirect, 1);
+  assert.equal(JSON.parse(db.prepare("SELECT payload_json FROM run_events WHERE summary='recent tool'").get().payload_json).output, "recent");
   assert.deepEqual(briefingIds(), [ordinary.id]);
-  assert.deepEqual(run(false).history, { run_events: 0, trigger_logs: 0, scheduler_jobs: 0 });
+  assert.deepEqual(run(false).history, { run_events: 0, trigger_logs: 0, scheduler_jobs: 0, tool_payloads_trimmed: 0 });
 });
 
 test("weekly maintenance runs the native collector once in the idle window and writes a reusable receipt", async t => {
