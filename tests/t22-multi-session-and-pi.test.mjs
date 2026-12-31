@@ -2403,3 +2403,70 @@ test("14. P0 re-review micro-gaps: truncated deep parent chain non-penetration, 
   assert.equal(app.db.getTask(multiTask1.id).status, "done");
   assert.equal(app.db.getTask(multiTask2.id).status, "done");
 });
+
+test("15. steerRole explicit taskId targets the task session even from another CEO topic, and validates task ownership/session", async (t) => {
+  const { app, orch, release } = await createMultiSessionFixture(t);
+  const topicA = orch.createRoleTopicSession("ceo", { title: "Topic A" });
+  const topicB = orch.createRoleTopicSession("ceo", { title: "Topic B" });
+  const childB = orch.createRoleTopicSession("lead", { title: "Lead Child B" });
+  const seedB = app.db.createTask({
+    id: "task-steer-seed-b",
+    title: "seed child B",
+    description: "seed",
+    createdBy: "ceo",
+    assignedTo: "lead",
+    callerSessionId: topicB.id,
+    targetSessionId: childB.id,
+  });
+  app.db.updateTask(seedB.id, { status: "done" });
+
+  // Start task in lead's default session from topic A.
+  const defLead = defaultRoleSessionId("lead");
+  const taskA = app.db.createTask({
+    id: "task-steer-long-pull-a",
+    title: "Long pull on default session",
+    description: "Long pull",
+    createdBy: "ceo",
+    assignedTo: "lead",
+    callerSessionId: topicA.id,
+    targetSessionId: defLead,
+  });
+  const runPromise = orch.executeRoleRun({
+    roleId: "lead",
+    sessionId: defLead,
+    originSessionId: topicA.id,
+    taskId: taskA.id,
+    prompt: "__GATE:steer_task_a__",
+    triggerType: "delegation",
+  });
+  await until(() => [...orch.activeAbortControllers.values()].some((r) => r.roleId === "lead" && r.taskId === taskA.id));
+
+  // Validation guards: missing task (404), wrong role (400), conflicting sessionId (400).
+  assert.throws(
+    () => orch.steerRole("lead", { requestedBy: "ceo", callerSessionId: topicB.id, taskId: "task-missing", message: "x" }),
+    (err) => err?.status === 404
+  );
+  assert.throws(
+    () => orch.steerRole("ceo", { requestedBy: "ceo", callerSessionId: topicB.id, taskId: taskA.id, message: "x" }),
+    (err) => err?.status === 400
+  );
+  assert.throws(
+    () => orch.steerRole("lead", { requestedBy: "ceo", callerSessionId: topicB.id, taskId: taskA.id, sessionId: childB.id, message: "x" }),
+    (err) => err?.status === 400
+  );
+
+  // Cross-topic steer WITH explicit taskId interrupts defLead instead of silently hitting idle childB.
+  const out = orch.steerRole("lead", {
+    requestedBy: "ceo",
+    callerSessionId: topicB.id,
+    taskId: taskA.id,
+    message: "停止阻塞拉取并交出机器",
+  });
+  assert.equal(out.sessionId, defLead);
+  assert.equal(out.interrupted, true);
+  assert.equal(out.queued, false);
+
+  release("steer_task_a");
+  await runPromise;
+  await orch.waitForDrain();
+});

@@ -234,6 +234,8 @@ test("CLI sends --file content intact for delegate/report/schedule/batch and kee
         res.end(JSON.stringify({ results: [] }));
       } else if (req.url.startsWith("/api/tasks/children")) {
         res.end(JSON.stringify({ tasks: [] }));
+      } else if (req.url.startsWith("/api/roles/") && req.url.endsWith("/steer")) {
+        res.end(JSON.stringify({ ok: true, roleId: "dev", interrupted: true, queued: false, preservedSessionId: "sess-1" }));
       } else {
         res.end(JSON.stringify({ verdict: "PASS", taskId: "rev-1", passed: true, reviews: [] }));
       }
@@ -274,4 +276,9 @@ test("CLI sends --file content intact for delegate/report/schedule/batch and kee
 
   await runCo(["task", "--json", "mine"], env);
   assert.match(requests[7].url, /^\/api\/tasks\/children\?/);
+
+  await runCo(["steer", "dev", "停止阻塞拉取", "--task", "task-xyz"], env);
+  assert.equal(requests[8].url, "/api/roles/dev/steer");
+  assert.equal(requests[8].body.taskId, "task-xyz");
+  assert.equal(requests[8].body.message, "停止阻塞拉取");
 });

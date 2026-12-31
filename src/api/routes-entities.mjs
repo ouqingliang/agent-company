@@ -682,6 +682,7 @@ export async function handleEntityRoutes({
         orchestrator.steerRole(id, {
           requestedBy: callerId,
           message,
+          taskId: body.taskId || null,
           sessionId: body.sessionId || null,
           callerSessionId: body.callerSessionId || null,
           queue: body.queue === true || ["queue", "queue_coalesce"].includes(String(body.deliveryMode || "").trim().toLowerCase()),

@@ -2069,12 +2069,33 @@ export class CompanyOrchestrator extends EventEmitter {
     }
   }
 
-  steerRole(roleId, { requestedBy = "owner", message = "", queue = false, sessionId = null, callerSessionId = null } = {}) {
+  steerRole(roleId, { requestedBy = "owner", message = "", queue = false, taskId = null, sessionId = null, callerSessionId = null } = {}) {
     if (!this.registry.get(roleId)) throw new Error(`Role not found: ${roleId}`);
     const cleanMsg = String(message || "").trim();
     if (!cleanMsg) throw new Error("纠偏指令 message 不能为空");
 
     let resolvedSessionId = sessionId ? String(sessionId).trim() : null;
+    if (taskId) {
+      const cleanTaskId = String(taskId).trim();
+      const targetTask = this.db.getTask(cleanTaskId);
+      if (!targetTask) {
+        throw Object.assign(new Error(`Task not found: ${cleanTaskId}`), { status: 404 });
+      }
+      if (targetTask.assigned_to !== roleId) {
+        throw Object.assign(
+          new Error(`任务 ${cleanTaskId} 归属 ${targetTask.assigned_to}，与目标岗位 ${roleId} 不一致`),
+          { status: 400 }
+        );
+      }
+      const taskSessionId = targetTask.target_session_id || defaultRoleSessionId(roleId);
+      if (resolvedSessionId && resolvedSessionId !== taskSessionId) {
+        throw Object.assign(
+          new Error(`任务 ${cleanTaskId} 位于会话 ${taskSessionId}，与 --session ${resolvedSessionId} 不一致`),
+          { status: 400 }
+        );
+      }
+      resolvedSessionId = taskSessionId;
+    }
     const callerSess = callerSessionId ? this.db.getRoleSession(String(callerSessionId).trim()) : null;
     if (!resolvedSessionId && callerSess?.kind === "topic") {
       const childSess = this.db.findActiveChildSessionForCaller(callerSess.id, roleId);

@@ -303,7 +303,7 @@ const docLintUsage = 'co doc-lint [<文件>|-] [--file <文件>] [--text "<正�
 const decideListUsage = "co decide list [--pending|--status pending|confirmed|dismissed] [--limit N] [--json]";
 const reportUsage = 'co report ("<正文>" | --file <path>) [--title "<标题>"] [--progress]';
 const routeCeoUsage = 'co route-ceo <sessionId> ("<msg>" | --file <path>) [--source feishu_cli] [--reply-user <openId>] [--reply-chat <chatId>] [--source-msg-id <om_...>] [--dir <p>] [--wait]';
-const delegateUsage = 'co delegate <roleId> ("<task>" | --file <path>) [--ref-file <原件，可重复>] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--barrier <id>] [--new] [--async|--sync] [--wake|--no-wake] [--soft-timeout <d>] [--verify "<cmd>"]';
+const delegateUsage = 'co delegate <roleId> ("<task>" | --file <path>) [--ref-file <原件，可重复>] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--barrier <id>] [--new] [--async|--sync] [--wake|--no-wake] [--soft-timeout <d>] [--verify "<cmd>"]（含反引号/$/多行改用 --file）';
 const scheduleAddUsage = 'co schedule add <roleId> ("<task>" | --file <path>) (--at ... | --in ... | --every ... | --daily HH:MM) [--when-file <path>] [--notify <roleId>] [--title ...] [--dir <p>] [--session <id>] [--new] [--silent|--no-silent]';
 const batchUsage = 'co batch (--file <tasks.json> | --json \'<json>\') [--title "<批次标题>"] [--tier fast|milestone] [--dir <p>] [--session <id>|--new-topic "<标题>"] [--lock <tag>] [--ref-file <默认原件，可重复>] [--mode all_or_any_fail|all_settled|each_done|first_hit] [--soft-timeout <d>] [--verify "<cmd>"]';
 const meetingUsage = `  co meeting start "<议题>" --participants "岗位:视角,岗位" [--host <岗位>] [--temp-experts "专家,专家"] [--rounds 2] [--ref-file <路径>] [--dir <目录>] [--sync]
@@ -323,7 +323,7 @@ ${meetingUsage}
   co schedule list [--all | --status pending|fired|cancelled|failed]（默认活跃派单及内置周期） | get <id> | cancel <id>
   ${batchUsage}
   co barrier list | <barrierId> | create "<标题>" [--count <N>] [--mode ...] | seal <barrierId>
-  co steer <roleId> "<写清客观原因与新指令>" [--session <id>] [--queue]  立即打断并保会话纠偏（禁拿「老板拍板」替代因果；加 --queue 则等本轮跑完再执行）
+  co steer <roleId> "<写清客观原因与新指令>" [--task <taskId>] [--session <id>] [--queue]  立即打断并保会话纠偏（禁拿「老板拍板」替代因果；加 --queue 则等本轮跑完再执行）
   co abort <roleId> [--task <taskId>] [--run <runId>] [--session <id>] [--reason "..."]  默认级联止损其名下在途后代子任务树（--task 可撤回排队任务）
   co abort --children [--task <parentTaskId>] [--reason "..."]  一键级联中止名下全部在途子任务树（不中止调用者自身）
   co abort ephemeral-reviewer [--task <taskId>] [--reason "..."]  中止指定审阅或调用者有权中止的全部审阅
@@ -806,11 +806,15 @@ try {
     const roleId = pos[0];
     const message = pos.slice(1).join(" ").trim();
     if (!roleId || !message) {
-      throw new Error('用法: co steer <roleId> "<纠偏指令>" [--queue]');
+      throw new Error('用法: co steer <roleId> "<纠偏指令>" [--task <taskId>] [--session <id>] [--queue]');
+    }
+    if (flags.task !== undefined && !String(flags.task).trim()) {
+      throw new Error("--task 需要指定任务 ID");
     }
     const out = await req("POST", `/api/roles/${encodeURIComponent(roleId)}/steer`, {
       requestedBy: CALLER,
       message,
+      taskId: flags.task || null,
       sessionId: flags.session || null,
       callerSessionId: CALLER_SESSION,
       queue: Boolean(flags.queue),
